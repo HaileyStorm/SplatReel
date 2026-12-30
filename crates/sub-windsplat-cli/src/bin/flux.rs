@@ -1,4 +1,4 @@
-//! In-memory FLX1 packer, reader and CPU comparison with WSP.
+//! In-memory FLX1 packer, reader and CPU comparison with Rust SubWindSplat.
 use std::{
     env, fs,
     hint::black_box,
@@ -23,7 +23,8 @@ flux [--parallel] baseline INPUT.wsp [REPEATS [LEVEL]]
 flux [--parallel] compare INPUT.wsp [REPEATS [LEVEL]]
 
 Timeline: tick hold cut lens0 lens1 lens2 lens3 path (relative to timeline).
-bench times Flux encode and both decoders; baseline times WSP encode; compare
+WSP timings use SubWindSplat (Rust), not upstream WindSplat (C++17).
+bench times Flux encode and both decoders; baseline times SubWindSplat encode; compare
 alternates both encoders, then times both decoders. Full in-memory passes,
 median of 3 by default. --parallel also times prefetch with the same Rayon pool.
 Both encoders keep input keys as cuts. LEVEL sets WSP effort (16 for WSP2,
@@ -323,6 +324,7 @@ fn encode_wsp(
 // The WSP index cannot distinguish an authored cut from an encoder-chosen key.
 // Give the two encoders the same cut schedule, as exported by 'wsp unpack'.
 fn bench(cmd: &str, data: &[u8], repeats: usize, level: Option<i32>, parallel: bool) -> Result<()> {
+    println!("WSP baseline: SubWindSplat (Rust)");
     let (o, draws) = from_wsp(data)?;
     let version = Decoder::from_slice_zstd(data)?.version();
     let baseline = Options {

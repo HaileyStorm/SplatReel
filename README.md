@@ -6,12 +6,20 @@ same drawing order, including timing, holds and camera values.
 
 ## Results
 
-**23.2% smaller files and 30.8× faster encoding** than the reference WSP
-settings across three reserved sequences. Shuffled playback took **18.9%
+**23.2% smaller files and 30.8× faster encoding** than
+[SubWindSplat v0.9.1 (Rust)](https://github.com/sub-net/SubWindSplat/tree/117bc252fb487ea84fb2f31fd652204d93f771b4)
+across three reserved sequences in round one. Shuffled playback took **18.9%
 less time**; sequential playback took **12.0% more**. These are CPU
 measurements on one Windows laptop, not GPU or rendering speeds.
 
-| Reserved animation | SubWindSplat | Flux | Size saved | Encode speedup |
+**Which baseline?** We built Flux on the already optimized Rust port,
+SubWindSplat. Its upstream is [WindSplat v0.6.0 (C++17)](https://github.com/waltwildwest/wind-splat).
+WSP2 and WSP6 name file formats shared by both implementations. Every timing
+below compares Flux to **Rust SubWindSplat**. The Rust project's
+[separate comparison with C++](docs/subwindsplat.md#decode-performance)
+reported faster decoding on its own machine. We did not time C++ here.
+
+| Reserved animation | Rust SubWindSplat | Flux | Size saved | Encode speedup |
 |:--|--:|--:|--:|--:|
 | Film · Elephants Dream teaser | 397,143 B | 374,933 B | 5.6% | 14.1× |
 | Sprite · isometric run | 839,855 B | 794,360 B | 5.4% | 29.4× |
@@ -20,7 +28,7 @@ measurements on one Windows laptop, not GPU or rendering speeds.
 
 The sampled rig drives most of the size saving. The film and sprite offer a
 better guide for 2D assets. The tests compare full files and summed
-per-clip medians over five alternating single-thread passes. WSP6 used the
+per-clip medians over five alternating single-thread passes. Rust SubWindSplat's WSP6 encoder used the
 four-stage level-9 pipeline, WSP2 used level 16 and Flux used its own
 predictors with Zstd levels 1–3. Those are the reference presets, not
 equal-effort settings. All **559 drawings from 11 inputs** round-tripped
@@ -52,7 +60,7 @@ target/release/flux --parallel unpack showa.flux restored
 
 Verification should report **48 drawings** with exact records and metadata.
 `12` is a timeline tick, so it can land in the middle of a held pose.
-Use fresh output names. To compare with WSP on your own CPU, run
+Use fresh output names. To compare with Rust SubWindSplat on your own CPU, run
 `target/release/flux compare showa.wsp 5`. Add `--parallel` before the
 command to compare threaded encoding and prefetch.
 

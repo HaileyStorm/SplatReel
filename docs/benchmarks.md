@@ -1,4 +1,18 @@
-# Flux measurements · Windows x64 · 30 December 2026
+# Round 1: Flux vs Rust SubWindSplat · Windows x64 · 30 December 2026
+
+**Baseline:** [sub-net/SubWindSplat v0.9.1, Rust, 117bc25](https://github.com/sub-net/SubWindSplat/tree/117bc252fb487ea84fb2f31fd652204d93f771b4),
+the implementation we started from. The comparison calls its Rust
+encoder and decoder in the same process as Flux. The original upstream
+[waltwildwest/wind-splat v0.6.0, C++17](https://github.com/waltwildwest/wind-splat/tree/210b182779325397716ea521abb6f076a5ea2064)
+provided the example streams and RGB fitter. We did **not** time the C++ codec.
+In these tables and CSV files, `WSP` and `wsp_*` denote SubWindSplat's
+Rust implementation of the named WSP stream version. The Flux side is
+the [first public revision](https://github.com/HaileyStorm/FluxSplat/tree/ff8d2fee0b86c31f921a519fa41a4b519da9ddcc).
+
+For context only, [SubWindSplat's own Linux measurements](subwindsplat.md#decode-performance)
+reported median decode speedups over C++ of 2.25× on Showa, 2.07× on
+Registered and 10.31× on Koi. Those results use other hardware and a
+different protocol. They are not factors in any Flux speedup.
 
 The primary comparison is animation for games and narrative films.
 Lossless means **all fitted record bytes in painter order, timeline, frame rate,
@@ -16,7 +30,7 @@ slower**. Shuffled seeks took **18.9% less time**. Most of the byte saving
 came from the sampled rig. The film and sprite run each saved about 5–6%.
 
 All times below are milliseconds for an entire clip. Each time pair is
-**WSP → Flux**. File sizes include the complete directory, shared field,
+**Rust SubWindSplat → Flux**. File sizes include the complete directory, shared field,
 models, exceptions, anchors, literal bytes and checksums.
 
 | Reserved input | Drawings | WSP B | Flux B | Fewer bytes | Encode × | Sequential ms | Shuffled ms |
@@ -111,11 +125,14 @@ It says nothing about temporal savings.
 
 ## Reproduce
 
-Build from the Flux branch and fetch the original examples in a sibling
+Build from the round-one revision and fetch the original examples in a sibling
 directory. Use a fresh output directory. The fitter is the upstream C++
 program, unmodified. Python fixture dependencies are listed in the scripts.
 
 ```sh
+git clone https://github.com/HaileyStorm/FluxSplat.git flux-round1
+cd flux-round1
+git checkout ff8d2fee0b86c31f921a519fa41a4b519da9ddcc
 cargo build --locked --release -p sub-windsplat-cli --bin wsp --bin flux
 git clone https://github.com/waltwildwest/wind-splat.git ../wind-splat
 git -C ../wind-splat checkout 210b182779325397716ea521abb6f076a5ea2064
