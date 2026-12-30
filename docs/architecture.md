@@ -1,6 +1,6 @@
-# SubWindSplat at 117bc25: where the bytes and work go
+# WSP compatibility and implementation map
 
-This is a source map of the original clone (workspace 0.9.1). Start with the
+The WSP implementation comes from [SubWindSplat 0.9.1](https://github.com/sub-net/SubWindSplat/tree/117bc252fb487ea84fb2f31fd652204d93f771b4). For Flux files, see [the FLX2 specification](format.md). Start with the
 [CLI dispatcher](../crates/sub-windsplat-cli/src/main.rs), then follow
 [the core exports](../crates/sub-windsplat-core/src/lib.rs). There are two
 different contracts: **WSP** recovers fitted animated records in their original
@@ -37,7 +37,7 @@ transform and never needs another delta. **After opening the directory**, a
 cold lookup reads at most two packets; a cached key saves one. The decoder
 checks the compressed IEEE CRC-32, inflates one frame, inverts the selected
 transform, then checks the recovered record CRC-32. SHA-256 comparisons in the
-[original README](subwindsplat.md) are external evidence, not the wire checksum.
+[original README](https://github.com/sub-net/SubWindSplat/blob/117bc252fb487ea84fb2f31fd652204d93f771b4/README.md) are external evidence, not the wire checksum.
 [Both built-in backends](../crates/sub-windsplat-core/src/codec.rs) require
 known, matching content size and enforce a 64 MiB Zstd window limit. This is
 not a total-memory limit: the decoder retains packet, inflated payload, key,
@@ -126,32 +126,6 @@ states with 1,136 split frequencies for the range-coded tree. It can keep older
 packet forms; the file magic alone does not identify the hot loop. Accelerated
 candidates need not beat the original size; the CLI offers `--no-growth`.
 
-## What to optimize and how to compare
-
-The four commands repeatedly reconstruct, price and recompress intermediate
-representations. Parallel offline stages batch up to 16 groups / 64 drawings,
-reuse per-worker scratch and commit in order. Initial packing also uses a
-64 MiB input batching threshold, not a resident-memory ceiling. Decoding avoids
-the search but still builds model tables, walks occupancy, reconstructs causal
-attributes and scatters records. The forest allocates 85 node bytes per padded
-8×8 tile even when empty; a populated decode lookup uses 64 four-byte indices
-per tile per active layer. Thin silhouettes and dense fields pay different costs.
-
-The first shortcut to test is whether the fitter already encoded a relation
-in another lane. For example, tally exact parent-to-ink matches of depth,
-slopes and pigment together, then price one match symbol plus exceptions
-against all separate residuals. A fully covered 8×8 base tile needs at most
-21 split decisions (1+4+16) before duplicates; repeated patterns can expand
-from a lookup table. Neither observation guarantees a gain over conditioned
-entropy coding. Count escapes, model descriptions, tie repairs, index and
-checksums; require byte comparison after shuffled as well as sequential reads.
-
-The original `bench` times three sequential and three shuffled passes through
-an already-open file decoder, reporting drawing percentiles and the mean
-sequential pass time. Timeline speed credits holds. Separate opening, I/O,
-in-memory encoding, CPU decoding and device-only work. README timing and
-parity figures are upstream reports, not fresh measurements or a security audit.
-
 ## Interfaces, static assets and evidence
 
 - [C99](../crates/sub-windsplat-ffi/include/sub_windsplat.h) exposes opaque
@@ -183,10 +157,3 @@ parity figures are upstream reports, not fresh measurements or a security audit.
   linking and Atlas smoke/benchmark steps. [Debian packaging](../packaging/build-debs.sh)
   separates CLI, runtime and development files. The [release job](../.forgejo/workflows/release-deb.yml)
   handles tag/version checks, assets and optional publication.
-
-Recent history separates runtime changes from distribution: `f569fcf` added
-Atlas SIMD/GPU work, `14d796e` progressive layers and GPU tools, `df0e6b8`
-cross-crate fixes, and `2012613` tagged 0.9.1. Then `53a9949` adopted the
-source-available [MITNC-1.1 text](../LICENSE), with exclusions and notice
-conditions; the [notices](../NOTICE.md) also credit the
-MIT WindSplat original. `117bc25` changed release mirroring, not the codec.

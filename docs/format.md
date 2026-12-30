@@ -1,4 +1,4 @@
-# FLX1: experimental animation stream
+# FLX2: lossless animation stream
 
 The native Rust implementation is [flux/mod.rs](../crates/sub-windsplat-core/src/flux/mod.rs).
 Build with the core's default `zstd` feature. With `rayon`, `encode_parallel`
@@ -7,6 +7,8 @@ renderer slots. The decoder is slice-backed; keep the clip in memory or use
 a read-only mapping. It does not fetch byte ranges from a network. The CLI
 loads all input drawings before encoding. This format is experimental and
 separate from WSP, the static Atlas formats and existing GPU/FFI/Wasm APIs.
+The current writer emits FLX2. The reader also opens FLX1 archives. FLX1-only
+players must be updated before using files from this writer.
 
 ```rust
 use sub_windsplat_core::{flux, Drawing, Options, Result};
@@ -24,7 +26,7 @@ fn check(o: &Options, drawings: &[Drawing]) -> Result<()> {
 
 All integers are little-endian. The header and row offsets follow
 [wire.rs](../crates/sub-windsplat-core/src/wire.rs). A 40-byte header has
-magic `FLX1`, then nine u32 values: drawing count, stride, frame-rate numerator
+magic `FLX2`, then nine u32 values: drawing count, stride, frame-rate numerator
 and denominator, width, height, maximum group length, compressed shared-field
 length and CRC-32. Compute the IEEE CRC over the header (checksum zeroed),
 all rows and the optional field. Maximums: 1,000,000 drawings, 1,048,576
@@ -63,6 +65,7 @@ checked during playback. Checksums detect damage, not deliberate forgery.
 | 6 | Runs | [reuse.rs](../crates/sub-windsplat-core/src/flux/reuse.rs): tagged literal, copy, sparse or dense tint spans; 7-bit varints, four edit planes. |
 | 7 | Motion | [motion.rs](../crates/sub-windsplat-core/src/flux/motion.rs): 64-record blocks, identity, previous or new f32 affine displacement model, exact residuals, changing material lanes. |
 | 8 | Patch | [patch.rs](../crates/sub-windsplat-core/src/flux/patch.rs): repeated groups share an interpolation matrix; exact pivot positions, residual planes and material reconstruction. |
+| 9 | Vertex | [vertex.rs](../crates/sub-windsplat-core/src/flux/vertex.rs): literal mantissa bytes and a proportional scale model. 32-byte records only. |
 
 Kinds 3, 4, 6, 7 and 8 each use one Zstd frame. For details such as control
 codes and plane order see the linked encoder/decoder pairs. Angular steps
@@ -80,7 +83,8 @@ compressed metadata length, exactly that many bytes in one Zstd frame, then
 a concatenation of unwrapped entropy lanes. Metadata starts with a flag byte,
 base count and four 4-byte shape tuples. Bits from least significant: overlay,
 one-sided gradients and variable angle, short drawing, alternate depth field,
-indexed color, global field, global field without exceptions. Bit 7 is zero.
+indexed color, global field, global field without exceptions. Bit 7 selects one of two extended layouts
+according to the field flag (bit 3). The original FLX1 layout has bit 7 clear.
 
 Read one tag per padded 8×8 tile. 255 is one root; otherwise each pair of bits
 describes a quadrant: 0 absent, 1 leaf, 2 four subcells, 3 invalid. A subcell
@@ -90,7 +94,7 @@ coordinate words. Layer membership maps, field data, indexed color data,
 optional derivative gain, high depth bytes, lane models or short-lane bytes,
 and large slope escapes follow in the order implemented by the inverse.
 
-Two signed slope differences in −7…7 share a byte; 0x88 consumes a literal
+In the standard layout, two signed slope differences in −7…7 share a byte; 0x88 consumes a literal
 pair. Depth uses a zigzag code. Long drawings use
 [four interleaved rANS states](../crates/sub-windsplat-core/src/flux/entropy.rs)
 per active lane, 4096 slots, 16-bit refills, explicit lane lengths, and
@@ -101,13 +105,49 @@ rejects noncanonical ties, unrepresentable center layouts, overlaps and
 unsupported shape variations from this mode; they still have an ordered or
 literal representation.
 
-### Encoder choices, not new wire rules
+### Extended surface layouts
 
-The [second revision](round2/README.md) sets the short flag below 8,192
+* **Bit 7 set, bit 3 clear:** requires the short flag. The high depth bytes
+  are followed by a full signed Y-slope plane. The short lanes then hold
+  X slope, depth low byte, green, red, blue, opacity and angle. No nibble
+  packing or slope escapes.
+* **Bits 7 and 3 set:** complete geometry with no palette, short flag or
+  forward gradients. Instead of depth high bytes, store the opacity residual
+  plane in metadata. Only green, red and blue have rANS lanes. Green's four
+  models use footprint level; the other channels each use 12 models combining
+  phase, opacity and residual magnitude as specified by `colors!` in
+  [relief.rs](../crates/sub-windsplat-core/src/flux/relief.rs).
+
+In the second case, the top and left frontiers hold packed green, red and
+blue, initially zero. Use their componentwise rounded-up average, or the
+other color when either is zero. For the second center in a horizontal pair
+with a nonzero left color, predict chroma from the left. Reconstruct green
+first, then red and blue relative to it. Update the whole footprint only
+after applying all corrections. Black is a valid color; its special treatment
+changes prediction only.
+
+### Vertex packet
+
+For n records read 8n literal bytes, then one Zstd frame expanding to
+8 + 32n bytes. The literal stream contains two low bytes each of X, Y, Z
+and radius, interleaved by record. The frame starts with a positive finite
+binary64 multiplier followed by 32 byte planes in record order. Planes
+2–3, 6–7, 10–11, 14–15 and 24–31 contain modular differences from the
+anchor or from zero. Column 20 holds a signed correction. Other planes
+are zero padding for the SIMD transpose. If present, the anchor has n records.
+
+Reassemble the four words, duplicate radius into the second scale and
+multiply the binary32 radius by the binary64 multiplier in binary64.
+Round to binary32, reinterpret as a u32 and add the sign-extended
+correction modulo 2³² to recover the third scale. A record that fails the
+equal-radius or correction range checks disqualifies this representation.
+
+### Encoder choices
+
+The writer sets the short flag below 8,192
 surface points (excluding overlays). Its metadata Zstd level is 2 below
 4,096 points, 5 from 4,096 to 8,191 and 3 above that. A reader must follow
-the flag, never infer the layout from the count. Earlier encoders used a
-different threshold.
+the flags rather than infer the layout from the point count.
 
 For ordered packets of at least 4,096 records, [planes.rs](../crates/sub-windsplat-core/src/flux/planes.rs)
 prices byte, first difference, temporal delta and differenced temporal

@@ -61,6 +61,20 @@ def measure_rust(args, source, n, raw, size):
     return rows
 
 
+def selected(inputs, only):
+    items = json.loads(Path(__file__).with_name("sources.json").read_text(encoding="utf-8"))
+    unknown = set(only or ()) - {entry["id"] for entry in items}
+    if unknown:
+        raise ValueError(f"Unknown input IDs: {sorted(unknown)}")
+    for item in items:
+        source = inputs / (item["id"] + ".wsp")
+        if only and item["id"] not in only:
+            continue
+        if not only and item["kind"] == "capture" and not source.is_file():
+            continue
+        yield item, source
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("driver", choices=("rust", "cpp"))
@@ -75,17 +89,13 @@ def main():
     if args.cpu is not None:
         pin(args.cpu)
     measure = measure_rust if args.driver == "rust" else measure_wind
-    items = json.loads(Path(__file__).with_name("sources.json").read_text(encoding="utf-8"))
     with args.csv.open("x", newline="") as stream:
         writer = csv.writer(stream, lineterminator="\n")
         writer.writerow(["id", "kind", "split", "codec", "passes", "drawings", "records",
                          "raw_bytes", "bytes", "encode_ms", "sequential_ms", "shuffled_ms",
                          "p95_ms", "wsp_sha256"])
-        for item in items:
+        for item, source in selected(args.inputs, args.only):
             name = item["id"]
-            if args.only and name not in args.only:
-                continue
-            source = args.inputs / (name + ".wsp")
             data = source.read_bytes()
             n, stride = struct.unpack_from("<II", data, 4)
             records = sum(struct.unpack_from("<I", data, 48 + i*64)[0] for i in range(n))

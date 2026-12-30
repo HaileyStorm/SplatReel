@@ -1,47 +1,46 @@
 # FluxSplat
 
-**A lossless, seekable codec for animated Gaussian splats in games and films.**
-Flux stores fitted 16- or 32-byte records. You get the same bytes back in the
-same drawing order, including timing, holds and camera values.
+**7.15:1 lossless compression · 83.5 MB/s encode · 222.2 MB/s sequential decode**
 
-## Results
+Single CPU thread, 21 game and film animations, 887 drawings. Flux stored
+114.5 MB of fitted Gaussian splats in 16.0 MB. It preserves every record
+byte, painter order, timing, holds and camera values.
 
-**5.25% smaller files and 16.7× faster encoding** than
-[SubWindSplat v0.9.1 (Rust)](https://github.com/sub-net/SubWindSplat/tree/117bc252fb487ea84fb2f31fd652204d93f771b4)
-on six new held-out animations. Jumping between drawings took **24.2% less
-time**. Playing straight through took **20.9% more time**.
+| Codec | Stored bytes | Ratio | Encode MB/s | Sequential MB/s | Shuffled MB/s |
+|:--|--:|--:|--:|--:|--:|
+| **FluxSplat · Rust** | **16,009,924** | **7.15:1** | **83.5** | **222.2** | **193.2** |
+| [SubWindSplat · Rust](https://github.com/sub-net/SubWindSplat/tree/117bc252fb487ea84fb2f31fd652204d93f771b4) | 17,179,837 | 6.67:1 | 4.0 | 182.0 | 118.0 |
+| [WindSplat · C++17](https://github.com/waltwildwest/wind-splat/tree/210b182779325397716ea521abb6f076a5ea2064) | 17,179,837 | 6.67:1 | 4.3 | 107.5 | 71.1 |
+| Zstandard level 3 · payload only | 47,934,781 | 2.39:1 | 183.9 | 630.9 | 631.0 |
+| Zstandard level 9 · payload only | 46,452,248 | 2.47:1 | 34.3 | 643.9 | 655.3 |
 
-| Held-out set | Rust SubWindSplat | Flux | Bytes saved | Encode speedup |
+Flux produced **6.8% smaller files** than both WSP implementations.
+Compared with Rust SubWindSplat it encoded **20.9× faster** and spent
+**18.1% less time decoding sequentially**. Against C++ WindSplat the figures
+were **19.3× faster** and **51.6% less time**. Both were measured directly.
+Flux builds on SubWindSplat, the optimized Rust port of WindSplat.
+
+**Held-out check.** Three of the 21 clips (142 drawings) were reserved
+for a blind test. Flux took **6.9% less sequential time** than Rust
+SubWindSplat but used **10.3% more space**. Ninja and Wolf shrank by
+15.2% and 7.9%; the larger film clip *WING IT!* grew by 15.8%.
+
+| Workload | Drawings | Flux ratio | Mean decode per drawing | Size vs WSP |
 |:--|--:|--:|--:|--:|
-| [Current Flux · 203 drawings](docs/round2/README.md) | 2,765,848 B | 2,620,711 B | **5.25%** | **16.7×** |
-| [First Flux · 120 different drawings](docs/benchmarks.md) | 2,331,734 B | 1,791,546 B | **23.2%** | **30.8×** |
+| Story films | 256 | 9.05:1 | 1.746 ms | −0.9% |
+| Game sprites and effects | 511 | 3.65:1 | 0.100 ms | −11.0% |
+| Skinned rigs | 120 | 3.44:1 | 0.142 ms | −21.4% |
 
-The new set covers two story films, three sprite sets and a skinned game
-character. Both films shrank (4.0% and 9.6%), as did all three sprite sets
-(3.6–19.1%). The deer rig grew 3.9%. The original set included a heavily
-sampled Fox rig that saved 43.2% and drove most of that round’s advantage.
+Timings are in memory on one Intel Core i7-1270P laptop. MB/s counts
+uncompressed record bytes. WSP6 uses four stages at level 9, WSP2 uses
+level 16 and Flux uses its own predictors with levels 1–5. These presets
+represent different amounts of work. Plain Zstandard compresses each
+drawing independently without an animation directory or application
+checksums. It decodes faster and uses about three times as much space.
 
-**What changed between versions?** On the same six new clips, current Flux
-used 8.1% less encode time, 7.7% less sequential decode time and 13.9% less
-shuffled decode time than first Flux, with 0.32% fewer bytes. Both versions
-read each other’s files across all **946 drawings from 23 inputs**.
-
-**Which baseline?** We built Flux on the optimized Rust port,
-[SubWindSplat](https://github.com/sub-net/SubWindSplat/tree/117bc252fb487ea84fb2f31fd652204d93f771b4).
-Its upstream is [WindSplat v0.6.0 (C++17)](https://github.com/waltwildwest/wind-splat/tree/210b182779325397716ea521abb6f076a5ea2064).
-WSP2 and WSP6 are file formats shared by both. SubWindSplat
-[reported faster decoding than C++](docs/subwindsplat.md#decode-performance)
-on its own Linux tests. We timed **Rust SubWindSplat** here, not C++.
-
-These are single-thread CPU tests on one Windows laptop. We compare
-complete files and summed per-clip medians over five alternating passes.
-SubWindSplat ran its WSP6 four-stage level-9 pipeline or WSP2 level 16.
-Flux uses its own predictors and lower compression levels. The presets
-do different amounts of work. Timings exclude fitting and rendering.
-
-[Per-clip results and reproduction](docs/round2/README.md) ·
-[Raw comparison](docs/round2/subwindsplat.csv) ·
-[First round](docs/benchmarks.md) · [How it works](docs/format.md)
+[Full results and per-clip latency](bench/README.md) ·
+[Measurements](bench/results.csv) · [Reproduce](bench/README.md#reproduce) ·
+[How it works](docs/design.md) · [Rust API and format](docs/format.md)
 
 ## Try it with a real clip
 
@@ -98,14 +97,13 @@ Flux recovers the **fitted records**, not an RGB movie or the byte layout of
 an existing compressed WSP file. It learns geometric relationships from
 the input, stores the prediction errors and falls back to ordered or raw
 bytes when needed. No training, external model or source mesh is required
-at playback. FLX1 is experimental. Use the native Rust reader; legacy WSP
-players, WebGPU, Wasm and C bindings do not decode FLX1.
+at playback. The native Rust CLI writes FLX2 and reads FLX2 and FLX1.
+Older FLX1 readers cannot open FLX2. The WSP players, WebGPU, Wasm and
+C bindings do not decode Flux streams.
 
-- [Rust API and wire format](docs/format.md) · [Codec implementation](crates/sub-windsplat-core/src/flux)
-- [Research notes and design experiments](docs/research.md) · [Baseline architecture](docs/architecture.md)
-- [Original SubWindSplat documentation](docs/subwindsplat.md) · [Reproduce the benchmarks](docs/round2/README.md#reproduce)
+[Codec source](crates/sub-windsplat-core/src/flux) ·
+[WSP compatibility](docs/architecture.md) ·
+[SubWindSplat documentation](https://github.com/sub-net/SubWindSplat/blob/117bc252fb487ea84fb2f31fd652204d93f771b4/README.md)
 
-FluxSplat builds on [SubWindSplat](https://github.com/sub-net/SubWindSplat/tree/117bc252fb487ea84fb2f31fd652204d93f771b4)
-and [WindSplat](https://github.com/waltwildwest/wind-splat).
 Distributed under [MITNC-1.1](LICENSE), a source-available license with
 exclusions. See [credits and notices](NOTICE.md).
