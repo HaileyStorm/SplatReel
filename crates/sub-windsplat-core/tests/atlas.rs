@@ -1,14 +1,16 @@
 use sub_windsplat_core::atlas::{
     active_simd_backend, crc32c, decode_atlas, decode_atlas_no_zstd, decode_atlas_planes,
     decode_atlas_planes_no_zstd, decode_atlas_raw_planes, decode_atlas_raw_planes_no_zstd,
-    encode_atlas, encode_atlas_no_zstd, evaluate_boundary_retention,
+    encode_atlas, encode_atlas_no_zstd, encode_progressive_atlas,
+    encode_progressive_atlas_no_zstd, evaluate_boundary_retention, extract_progressive_layer,
     generate_synthetic_canopy_asset, inspect_atlas, pack_indexed_atlas,
     pack_indexed_atlas_no_zstd, pack_ordered_atlas, pack_ordered_atlas_no_zstd,
     prune_global_top_k_opacity, prune_local_competition, quaternion_dot_abs,
-    quaternion_to_rotation_matrix, read_atlas_header, rotation_matrix_det, simd, spherical_sort_2d,
-    spherical_sort_2d_indexed, AtlasOptions, AtlasPredictor, Gaussian3D, PlaneCodec,
+    quaternion_to_rotation_matrix, read_atlas_header, read_progressive_header,
+    rotation_matrix_det, simd, spherical_sort_2d, spherical_sort_2d_indexed, AtlasOptions,
+    AtlasPredictor, Gaussian3D, PlaneCodec, ProgressiveAtlasOptions, ProgressiveStreamDecoder,
     ATLAS_HEADER_SIZE, FLAG_COMPACT_ROT_8BIT, FLAG_HAS_SH1, FLAG_RANS_PLANES, FLAG_ZSTD_PLANES,
-    MAX_ATLAS_DIM, RAW_3DGS_PLY_BYTES_PER_SPLAT,
+    MAX_ATLAS_DIM, PROGRESSIVE_HEADER_SIZE, RAW_3DGS_PLY_BYTES_PER_SPLAT,
 };
 use sub_windsplat_core::MAX_RECORDS;
 
@@ -678,4 +680,137 @@ fn raw_planes_decode_and_unpredict_cpu_matches_decode_atlas_planes() {
             assert_eq!(raw_ruz.unpredict_cpu().unwrap(), expected);
         }
     }
+}
+
+#[test]
+fn progressive_wsap_silhouette_first_streaming_and_adversarial() {
+    // 60,000-splat porous canopy shell + trunk -> 50% kept = 30,000 splats across 3 layers
+    // (Layer 0 = 4,500 splats >= ~4,100 occupied G=32 boundary cells -> >=95% silhouette in <=25% bytes).
+    let cloud = generate_synthetic_canopy_asset(60_000, 0x2026_0900, false);
+    let zstd_opts = ProgressiveAtlasOptions {
+        layer_fractions: vec![0.15, 0.35, 0.50],
+        base_options: AtlasOptions {
+            grid_resolution: 32,
+            retention_ratio: 0.5,
+            plane_codec: PlaneCodec::Zstd,
+            zstd_level: 6,
+            ..AtlasOptions::default()
+        },
+    };
+    let (wsap_zstd, info_zstd) = encode_progressive_atlas(&cloud, &zstd_opts).unwrap();
+    assert_eq!(info_zstd.header.layer_count, 3);
+    assert_eq!(info_zstd.header.total_splat_count, 30_000);
+    assert_eq!(info_zstd.header.total_bytes as usize, wsap_zstd.len());
+
+    // Layer 0 silhouette retention >= 90% in <= 25% of total bytes!
+    let l0_bytes_frac =
+        (info_zstd.header.layers[0].byte_len as f64) / (wsap_zstd.len() as f64);
+    let l0_sil_frac = (info_zstd.layer0_boundary_cells_retained as f64)
+        / (info_zstd.boundary_cells_total as f64);
+    assert!(
+        l0_sil_frac >= 0.90,
+        "Layer 0 silhouette retention {:.2}% < 90% ({}/{})",
+        l0_sil_frac * 100.0,
+        info_zstd.layer0_boundary_cells_retained,
+        info_zstd.boundary_cells_total
+    );
+    assert!(
+        l0_bytes_frac <= 0.25,
+        "Layer 0 byte fraction {:.2}% > 25% ({}/{})",
+        l0_bytes_frac * 100.0,
+        info_zstd.header.layers[0].byte_len,
+        wsap_zstd.len()
+    );
+
+    // Header + zero-copy extract_progressive_layer roundtrip across zstd & ruzstd.
+    let parsed_hdr = read_progressive_header(&wsap_zstd).unwrap();
+    assert_eq!(parsed_hdr, info_zstd.header);
+    let mut union_count = 0usize;
+    let mut extracted = Vec::new();
+    for (l, layer_entry) in parsed_hdr.layers.iter().enumerate() {
+        let slice = extract_progressive_layer(&wsap_zstd, l).unwrap();
+        let dec = decode_atlas(slice).unwrap();
+        assert_eq!(dec.splats.len(), layer_entry.splat_count as usize);
+        #[cfg(feature = "ruzstd")]
+        {
+            let dec_ruz = decode_atlas_ruzstd(slice).unwrap();
+            assert_eq!(dec_ruz, dec);
+        }
+        union_count += dec.splats.len();
+        extracted.push(slice.to_vec());
+    }
+    assert_eq!(union_count, info_zstd.header.total_splat_count as usize);
+
+    // Incremental streaming decode in 257-byte chunks must yield Layer 0 BEFORE stream ends
+    // and reproduce exact layer bytes.
+    let mut stream = ProgressiveStreamDecoder::new();
+    let mut popped: Vec<(usize, Vec<u8>)> = Vec::new();
+    let mut l0_ready_before_eof = false;
+    let mut fed = 0usize;
+    for chunk in wsap_zstd.chunks(257) {
+        fed += chunk.len();
+        let ready = stream.push_bytes(chunk).unwrap();
+        if ready > 0 && popped.is_empty() && fed < wsap_zstd.len() {
+            l0_ready_before_eof = true;
+        }
+        while let Some(item) = stream.take_next_layer_bytes() {
+            popped.push(item);
+        }
+    }
+    assert!(l0_ready_before_eof, "Layer 0 must become ready before EOF");
+    assert!(stream.is_complete());
+    assert_eq!(stream.completed_layer_count(), 3);
+    assert_eq!(stream.ready_layer_count(), 0);
+    assert_eq!(popped.len(), 3);
+    for (idx, bytes) in &popped {
+        assert_eq!(bytes, &extracted[*idx]);
+        assert_eq!(stream.layer_bytes(*idx).unwrap(), bytes.as_slice());
+    }
+
+    // Pure no_std rANS progressive roundtrip.
+    let rans_opts = ProgressiveAtlasOptions {
+        layer_fractions: vec![0.20, 0.30, 0.50],
+        base_options: AtlasOptions {
+            retention_ratio: 0.5,
+            plane_codec: PlaneCodec::Rans,
+            ..AtlasOptions::default()
+        },
+    };
+    let small_cloud = generate_synthetic_canopy_asset(2_000, 0x9999_0001, false);
+    let (wsap_rans, info_rans) = encode_progressive_atlas_no_zstd(&small_cloud, &rans_opts).unwrap();
+    let mut rans_total = 0usize;
+    for l in 0..3 {
+        let slice = extract_progressive_layer(&wsap_rans, l).unwrap();
+        let dec = decode_atlas_no_zstd(slice).unwrap();
+        rans_total += dec.splats.len();
+    }
+    assert_eq!(rans_total, info_rans.header.total_splat_count as usize);
+
+    // Adversarial checks (bad magic, bad header CRC, bad layer CRC, truncation, trailing bytes).
+    assert!(read_progressive_header(&[]).is_err());
+    assert!(read_progressive_header(&wsap_rans[..PROGRESSIVE_HEADER_SIZE - 1]).is_err());
+
+    let mut bad_magic = wsap_rans.clone();
+    bad_magic[0..4].copy_from_slice(b"WSA1");
+    let crc = crc32c(&bad_magic[0..28]);
+    bad_magic[28..32].copy_from_slice(&crc.to_le_bytes());
+    assert!(read_progressive_header(&bad_magic).is_err());
+
+    let mut bad_hdr_crc = wsap_rans.clone();
+    bad_hdr_crc[10] ^= 0x01;
+    assert!(read_progressive_header(&bad_hdr_crc).is_err());
+
+    let mut bad_layer_crc = wsap_rans.clone();
+    let last = bad_layer_crc.len() - 1;
+    bad_layer_crc[last] ^= 0xFF;
+    assert!(extract_progressive_layer(&bad_layer_crc, 2).is_err());
+    let mut bad_stream = ProgressiveStreamDecoder::new();
+    assert!(bad_stream.push_bytes(&bad_layer_crc).is_err());
+
+    assert!(extract_progressive_layer(&wsap_rans[..wsap_rans.len() - 1], 2).is_err());
+    let mut trailing = wsap_rans.clone();
+    trailing.push(0xAA);
+    assert!(extract_progressive_layer(&trailing, 0).is_err());
+    let mut trailing_stream = ProgressiveStreamDecoder::new();
+    assert!(trailing_stream.push_bytes(&trailing).is_err());
 }

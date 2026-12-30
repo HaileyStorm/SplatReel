@@ -123,6 +123,14 @@ jobs:
           "${bin}" atlas-verify "${atlas_dir}/repacked_rans.wsa"
           "${bin}" atlas-pack "${atlas_dir}/sample_ascii.ply" "${atlas_dir}/repacked_compact.wsa" --no-prune --compact-rot
           "${bin}" atlas-verify "${atlas_dir}/repacked_compact.wsa"
+          "${bin}" atlas-pack-lod --synthetic 2048 "${atlas_dir}/sample.wsap" --layers 0.15,0.35,0.50
+          "${bin}" atlas-info-lod "${atlas_dir}/sample.wsap"
+          "${bin}" atlas-verify-lod "${atlas_dir}/sample.wsap"
+          "${bin}" atlas-verify-lod --decoder ruzstd "${atlas_dir}/sample.wsap"
+          "${bin}" atlas-unpack-lod --max-layer 0 "${atlas_dir}/sample.wsap" "${atlas_dir}/layer0.ply"
+          "${bin}" atlas-unpack-lod "${atlas_dir}/sample.wsap" "${atlas_dir}/full_lod.ply"
+          "${bin}" atlas-pack-lod "${atlas_dir}/full_lod.ply" "${atlas_dir}/repacked_rans.wsap" --no-prune --codec rans
+          "${bin}" atlas-verify-lod "${atlas_dir}/repacked_rans.wsap"
           rm -rf "${atlas_dir}"
       - name: AtlasLC (WSA1) release benchmark gate (100k Gaussians)
         run: |

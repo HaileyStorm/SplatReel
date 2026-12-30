@@ -145,6 +145,50 @@ static int smoke_atlas_ffi(void) {
         fprintf(stderr, "sub_wsp_atlas_free did not zero buffer\n");
         return 1;
     }
+
+    /* Progressive LOD (WSAP) C99 smoke: encode 3 layers, inspect, extract & decode Layer 0. */
+    SubWspAtlasLodInfo lod_info;
+    if (sub_wsp_atlas_lod_info(NULL, 32, &lod_info) != SUB_WSP_ERR_NULL_POINTER) {
+        fprintf(stderr, "expected SUB_WSP_ERR_NULL_POINTER from sub_wsp_atlas_lod_info\n");
+        return 1;
+    }
+
+    SubWspAtlasBuffer lod_buf;
+    memset(&lod_buf, 0, sizeof(lod_buf));
+    if (sub_wsp_atlas_lod_encode(input, 64, &opts, NULL, 0, &lod_buf) != SUB_WSP_OK ||
+        !lod_buf.data || lod_buf.len <= 32) {
+        fprintf(stderr, "sub_wsp_atlas_lod_encode failed: %s\n", sub_wsp_last_error());
+        sub_wsp_atlas_free(&lod_buf);
+        return 1;
+    }
+    if (sub_wsp_atlas_lod_info(lod_buf.data, lod_buf.len, &lod_info) != SUB_WSP_OK ||
+        lod_info.version != 1 || lod_info.layer_count != 3 || lod_info.total_splat_count != 64) {
+        fprintf(stderr, "unexpected WSAP info: ver=%u layers=%u splats=%u\n",
+                lod_info.version, lod_info.layer_count, lod_info.total_splat_count);
+        sub_wsp_atlas_free(&lod_buf);
+        return 1;
+    }
+
+    const uint8_t *l0_ptr = NULL;
+    size_t l0_len = 0;
+    if (sub_wsp_atlas_lod_extract_layer(lod_buf.data, lod_buf.len, 0, &l0_ptr, &l0_len) !=
+            SUB_WSP_OK ||
+        !l0_ptr || l0_len != (size_t)lod_info.layers[0].byte_len) {
+        fprintf(stderr, "sub_wsp_atlas_lod_extract_layer(0) failed: %s\n", sub_wsp_last_error());
+        sub_wsp_atlas_free(&lod_buf);
+        return 1;
+    }
+    size_t l0_got = 0;
+    if (sub_wsp_atlas_decode_ruzstd(l0_ptr, l0_len, out_r, 64, &l0_got) != SUB_WSP_OK ||
+        l0_got != (size_t)lod_info.layers[0].splat_count) {
+        fprintf(stderr, "WSAP layer 0 decode failed: %s\n", sub_wsp_last_error());
+        sub_wsp_atlas_free(&lod_buf);
+        return 1;
+    }
+    printf("atlas-lod: WSAP layers=%u total_splats=%u encoded=%zu B (layer0=%u splats, %zu B OK)\n",
+           lod_info.layer_count, lod_info.total_splat_count, lod_buf.len,
+           lod_info.layers[0].splat_count, l0_len);
+    sub_wsp_atlas_free(&lod_buf);
     return 0;
 }
 

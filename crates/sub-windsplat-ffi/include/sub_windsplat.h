@@ -342,11 +342,94 @@ int32_t sub_wsp_atlas_decode_ruzstd(
 );
 
 /*
- * Release a SubWspAtlasBuffer populated by sub_wsp_atlas_encode() and zero its
- * fields. Passing NULL or a zeroed buffer is a safe no-op.
- * Preserves sub_wsp_last_error().
+ * Release a SubWspAtlasBuffer populated by sub_wsp_atlas_encode() or
+ * sub_wsp_atlas_lod_encode() and zero its fields. Passing NULL or a zeroed
+ * buffer is a safe no-op. Preserves sub_wsp_last_error().
  */
 void sub_wsp_atlas_free(SubWspAtlasBuffer *buf);
+
+/* =========================================================================
+ * Additive Progressive LOD Streaming (WSAP) API
+ * ========================================================================= */
+
+#define SUB_WSP_ATLAS_MAX_LOD_LAYERS 8u
+
+/* Per-layer directory metadata inside a WSAP progressive container. */
+typedef struct SubWspAtlasLodLayerInfo {
+    uint8_t  layer_index;  /* Zero-based layer index (0 = base silhouette) */
+    uint8_t  _reserved[3]; /* Reserved zero bytes for 4-byte alignment */
+    uint32_t byte_offset;  /* Byte offset of embedded WSA1 payload in WSAP */
+    uint32_t byte_len;     /* Byte length of embedded WSA1 payload */
+    uint32_t splat_count;  /* Number of Gaussians stored in this layer */
+    uint32_t layer_crc32;  /* CRC-32C checksum over this layer's WSA1 bytes */
+} SubWspAtlasLodLayerInfo;
+
+/* Parsed WSAP progressive LOD container header and layer table. */
+typedef struct SubWspAtlasLodInfo {
+    uint8_t  version;           /* Container version (1) */
+    uint8_t  layer_count;       /* Number of progressive layers (1..=8) */
+    uint16_t flags;             /* Container flags */
+    uint32_t total_splat_count; /* Sum of splats across all layers */
+    uint32_t total_bytes;       /* Total WSAP container byte length */
+    uint8_t  base_flags;        /* Embedded WSA1 header flags */
+    uint8_t  pos_bits;          /* Embedded WSA1 position bits (12..=16) */
+    uint8_t  _reserved[2];      /* Reserved zero bytes for 4-byte alignment */
+    uint32_t header_crc32;      /* CRC-32C checksum over header bytes [0..28] */
+    SubWspAtlasLodLayerInfo layers[SUB_WSP_ATLAS_MAX_LOD_LAYERS];
+} SubWspAtlasLodInfo;
+
+/*
+ * Encode `count` 3DGS Gaussians into a silhouette-first multi-layer WSAP
+ * progressive container stored in `*out_buf`.
+ *
+ * Preconditions:
+ * - `splats` must point to `count` (> 0) readable SubWspAtlasGaussian records.
+ * - `base_options` may be NULL for default AtlasLC options.
+ * - `layer_fractions` may be NULL when `layer_count == 0` to use default
+ *   3-layer fractions `[0.15, 0.35, 0.50]`; otherwise `layer_count` must be
+ *   in `1..=SUB_WSP_ATLAS_MAX_LOD_LAYERS` and `layer_fractions` readable for
+ *   `layer_count` floats.
+ * - `out_buf` must be writable and disjoint from all input buffers.
+ *
+ * On success, `*out_buf` must be released via sub_wsp_atlas_free(out_buf).
+ * Returns SUB_WSP_OK on success or a negative SUB_WSP_ERR_* code on error.
+ */
+int32_t sub_wsp_atlas_lod_encode(
+    const SubWspAtlasGaussian *splats,
+    size_t count,
+    const SubWspAtlasOptions *base_options,
+    const float *layer_fractions,
+    size_t layer_count,
+    SubWspAtlasBuffer *out_buf
+);
+
+/*
+ * Parse and validate a WSAP progressive container header and layer table
+ * from its prefix without decompressing layer payloads.
+ * Returns SUB_WSP_OK on success or a negative SUB_WSP_ERR_* code on error.
+ */
+int32_t sub_wsp_atlas_lod_info(
+    const uint8_t *data,
+    size_t len,
+    SubWspAtlasLodInfo *out_info
+);
+
+/*
+ * Validate CRC-32C and return a zero-copy pointer + byte length for embedded
+ * WSA1 layer `layer_index` inside `data[0..len]`.
+ *
+ * The returned `*out_layer_ptr` borrows directly from `data` and remains valid
+ * as long as `data` is alive; it may be passed straight to sub_wsp_atlas_info(),
+ * sub_wsp_atlas_decode(), or sub_wsp_atlas_decode_ruzstd().
+ * Returns SUB_WSP_OK on success or a negative SUB_WSP_ERR_* code on error.
+ */
+int32_t sub_wsp_atlas_lod_extract_layer(
+    const uint8_t *data,
+    size_t len,
+    uint32_t layer_index,
+    const uint8_t **out_layer_ptr,
+    size_t *out_layer_len
+);
 
 #ifdef __cplusplus
 }

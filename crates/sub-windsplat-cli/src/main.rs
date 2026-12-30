@@ -31,6 +31,13 @@ sub-windsplat atlas-info [--planes] IN.wsa
 sub-windsplat atlas-verify [--decoder zstd|ruzstd] IN.wsa
 sub-windsplat atlas-bench [--count N] [--seed S] [--retention R] [--codec zstd|rans|raw] [--level N] [--compact-rot] [--sh1] [--assert-gates]
 
+Progressive LOD streaming commands (WSAP, inspired by arxiv:2609.18624):
+sub-windsplat atlas-pack-lod IN.ply OUT.wsap [--layers F0,F1,...] [atlas options]
+sub-windsplat atlas-pack-lod --synthetic N OUT.wsap [--layers F0,F1,...] [atlas options]
+sub-windsplat atlas-unpack-lod [--decoder zstd|ruzstd] [--max-layer K] [--ascii] IN.wsap OUT.ply
+sub-windsplat atlas-info-lod IN.wsap
+sub-windsplat atlas-verify-lod [--decoder zstd|ruzstd] IN.wsap
+
 Options before the first frame (pack):
   --stride 32|16   bytes per record, default 32
   --fps N[/D]      ticks per second, default 24
@@ -824,6 +831,10 @@ fn run() -> Result<()> {
         "atlas-info" => return atlas_cli::cmd_atlas_info(&raw_args),
         "atlas-verify" => return atlas_cli::cmd_atlas_verify(&raw_args),
         "atlas-bench" => return atlas_cli::cmd_atlas_bench(&raw_args),
+        "atlas-pack-lod" => return atlas_cli::cmd_atlas_pack_lod(&raw_args),
+        "atlas-unpack-lod" => return atlas_cli::cmd_atlas_unpack_lod(&raw_args),
+        "atlas-info-lod" => return atlas_cli::cmd_atlas_info_lod(&raw_args),
+        "atlas-verify-lod" => return atlas_cli::cmd_atlas_verify_lod(&raw_args),
         _ => {}
     }
 
@@ -925,12 +936,13 @@ mod atlas_cli {
     use sub_windsplat_core::atlas::{
         active_simd_backend, decode_atlas, decode_atlas_no_zstd, decode_atlas_planes,
         decode_atlas_planes_ruzstd, decode_atlas_raw_planes, decode_atlas_raw_planes_ruzstd,
-        decode_atlas_ruzstd, encode_atlas, encode_atlas_no_zstd, evaluate_boundary_retention,
-        generate_synthetic_canopy_asset, inspect_atlas, pack_indexed_atlas,
-        prune_global_top_k_opacity, prune_local_competition, quaternion_dot_abs,
-        quaternion_to_rotation_matrix, rotation_matrix_det, spherical_sort_2d_indexed,
-        AtlasOptions, AtlasPredictor, Gaussian3D, PlaneCodec, RAW_3DGS_PLY_BYTES_PER_SPLAT,
-        RAW_SH0_BYTES_PER_SPLAT, RAW_SH1_BYTES_PER_SPLAT,
+        decode_atlas_ruzstd, encode_atlas, encode_atlas_no_zstd, encode_progressive_atlas,
+        evaluate_boundary_retention, extract_progressive_layer, generate_synthetic_canopy_asset,
+        inspect_atlas, pack_indexed_atlas, prune_global_top_k_opacity, prune_local_competition,
+        quaternion_dot_abs, quaternion_to_rotation_matrix, read_progressive_header,
+        rotation_matrix_det, spherical_sort_2d_indexed, AtlasOptions, AtlasPredictor, Gaussian3D,
+        PlaneCodec, ProgressiveAtlasOptions, ProgressiveStreamDecoder,
+        RAW_3DGS_PLY_BYTES_PER_SPLAT, RAW_SH0_BYTES_PER_SPLAT, RAW_SH1_BYTES_PER_SPLAT,
     };
     use sub_windsplat_core::{Result, MAX_RECORDS};
 
@@ -2194,6 +2206,68 @@ mod atlas_cli {
         let rans_decode_ms = median_ms(&mut rans_dec_samples);
         let rans_ratio_ply = (raw_ply_bytes as f64) / (rans_encoded.len().max(1) as f64);
 
+        // Measure 3-layer progressive LOD (WSAP) benchmark on the identical asset.
+        let lod_opts = ProgressiveAtlasOptions {
+            layer_fractions: vec![0.15, 0.35, 0.50],
+            base_options: opts,
+        };
+        {
+            let (warm_wsap, _) = encode_progressive_atlas(&cloud, &lod_opts)?;
+            let l0 = extract_progressive_layer(&warm_wsap, 0)?;
+            let _ = decode_atlas(l0)?;
+        }
+        let mut wsap_enc_samples = Vec::with_capacity(iters);
+        let mut wsap_bytes = Vec::new();
+        let mut wsap_info_opt = None;
+        for run in 0..iters {
+            let t = Instant::now();
+            let (bytes, pinfo) = encode_progressive_atlas(&cloud, &lod_opts)?;
+            wsap_enc_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+            if run == 0 {
+                wsap_bytes = bytes;
+                wsap_info_opt = Some(pinfo);
+            }
+        }
+        let wsap_encode_ms = median_ms(&mut wsap_enc_samples);
+        let wsap_info = wsap_info_opt.unwrap();
+
+        let mut wsap_l0_samples = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t = Instant::now();
+            let l0 = extract_progressive_layer(&wsap_bytes, 0)?;
+            let dec = decode_atlas(l0)?;
+            std::hint::black_box(dec.splat_count());
+            wsap_l0_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let wsap_l0_decode_ms = median_ms(&mut wsap_l0_samples);
+
+        let mut wsap_stream_samples = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t = Instant::now();
+            let mut stream = ProgressiveStreamDecoder::new();
+            let mut total_dec = 0usize;
+            for chunk in wsap_bytes.chunks(4096) {
+                stream.push_bytes(chunk)?;
+                while let Some((_idx, layer_wsa)) = stream.take_next_layer_bytes() {
+                    total_dec += decode_atlas(&layer_wsa)?.splat_count();
+                }
+            }
+            if !stream.is_complete() || total_dec != wsap_info.header.total_splat_count as usize {
+                return Err(err("Progressive stream decode did not complete cleanly"));
+            }
+            wsap_stream_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let wsap_stream_decode_ms = median_ms(&mut wsap_stream_samples);
+        let wsap_ratio_ply = (raw_ply_bytes as f64) / (wsap_bytes.len().max(1) as f64);
+        let l0_bytes = wsap_info.header.layers[0].byte_len as usize;
+        let l0_byte_pct = 100.0 * (l0_bytes as f64) / (wsap_bytes.len().max(1) as f64);
+        let l0_boundary_pct = if wsap_info.boundary_cells_total > 0 {
+            100.0 * (wsap_info.layer0_boundary_cells_retained as f64)
+                / (wsap_info.boundary_cells_total as f64)
+        } else {
+            100.0
+        };
+
         // Quantization bounds on the full asset + 4-landmark asymmetric orientation check.
         let extent = decoded_native.header.extent_xyz_m();
         let max_extent = extent[0].max(extent[1]).max(extent[2]);
@@ -2264,6 +2338,20 @@ mod atlas_cli {
             rans_decode_ms
         );
         println!(
+            "  progressive_wsap       {} B ({:.3} MB, {:.2}x vs PLY) | layer0 {} B ({:.1}%, silhouette {:.2}% {}/{}) | enc_ms {:.2} | l0_dec_ms {:.2} | stream_dec_ms {:.2}",
+            wsap_bytes.len(),
+            (wsap_bytes.len() as f64) / 1e6,
+            wsap_ratio_ply,
+            l0_bytes,
+            l0_byte_pct,
+            l0_boundary_pct,
+            wsap_info.layer0_boundary_cells_retained,
+            wsap_info.boundary_cells_total,
+            wsap_encode_ms,
+            wsap_l0_decode_ms,
+            wsap_stream_decode_ms
+        );
+        println!(
             "  silhouette_retention   {:.2}% ({}/{}) vs global_top_k {:.2}% ({}/{})",
             lc_boundary_pct, boundary_retained, boundary_total, gk_boundary_pct, gk_retained, gk_total
         );
@@ -2317,6 +2405,16 @@ mod atlas_cli {
                     "asset max_|det(R)-1| {asset_max_det_err:.6} > 1e-3"
                 ));
             }
+            if l0_boundary_pct < 90.0 {
+                failures.push(format!(
+                    "progressive Layer 0 silhouette_retention {l0_boundary_pct:.2}% < 90.0%"
+                ));
+            }
+            if l0_byte_pct > 25.0 {
+                failures.push(format!(
+                    "progressive Layer 0 byte share {l0_byte_pct:.2}% > 25.0%"
+                ));
+            }
             if !failures.is_empty() {
                 return Err(err(format!(
                     "AtlasLC benchmark gate failure: {}",
@@ -2325,6 +2423,406 @@ mod atlas_cli {
             }
             println!("  gates                  PASS");
         }
+        Ok(())
+    }
+
+    fn parse_layer_fractions(s: &str) -> Result<Vec<f32>> {
+        let mut out = Vec::new();
+        for tok in s.split(',') {
+            let t = tok.trim();
+            if t.is_empty() {
+                return Err(err("Empty entry in --layers"));
+            }
+            let v = parse_f32(t, "--layers")?;
+            if v <= 0.0 {
+                return Err(err("--layers fractions must be > 0"));
+            }
+            out.push(v);
+        }
+        if out.is_empty() || out.len() > 8 {
+            return Err(err("--layers must specify between 1 and 8 fractions"));
+        }
+        Ok(out)
+    }
+
+    pub fn cmd_atlas_pack_lod(args: &[String]) -> Result<()> {
+        let mut base_opts = AtlasOptions::default();
+        let mut layer_fractions = vec![0.15f32, 0.35, 0.50];
+        let mut synthetic_count: Option<usize> = None;
+        let mut seed: u64 = 1;
+        let mut positional: Vec<String> = Vec::new();
+        let mut i = 2usize;
+
+        while i < args.len() {
+            match args[i].as_str() {
+                "--layers" if i + 1 < args.len() => {
+                    i += 1;
+                    layer_fractions = parse_layer_fractions(&args[i])?;
+                }
+                "--synthetic" if i + 1 < args.len() => {
+                    i += 1;
+                    synthetic_count = Some(parse_u32(&args[i])? as usize);
+                }
+                "--seed" if i + 1 < args.len() => {
+                    i += 1;
+                    seed = parse_u64(&args[i], "--seed")?;
+                }
+                "--grid" if i + 1 < args.len() => {
+                    i += 1;
+                    base_opts.grid_resolution = parse_u32(&args[i])?;
+                }
+                "--retention" | "--keep-ratio" if i + 1 < args.len() => {
+                    i += 1;
+                    base_opts.retention_ratio = parse_f32(&args[i], "--retention")?;
+                }
+                "--target" if i + 1 < args.len() => {
+                    i += 1;
+                    base_opts.target_splats = Some(parse_u32(&args[i])?);
+                }
+                "--no-prune" => {
+                    base_opts.retention_ratio = 1.0;
+                    base_opts.target_splats = None;
+                }
+                "--silhouette-weight" if i + 1 < args.len() => {
+                    i += 1;
+                    base_opts.silhouette_weight = parse_f32(&args[i], "--silhouette-weight")?;
+                }
+                "--min-boundary" if i + 1 < args.len() => {
+                    i += 1;
+                    base_opts.min_per_boundary_cell = parse_u32(&args[i])?;
+                }
+                "--pos-bits" if i + 1 < args.len() => {
+                    i += 1;
+                    let bits = parse_u32(&args[i])?;
+                    if !(12..=16).contains(&bits) {
+                        return Err(err("--pos-bits must be in 12..=16"));
+                    }
+                    base_opts.pos_bits = bits as u8;
+                }
+                "--compact-rot" => base_opts.compact_rot = true,
+                "--sh1" => base_opts.include_sh1 = true,
+                "--predictor" if i + 1 < args.len() => {
+                    i += 1;
+                    base_opts.predictor = parse_predictor(&args[i])?;
+                }
+                "--codec" if i + 1 < args.len() => {
+                    i += 1;
+                    base_opts.plane_codec = parse_codec(&args[i])?;
+                }
+                "--level" if i + 1 < args.len() => {
+                    i += 1;
+                    base_opts.zstd_level = parse_u32(&args[i])? as i32;
+                }
+                flag if flag.starts_with("--") => {
+                    return Err(err(format!("Unknown atlas-pack-lod option: {flag}")));
+                }
+                val => positional.push(val.to_string()),
+            }
+            i += 1;
+        }
+
+        let (splats, out_path): (Vec<Gaussian3D>, PathBuf) = match synthetic_count {
+            Some(n) => {
+                if n == 0 || positional.len() != 1 {
+                    return Err(err(
+                        "Usage: sub-windsplat atlas-pack-lod --synthetic N OUT.wsap [--layers F0,F1,...] [options]",
+                    ));
+                }
+                (
+                    generate_synthetic_canopy_asset(n, seed, base_opts.include_sh1),
+                    PathBuf::from(&positional[0]),
+                )
+            }
+            None => {
+                if positional.len() != 2 {
+                    return Err(err(
+                        "Usage: sub-windsplat atlas-pack-lod IN.ply OUT.wsap [--layers F0,F1,...] [options]",
+                    ));
+                }
+                (
+                    read_ply_gaussians(Path::new(&positional[0]))?,
+                    PathBuf::from(&positional[1]),
+                )
+            }
+        };
+
+        let prog_opts = ProgressiveAtlasOptions {
+            layer_fractions,
+            base_options: base_opts,
+        };
+        let t0 = Instant::now();
+        let (encoded, info) = encode_progressive_atlas(&splats, &prog_opts)?;
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        output_file(&out_path, |f| {
+            f.write_all(&encoded)?;
+            Ok(())
+        })?;
+
+        let raw_ply = splats.len() * RAW_3DGS_PLY_BYTES_PER_SPLAT;
+        let ratio_ply = (raw_ply as f64) / (encoded.len().max(1) as f64);
+        let l0_pct = if info.boundary_cells_total > 0 {
+            100.0 * (info.layer0_boundary_cells_retained as f64)
+                / (info.boundary_cells_total as f64)
+        } else {
+            100.0
+        };
+        let l0_byte_pct = 100.0 * (info.header.layers[0].byte_len as f64)
+            / (encoded.len().max(1) as f64);
+        println!(
+            "WSAP{} | {} -> {} splats | {} layers | layer0 {:.1}% bytes, silhouette {:.2}% ({}/{})\nraw_ply {} bytes -> wsap {} bytes ({:.2}x) in {:.2} ms",
+            info.header.version,
+            info.input_splat_count,
+            info.header.total_splat_count,
+            info.header.layer_count,
+            l0_byte_pct,
+            l0_pct,
+            info.layer0_boundary_cells_retained,
+            info.boundary_cells_total,
+            raw_ply,
+            encoded.len(),
+            ratio_ply,
+            elapsed_ms
+        );
+        Ok(())
+    }
+
+    pub fn cmd_atlas_unpack_lod(args: &[String]) -> Result<()> {
+        let mut use_ruzstd = false;
+        let mut ascii = false;
+        let mut max_layer: Option<usize> = None;
+        let mut positional: Vec<String> = Vec::new();
+        let mut i = 2usize;
+
+        while i < args.len() {
+            match args[i].as_str() {
+                "--decoder" if i + 1 < args.len() => {
+                    i += 1;
+                    match args[i].as_str() {
+                        "zstd" => use_ruzstd = false,
+                        "ruzstd" => use_ruzstd = true,
+                        other => return Err(err(format!("Unknown decoder: {other}"))),
+                    }
+                }
+                "--max-layer" if i + 1 < args.len() => {
+                    i += 1;
+                    max_layer = Some(parse_u32(&args[i])? as usize);
+                }
+                "--ascii" => ascii = true,
+                flag if flag.starts_with("--") => {
+                    return Err(err(format!("Unknown atlas-unpack-lod option: {flag}")));
+                }
+                val => positional.push(val.to_string()),
+            }
+            i += 1;
+        }
+        if positional.len() != 2 {
+            return Err(err(
+                "Usage: sub-windsplat atlas-unpack-lod [--decoder zstd|ruzstd] [--max-layer K] [--ascii] IN.wsap OUT.ply",
+            ));
+        }
+
+        let data = fs::read(&positional[0])
+            .map_err(|_| err(format!("Cannot read WSAP file: {}", positional[0])))?;
+        let header = read_progressive_header(&data)?;
+        let last_layer = match max_layer {
+            Some(k) => {
+                if k >= header.layers.len() {
+                    return Err(err(format!(
+                        "--max-layer {k} out of range (container has {} layers)",
+                        header.layers.len()
+                    )));
+                }
+                k
+            }
+            None => header.layers.len() - 1,
+        };
+
+        let mut splats = Vec::new();
+        let mut has_sh1 = false;
+        for layer_idx in 0..=last_layer {
+            let layer_bytes = extract_progressive_layer(&data, layer_idx)?;
+            let dec = if use_ruzstd {
+                decode_atlas_ruzstd(layer_bytes)?
+            } else {
+                decode_atlas(layer_bytes)?
+            };
+            if layer_idx == 0 {
+                has_sh1 = dec.header.has_sh1();
+            }
+            splats.extend_from_slice(&dec.splats);
+        }
+
+        output_file(Path::new(&positional[1]), |f| {
+            write_ply_gaussians(f, &splats, has_sh1, ascii)
+        })?;
+        println!(
+            "Unpacked {} splats (layers 0..={}, sh1={}) to {}",
+            splats.len(),
+            last_layer,
+            has_sh1,
+            positional[1]
+        );
+        Ok(())
+    }
+
+    pub fn cmd_atlas_info_lod(args: &[String]) -> Result<()> {
+        if args.len() != 3 {
+            return Err(err("Usage: sub-windsplat atlas-info-lod IN.wsap"));
+        }
+        let data = fs::read(&args[2])
+            .map_err(|_| err(format!("Cannot read WSAP file: {}", args[2])))?;
+        let h = read_progressive_header(&data)?;
+        let raw_ply = (h.total_splat_count as usize) * RAW_3DGS_PLY_BYTES_PER_SPLAT;
+        println!(
+            "WSAP{} | {} layers | {} total splats | {} B ({:.2}x vs kept PLY) | base_flags 0x{:02x} | pos {}b | crc32c 0x{:08x}",
+            h.version,
+            h.layer_count,
+            h.total_splat_count,
+            h.total_bytes,
+            (raw_ply as f64) / (h.total_bytes.max(1) as f64),
+            h.base_flags,
+            h.pos_bits,
+            h.header_crc32
+        );
+        for l in &h.layers {
+            let pct = 100.0 * (l.byte_len as f64) / (h.total_bytes.max(1) as f64);
+            println!(
+                "  layer {} | offset {:>8} | {:>8} B ({:>5.1}%) | {:>7} splats | crc32c 0x{:08x}",
+                l.layer_index, l.byte_offset, l.byte_len, pct, l.splat_count, l.layer_crc32
+            );
+        }
+        Ok(())
+    }
+
+    pub fn cmd_atlas_verify_lod(args: &[String]) -> Result<()> {
+        let mut decoder_choice: Option<bool> = None;
+        let mut positional: Vec<String> = Vec::new();
+        let mut i = 2usize;
+
+        while i < args.len() {
+            match args[i].as_str() {
+                "--decoder" if i + 1 < args.len() => {
+                    i += 1;
+                    match args[i].as_str() {
+                        "zstd" => decoder_choice = Some(false),
+                        "ruzstd" => decoder_choice = Some(true),
+                        other => return Err(err(format!("Unknown decoder: {other}"))),
+                    }
+                }
+                flag if flag.starts_with("--") => {
+                    return Err(err(format!("Unknown atlas-verify-lod option: {flag}")));
+                }
+                val => positional.push(val.to_string()),
+            }
+            i += 1;
+        }
+        if positional.len() != 1 {
+            return Err(err(
+                "Usage: sub-windsplat atlas-verify-lod [--decoder zstd|ruzstd] IN.wsap",
+            ));
+        }
+
+        let data = fs::read(&positional[0])
+            .map_err(|_| err(format!("Cannot read WSAP file: {}", positional[0])))?;
+        let header = read_progressive_header(&data)?;
+        if data.len() != header.total_bytes as usize {
+            return Err(err(format!(
+                "WSAP file length {} != header total_bytes {}",
+                data.len(),
+                header.total_bytes
+            )));
+        }
+
+        // Verify incremental streaming in 257-byte chunks matches zero-copy layer extraction.
+        let mut stream = ProgressiveStreamDecoder::new();
+        let mut streamed_layers: Vec<(usize, Vec<u8>)> = Vec::with_capacity(header.layers.len());
+        for chunk in data.chunks(257) {
+            stream.push_bytes(chunk)?;
+            while let Some(item) = stream.take_next_layer_bytes() {
+                streamed_layers.push(item);
+            }
+        }
+        if !stream.is_complete() || streamed_layers.len() != header.layers.len() {
+            return Err(err("ProgressiveStreamDecoder did not emit all layers cleanly"));
+        }
+
+        let mut total_splats = 0usize;
+        let mut max_det_err = 0.0f32;
+        for (idx, (emitted_idx, emitted_bytes)) in streamed_layers.iter().enumerate() {
+            if *emitted_idx != idx {
+                return Err(err("Out-of-order progressive layer emitted by stream decoder"));
+            }
+            let direct_bytes = extract_progressive_layer(&data, idx)?;
+            if emitted_bytes.as_slice() != direct_bytes {
+                return Err(err(format!(
+                    "Streamed layer {idx} bytes differ from zero-copy extraction"
+                )));
+            }
+
+            let decoded = match decoder_choice {
+                Some(true) => decode_atlas_ruzstd(direct_bytes)?,
+                Some(false) => decode_atlas(direct_bytes)?,
+                None => {
+                    let pz = decode_atlas_planes(direct_bytes)?;
+                    let pr = decode_atlas_planes_ruzstd(direct_bytes)?;
+                    if pz != pr || pz.pack_gpu_splats_flat() != pr.pack_gpu_splats_flat() {
+                        return Err(err(format!(
+                            "Layer {idx} planes mismatch between zstd and ruzstd"
+                        )));
+                    }
+                    let dz = decode_atlas(direct_bytes)?;
+                    let dr = decode_atlas_ruzstd(direct_bytes)?;
+                    if dz != dr {
+                        return Err(err(format!(
+                            "Layer {idx} splats mismatch between zstd and ruzstd"
+                        )));
+                    }
+                    dz
+                }
+            };
+
+            if decoded.splat_count() != header.layers[idx].splat_count as usize {
+                return Err(err(format!(
+                    "Layer {idx} decoded splat count does not match directory"
+                )));
+            }
+            for (s_idx, g) in decoded.splats.iter().enumerate() {
+                if !g.pos.iter().all(|v| v.is_finite())
+                    || !g.scale.iter().all(|v| v.is_finite())
+                    || !g.rot.iter().all(|v| v.is_finite())
+                    || !g.opacity.is_finite()
+                    || !g.sh_dc.iter().all(|v| v.is_finite())
+                {
+                    return Err(err(format!("Non-finite attribute in layer {idx} splat {s_idx}")));
+                }
+                let det = rotation_matrix_det(&quaternion_to_rotation_matrix(g.rot));
+                let derr = (det - 1.0).abs();
+                if derr > max_det_err {
+                    max_det_err = derr;
+                }
+                if derr > 1e-3 {
+                    return Err(err(format!(
+                        "Handedness violation in layer {idx} splat {s_idx}: det(R)={det}"
+                    )));
+                }
+            }
+            total_splats += decoded.splat_count();
+        }
+
+        if total_splats != header.total_splat_count as usize {
+            return Err(err("Total decoded splats across layers != header total_splat_count"));
+        }
+
+        println!(
+            "Verified WSAP{} ({} layers, {} splats, {} B, crc32c 0x{:08x}, 257B stream OK, max |det(R)-1|={:.2e})",
+            header.version,
+            header.layer_count,
+            total_splats,
+            header.total_bytes,
+            header.header_crc32,
+            max_det_err
+        );
         Ok(())
     }
 }

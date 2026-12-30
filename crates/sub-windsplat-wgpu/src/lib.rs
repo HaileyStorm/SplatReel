@@ -29,9 +29,18 @@ use bytemuck::{Pod, Zeroable};
 use sub_windsplat_core::{ComputeFrame, ComputePatch, ComputeSite, MAX_RECORDS};
 
 mod atlas;
+mod atlas_encode;
+mod atlas_sort;
 
 pub use atlas::{
     AtlasReconstructor, RenderGaussian, ATLAS_DEQUANT_WGSL, ATLAS_UNPACK_WGSL, ATLAS_UNPREDICT_WGSL,
+};
+pub use atlas_encode::{
+    AtlasGpuEncoder, GpuEncodeMetricsOutput, GpuInputGaussian, GpuSplatMetrics,
+    ATLAS_GPU_ENCODE_WGSL,
+};
+pub use atlas_sort::{
+    AtlasDepthSorter, SortCameraParams, ATLAS_DEPTH_KEYS_WGSL, ATLAS_RADIX_SORT_WGSL,
 };
 
 /// Stage 1 WGSL source: segmented inclusive scan over `ComputeSite` slopes and depths.
@@ -52,6 +61,9 @@ pub const SHADER_MODULES: &[(&str, &str)] = &[
     ("atlas_unpredict.wgsl", ATLAS_UNPREDICT_WGSL),
     ("atlas_unpack.wgsl", ATLAS_UNPACK_WGSL),
     ("atlas_dequant.wgsl", ATLAS_DEQUANT_WGSL),
+    ("atlas_depth_keys.wgsl", ATLAS_DEPTH_KEYS_WGSL),
+    ("atlas_radix_sort.wgsl", ATLAS_RADIX_SORT_WGSL),
+    ("atlas_gpu_encode.wgsl", ATLAS_GPU_ENCODE_WGSL),
 ];
 
 /// Default number of ring slots used by [`WgpuRingReconstructor::new`] (double-buffered).

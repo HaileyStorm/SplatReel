@@ -83,7 +83,7 @@ struct AtlasUnpredictParams {
 struct AtlasDequantParams {
     splat_count: u32,
     dispatch_row_stride: u32,
-    _pad0: u32,
+    dst_offset: u32,
     _pad1: u32,
     pos_min_m: [f32; 4],
     pos_step_m: [f32; 4],
@@ -126,7 +126,11 @@ fn pack_predictor_words(predictors: &[u32; 17]) -> Result<(u32, u32), WgpuError>
 }
 
 #[inline]
-fn build_dequant_params(header: &AtlasHeader, row_stride: u32) -> AtlasDequantParams {
+fn build_dequant_params(
+    header: &AtlasHeader,
+    row_stride: u32,
+    dst_offset: u32,
+) -> AtlasDequantParams {
     let step = |lo: f32, hi: f32, qmax: f32| -> f32 {
         if hi > lo {
             (hi - lo) / qmax
@@ -137,7 +141,7 @@ fn build_dequant_params(header: &AtlasHeader, row_stride: u32) -> AtlasDequantPa
     AtlasDequantParams {
         splat_count: header.splat_count,
         dispatch_row_stride: row_stride,
-        _pad0: 0,
+        dst_offset,
         _pad1: 0,
         pos_min_m: [
             header.pos_min_m[0],
@@ -515,6 +519,7 @@ pub struct AtlasReconstructor {
     #[cfg(not(target_arch = "wasm32"))]
     readback_cap_bytes: u64,
     last_count: u32,
+    render_count: u32,
 }
 
 impl AtlasReconstructor {
@@ -610,7 +615,7 @@ impl AtlasReconstructor {
             device,
             "subwsp-atlas-render",
             checked_buf_bytes(output_cap_splats, size_of::<RenderGaussian>()),
-            wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::VERTEX,
+            wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::VERTEX,
         );
 
         let unpredict_bg = build_three_buf_bg(
@@ -665,7 +670,31 @@ impl AtlasReconstructor {
             #[cfg(not(target_arch = "wasm32"))]
             readback_cap_bytes: 0,
             last_count: 0,
+            render_count: 0,
         }
+    }
+
+    /// Pre-allocate GPU storage buffers for `total_splats` Gaussians (e.g. a progressive
+    /// `WSAP` stream's `total_splat_count`) so subsequent layer appends via
+    /// [`Self::unpack_and_dequantize_layer_into`] perform zero reallocations and zero
+    /// bind-group rebuilds.
+    pub fn reserve_render_capacity(
+        &mut self,
+        device: &wgpu::Device,
+        total_splats: usize,
+    ) -> Result<(), WgpuError> {
+        self.validate_device(device)?;
+        if total_splats > MAX_RECORDS as usize {
+            return Err(WgpuError::InvalidInput(
+                "reserve_render_capacity exceeds MAX_RECORDS",
+            ));
+        }
+        // Account for atlas W x H padding (up to 16-aligned square dimensions) so plane
+        // buffers are sized cleanly up front as well.
+        let padded_pixels = total_splats.saturating_add(4096);
+        let plane_words = 17usize.saturating_mul(padded_pixels.div_ceil(4));
+        self.ensure_capacity(device, total_splats, plane_words);
+        Ok(())
     }
 
     #[inline]
@@ -694,7 +723,9 @@ impl AtlasReconstructor {
                 device,
                 "subwsp-atlas-render",
                 checked_buf_bytes(new_cap, size_of::<RenderGaussian>()),
-                wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::VERTEX,
+                wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::VERTEX,
             );
             self.output_cap_splats = new_cap;
             output_rebuilt = true;
@@ -927,8 +958,9 @@ impl AtlasReconstructor {
 
         let dequant_grid = if run_dequant {
             let (dq_x, dq_y, dq_row) = compute_dispatch_grid(count);
-            let dq_params = build_dequant_params(header, dq_row);
+            let dq_params = build_dequant_params(header, dq_row, 0);
             queue.write_buffer(&self.dequant_params_buf, 0, bytemuck::bytes_of(&dq_params));
+            self.render_count = count;
             Some((dq_x, dq_y))
         } else {
             None
@@ -1038,8 +1070,9 @@ impl AtlasReconstructor {
         }
 
         let (dq_x, dq_y, dq_row) = compute_dispatch_grid(count);
-        let dq_params = build_dequant_params(header, dq_row);
+        let dq_params = build_dequant_params(header, dq_row, 0);
         queue.write_buffer(&self.dequant_params_buf, 0, bytemuck::bytes_of(&dq_params));
+        self.render_count = count;
 
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("subwsp-atlas-dequant-encoder"),
@@ -1205,6 +1238,174 @@ impl AtlasReconstructor {
         self.plane_scratch = scratch;
         let _ = res?;
         Ok(&self.render_buf)
+    }
+
+    /// Progressive multi-layer append: executes `atlas_unpredict.wgsl` -> `atlas_unpack.wgsl`
+    /// -> `atlas_dequant.wgsl` for one `WSAP` layer in a single command submission and writes
+    /// its [`RenderGaussian`] records directly into `render_buffer[dst_offset..dst_offset + n]`
+    /// without clearing earlier layers.
+    ///
+    /// Call [`Self::reserve_render_capacity`] with `ProgressiveAtlasHeader::total_splat_count`
+    /// beforehand to guarantee zero buffer reallocations and zero copies across all layers.
+    /// If `render_buffer` must grow while `dst_offset > 0`, previously written layers in
+    /// `[0..dst_offset]` are preserved on the GPU via `copy_buffer_to_buffer`.
+    pub fn unpack_and_dequantize_layer_into(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        raw: &DecodedRawAtlasPlanes,
+        dst_offset: u32,
+    ) -> Result<&wgpu::Buffer, WgpuError> {
+        self.validate_device(device)?;
+        let pixels = validate_raw_planes(raw)?;
+        let (expected_words, raw_stride, _) = expected_raw_gpu_plane_words(&raw.header)?;
+        let count = raw.header.splat_count;
+        let total_needed = dst_offset
+            .checked_add(count)
+            .ok_or(WgpuError::InvalidInput("dst_offset + splat_count overflow"))?;
+        if total_needed > MAX_RECORDS {
+            return Err(WgpuError::InvalidInput(
+                "progressive layer total exceeds MAX_RECORDS",
+            ));
+        }
+
+        let predictors = raw.gpu_plane_predictors();
+        let (pred_lo, pred_hi) = pack_predictor_words(&predictors)?;
+
+        self.last_count = count;
+        if count == 0 {
+            return Ok(&self.render_buf);
+        }
+
+        // If `render_buf` must grow while earlier layers exist, preserve `[0..dst_offset]` on GPU.
+        let preserved_old_render = if (total_needed as usize) > self.output_cap_splats && dst_offset > 0
+        {
+            Some(self.render_buf.clone())
+        } else {
+            None
+        };
+        self.ensure_capacity(device, total_needed as usize, expected_words);
+
+        let mut scratch = std::mem::take(&mut self.plane_scratch);
+        pack_raw_planes_into_words(raw, pixels, &mut scratch);
+
+        let unpredict_params = AtlasUnpredictParams {
+            atlas_width: raw.header.atlas_width,
+            atlas_height: raw.header.atlas_height,
+            plane_stride_words: raw_stride,
+            flags: u32::from(raw.header.flags),
+            pred_lo,
+            pred_hi,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        let unpack_words = count.div_ceil(4);
+        let (unpack_wg_x, unpack_wg_y, unpack_row_stride) = compute_dispatch_grid(unpack_words);
+        let unpack_params = AtlasUnpackParams {
+            splat_count: count,
+            plane_stride_words: raw_stride,
+            flags: u32::from(raw.header.flags),
+            pos_bits: u32::from(raw.header.pos_bits),
+            dispatch_row_stride: unpack_row_stride,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        let (dq_x, dq_y, dq_row) = compute_dispatch_grid(count);
+        let dq_params = build_dequant_params(&raw.header, dq_row, dst_offset);
+
+        queue.write_buffer(
+            &self.unpredict_params_buf,
+            0,
+            bytemuck::bytes_of(&unpredict_params),
+        );
+        queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&unpack_params));
+        queue.write_buffer(&self.dequant_params_buf, 0, bytemuck::bytes_of(&dq_params));
+        queue.write_buffer(
+            &self.raw_planes_buf,
+            0,
+            bytemuck::cast_slice(&scratch[..expected_words]),
+        );
+        self.plane_scratch = scratch;
+
+        let job_count: u32 = if raw.header.compact_rot() { 13 } else { 14 };
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("subwsp-atlas-layer-append-encoder"),
+        });
+
+        if let Some(old_buf) = preserved_old_render {
+            let preserve_bytes = checked_buf_bytes(dst_offset as usize, size_of::<RenderGaussian>());
+            encoder.copy_buffer_to_buffer(&old_buf, 0, &self.render_buf, 0, preserve_bytes);
+        }
+
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("subwsp-atlas-layer-unpredict"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.unpredict_pipeline);
+            pass.set_bind_group(0, &self.unpredict_bg, &[]);
+            pass.dispatch_workgroups(job_count, 1, 1);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("subwsp-atlas-layer-unpack"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.bg, &[]);
+            pass.dispatch_workgroups(unpack_wg_x, unpack_wg_y, 1);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("subwsp-atlas-layer-dequant"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.dequant_pipeline);
+            pass.set_bind_group(0, &self.dequant_bg, &[]);
+            pass.dispatch_workgroups(dq_x, dq_y, 1);
+        }
+
+        let _ = queue.submit(std::iter::once(encoder.finish()));
+        self.render_count = if dst_offset == 0 {
+            count
+        } else {
+            self.render_count.max(total_needed)
+        };
+        Ok(&self.render_buf)
+    }
+
+    /// Synchronously read back `count` [`RenderGaussian`] records from [`Self::render_buffer`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn readback_render_buffer(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        count: u32,
+    ) -> Result<Vec<RenderGaussian>, WgpuError> {
+        self.validate_device(device)?;
+        if count as usize > self.output_cap_splats {
+            return Err(WgpuError::InvalidInput(
+                "readback count exceeds allocated render_buffer capacity",
+            ));
+        }
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let byte_len = checked_buf_bytes(count as usize, size_of::<RenderGaussian>());
+        self.ensure_readback_bytes(device, byte_len);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("subwsp-atlas-render-readback"),
+        });
+        let rb = self.readback_buf.as_ref().ok_or(WgpuError::ReadbackFailed(
+            "atlas readback staging buffer missing",
+        ))?;
+        encoder.copy_buffer_to_buffer(&self.render_buf, 0, rb, 0, byte_len);
+        let sub = queue.submit(std::iter::once(encoder.finish()));
+        self.readback_mapped_bytes(byte_len, Some(sub), |bytes| {
+            let recs: &[RenderGaussian] = bytemuck::cast_slice(bytes);
+            recs[..count as usize].to_vec()
+        })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1434,6 +1635,12 @@ impl AtlasReconstructor {
     #[inline]
     pub fn last_count(&self) -> u32 {
         self.last_count
+    }
+
+    /// Number of valid [`RenderGaussian`] records currently populated in [`Self::render_buffer`].
+    #[inline]
+    pub fn render_count(&self) -> u32 {
+        self.render_count
     }
 
     /// Current allocated output splat capacity before GPU buffer growth is required.

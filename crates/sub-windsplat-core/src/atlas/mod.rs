@@ -14,6 +14,7 @@
 
 mod math;
 pub mod pack;
+pub mod progressive;
 pub mod prune;
 pub mod simd;
 pub mod sort;
@@ -37,6 +38,15 @@ pub use pack::{
     GPU_PLANE_POS_Z_LO, GPU_PLANE_ROT_0, GPU_PLANE_ROT_1, GPU_PLANE_ROT_2, GPU_PLANE_ROT_3,
     GPU_PLANE_SCALE_X, GPU_PLANE_SCALE_Y, GPU_PLANE_SCALE_Z, GPU_PLANE_SH_DC_B, GPU_PLANE_SH_DC_G,
     GPU_PLANE_SH_DC_R,
+};
+#[cfg(feature = "zstd")]
+pub use progressive::encode_progressive_atlas;
+pub use progressive::{
+    encode_progressive_atlas_no_zstd, encode_progressive_atlas_with, extract_progressive_layer,
+    read_progressive_header, ProgressiveAtlasHeader, ProgressiveAtlasInfo,
+    ProgressiveAtlasOptions, ProgressiveLayerEntry, ProgressiveStreamDecoder,
+    MAX_PROGRESSIVE_LAYERS, PROGRESSIVE_HEADER_SIZE, PROGRESSIVE_LAYER_ENTRY_SIZE,
+    PROGRESSIVE_MAGIC, PROGRESSIVE_VERSION,
 };
 pub use prune::{
     evaluate_boundary_retention, prune_global_top_k_opacity, prune_local_competition, PruneResult,

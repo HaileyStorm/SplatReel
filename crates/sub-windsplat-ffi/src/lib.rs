@@ -8,11 +8,13 @@ use std::ptr;
 #[cfg(feature = "ruzstd")]
 use sub_windsplat_core::atlas::decode_atlas_ruzstd;
 #[cfg(feature = "zstd")]
-use sub_windsplat_core::atlas::{decode_atlas, encode_atlas};
+use sub_windsplat_core::atlas::{decode_atlas, encode_atlas, encode_progressive_atlas};
 use sub_windsplat_core::atlas::{
-    decode_atlas_no_zstd, encode_atlas_no_zstd, inspect_atlas, read_atlas_header, AtlasOptions,
-    AtlasPredictor, Gaussian3D, PlaneCodec, FLAG_COMPACT_ROT_8BIT, FLAG_HAS_SH1, FLAG_RANS_PLANES,
-    FLAG_ZSTD_PLANES,
+    decode_atlas_no_zstd, encode_atlas_no_zstd, encode_progressive_atlas_no_zstd,
+    extract_progressive_layer, inspect_atlas, read_atlas_header, read_progressive_header,
+    AtlasOptions, AtlasPredictor, Gaussian3D, PlaneCodec, ProgressiveAtlasOptions,
+    FLAG_COMPACT_ROT_8BIT, FLAG_HAS_SH1, FLAG_RANS_PLANES, FLAG_ZSTD_PLANES,
+    MAX_PROGRESSIVE_LAYERS,
 };
 #[cfg(feature = "ruzstd")]
 use sub_windsplat_core::RuzstdDecoder;
@@ -1347,12 +1349,13 @@ pub unsafe extern "C" fn sub_wsp_atlas_decode_ruzstd(
     }
 }
 
-/// Release a `SubWspAtlasBuffer` returned by `sub_wsp_atlas_encode()` and zero its fields.
+/// Release a `SubWspAtlasBuffer` returned by `sub_wsp_atlas_encode()` or
+/// `sub_wsp_atlas_lod_encode()` and zero its fields.
 /// Passing NULL or a zeroed buffer is a safe no-op. Preserves `sub_wsp_last_error()`.
 ///
 /// # Safety
 /// If `buf` is non-null and `buf.data` is non-null, `buf` must have been populated by
-/// `sub_wsp_atlas_encode()` and not already freed.
+/// `sub_wsp_atlas_encode()` or `sub_wsp_atlas_lod_encode()` and not already freed.
 #[no_mangle]
 pub unsafe extern "C" fn sub_wsp_atlas_free(buf: *mut SubWspAtlasBuffer) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -1360,7 +1363,7 @@ pub unsafe extern "C" fn sub_wsp_atlas_free(buf: *mut SubWspAtlasBuffer) {
             // SAFETY: `buf` is non-null and owned by caller.
             let b = unsafe { &mut *buf };
             if !b.data.is_null() {
-                // SAFETY: `data`/`len`/`_capacity` came from `Vec` via `sub_wsp_atlas_encode`.
+                // SAFETY: `data`/`len`/`_capacity` came from `Vec` via `sub_wsp_atlas*_encode`.
                 unsafe {
                     drop(Vec::from_raw_parts(b.data, b.len, b._capacity));
                 }
@@ -1370,4 +1373,367 @@ pub unsafe extern "C" fn sub_wsp_atlas_free(buf: *mut SubWspAtlasBuffer) {
             b._capacity = 0;
         }
     }));
+}
+
+// =========================================================================
+// Additive Progressive LOD Streaming (WSAP) FFI exports
+// =========================================================================
+
+/// Maximum progressive LOD layers supported in `SubWspAtlasLodInfo`.
+pub const SUB_WSP_ATLAS_MAX_LOD_LAYERS: usize = MAX_PROGRESSIVE_LAYERS;
+
+/// Per-layer metadata matching `SubWspAtlasLodLayerInfo` in `sub_windsplat.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SubWspAtlasLodLayerInfo {
+    pub layer_index: u8,
+    pub _reserved: [u8; 3],
+    pub byte_offset: u32,
+    pub byte_len: u32,
+    pub splat_count: u32,
+    pub layer_crc32: u32,
+}
+
+/// Parsed `WSAP` container metadata matching `SubWspAtlasLodInfo` in `sub_windsplat.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SubWspAtlasLodInfo {
+    pub version: u8,
+    pub layer_count: u8,
+    pub flags: u16,
+    pub total_splat_count: u32,
+    pub total_bytes: u32,
+    pub base_flags: u8,
+    pub pos_bits: u8,
+    pub _reserved: [u8; 2],
+    pub header_crc32: u32,
+    pub layers: [SubWspAtlasLodLayerInfo; SUB_WSP_ATLAS_MAX_LOD_LAYERS],
+}
+
+/// Encode `count` 3DGS Gaussians into a progressive `WSAP` container stored in `*out_buf`.
+///
+/// # Safety
+/// - `splats` must point to `count` readable `SubWspAtlasGaussian` records.
+/// - `base_options` may be NULL or point to a valid `SubWspAtlasOptions`.
+/// - `layer_fractions` may be NULL when `layer_count == 0`, else readable for `layer_count` floats.
+/// - `out_buf` must be aligned, writable, and disjoint from all input buffers.
+#[no_mangle]
+pub unsafe extern "C" fn sub_wsp_atlas_lod_encode(
+    splats: *const SubWspAtlasGaussian,
+    count: usize,
+    base_options: *const SubWspAtlasOptions,
+    layer_fractions: *const f32,
+    layer_count: usize,
+    out_buf: *mut SubWspAtlasBuffer,
+) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
+        if splats.is_null() || out_buf.is_null() {
+            set_last_error("null pointer passed to sub_wsp_atlas_lod_encode");
+            return SUB_WSP_ERR_NULL_POINTER;
+        }
+        if layer_fractions.is_null() && layer_count > 0 {
+            set_last_error("null layer_fractions with non-zero layer_count");
+            return SUB_WSP_ERR_NULL_POINTER;
+        }
+        if !layer_fractions.is_null() && (layer_count == 0 || layer_count > SUB_WSP_ATLAS_MAX_LOD_LAYERS)
+        {
+            set_last_error("invalid progressive layer_count (expected 1..=8)");
+            return SUB_WSP_ERR_INVALID_ARG;
+        }
+        if count == 0 {
+            set_last_error("empty splat array passed to sub_wsp_atlas_lod_encode");
+            return SUB_WSP_ERR_INVALID_ARG;
+        }
+        let Some(input_bytes) = count.checked_mul(std::mem::size_of::<SubWspAtlasGaussian>())
+        else {
+            set_last_error("splat count overflows byte length");
+            return SUB_WSP_ERR_INVALID_ARG;
+        };
+        if input_bytes > isize::MAX as usize {
+            set_last_error("splat array exceeds addressable range");
+            return SUB_WSP_ERR_INVALID_ARG;
+        }
+        let out_size = std::mem::size_of::<SubWspAtlasBuffer>();
+        if (splats as usize).checked_add(input_bytes).is_none()
+            || (out_buf as usize).checked_add(out_size).is_none()
+        {
+            set_last_error("buffer range overflows address space");
+            return SUB_WSP_ERR_INVALID_ARG;
+        }
+        if ranges_overlap(splats as usize, input_bytes, out_buf as usize, out_size) {
+            set_last_error("splats and out_buf must not overlap");
+            return SUB_WSP_ERR_INVALID_ARG;
+        }
+        if !base_options.is_null()
+            && ranges_overlap(
+                base_options as usize,
+                std::mem::size_of::<SubWspAtlasOptions>(),
+                out_buf as usize,
+                out_size,
+            )
+        {
+            set_last_error("base_options and out_buf must not overlap");
+            return SUB_WSP_ERR_INVALID_ARG;
+        }
+        if !layer_fractions.is_null() {
+            let frac_bytes = layer_count * std::mem::size_of::<f32>();
+            if (layer_fractions as usize).checked_add(frac_bytes).is_none() {
+                set_last_error("layer_fractions range overflows address space");
+                return SUB_WSP_ERR_INVALID_ARG;
+            }
+            if ranges_overlap(
+                layer_fractions as usize,
+                frac_bytes,
+                out_buf as usize,
+                out_size,
+            ) {
+                set_last_error("layer_fractions and out_buf must not overlap");
+                return SUB_WSP_ERR_INVALID_ARG;
+            }
+        }
+
+        // SAFETY: `out_buf` is non-null, aligned, writable, and disjoint from all inputs.
+        unsafe {
+            out_buf.write(SubWspAtlasBuffer::default());
+        }
+
+        let base_opts = if base_options.is_null() {
+            AtlasOptions::default()
+        } else {
+            // SAFETY: `base_options` is non-null and readable for `SubWspAtlasOptions`.
+            let c_opts = unsafe { &*base_options };
+            match AtlasOptions::try_from(c_opts) {
+                Ok(o) => o,
+                Err(msg) => {
+                    set_last_error(msg);
+                    return SUB_WSP_ERR_INVALID_ARG;
+                }
+            }
+        };
+
+        let prog_opts = if layer_fractions.is_null() {
+            ProgressiveAtlasOptions {
+                base_options: base_opts,
+                ..ProgressiveAtlasOptions::default()
+            }
+        } else {
+            // SAFETY: `layer_fractions` is non-null and readable for `layer_count` elements.
+            let fracs = unsafe { std::slice::from_raw_parts(layer_fractions, layer_count) };
+            ProgressiveAtlasOptions {
+                layer_fractions: fracs.to_vec(),
+                base_options: base_opts,
+            }
+        };
+
+        // SAFETY: `splats` is non-null and readable for `count` elements.
+        let c_slice = unsafe { std::slice::from_raw_parts(splats, count) };
+        let rust_splats: Vec<Gaussian3D> = c_slice.iter().map(Gaussian3D::from).collect();
+
+        let encoded_res = match prog_opts.base_options.plane_codec {
+            PlaneCodec::Zstd => {
+                #[cfg(feature = "zstd")]
+                {
+                    encode_progressive_atlas(&rust_splats, &prog_opts)
+                }
+                #[cfg(not(feature = "zstd"))]
+                {
+                    set_last_error("zstd encoder backend not enabled at compile time");
+                    return SUB_WSP_ERR_UNSUPPORTED;
+                }
+            }
+            PlaneCodec::Rans | PlaneCodec::Raw => {
+                encode_progressive_atlas_no_zstd(&rust_splats, &prog_opts)
+            }
+        };
+
+        match encoded_res {
+            Ok((mut bytes, _info)) => {
+                let ptr = bytes.as_mut_ptr();
+                let len = bytes.len();
+                let cap = bytes.capacity();
+                std::mem::forget(bytes);
+                // SAFETY: `out_buf` is non-null, aligned, and disjoint from all inputs.
+                unsafe {
+                    out_buf.write(SubWspAtlasBuffer {
+                        data: ptr,
+                        len,
+                        _capacity: cap,
+                    });
+                }
+                SUB_WSP_OK
+            }
+            Err(e) => {
+                set_last_error(e.to_string());
+                SUB_WSP_ERR_CODEC
+            }
+        }
+    }));
+
+    match res {
+        Ok(code) => code,
+        Err(payload) => {
+            record_panic(payload);
+            SUB_WSP_ERR_PANIC
+        }
+    }
+}
+
+/// Parse and validate a `WSAP` progressive container header and layer table.
+///
+/// # Safety
+/// - `data` must point to `len` readable bytes.
+/// - `out_info` must be aligned, writable, and disjoint from `data`.
+#[no_mangle]
+pub unsafe extern "C" fn sub_wsp_atlas_lod_info(
+    data: *const u8,
+    len: usize,
+    out_info: *mut SubWspAtlasLodInfo,
+) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
+        if data.is_null() || out_info.is_null() {
+            set_last_error("null pointer passed to sub_wsp_atlas_lod_info");
+            return SUB_WSP_ERR_NULL_POINTER;
+        }
+        if len == 0 || len > isize::MAX as usize {
+            set_last_error("invalid WSAP buffer length");
+            return SUB_WSP_ERR_INVALID_ARG;
+        }
+        if (data as usize).checked_add(len).is_none()
+            || (out_info as usize)
+                .checked_add(std::mem::size_of::<SubWspAtlasLodInfo>())
+                .is_none()
+        {
+            set_last_error("buffer range overflows address space");
+            return SUB_WSP_ERR_INVALID_ARG;
+        }
+        if ranges_overlap(
+            data as usize,
+            len,
+            out_info as usize,
+            std::mem::size_of::<SubWspAtlasLodInfo>(),
+        ) {
+            set_last_error("data and out_info must not overlap");
+            return SUB_WSP_ERR_INVALID_ARG;
+        }
+        // SAFETY: `data` is non-null and readable for `len` bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+        match read_progressive_header(bytes) {
+            Ok(h) => {
+                let mut c_info = SubWspAtlasLodInfo {
+                    version: h.version,
+                    layer_count: h.layer_count,
+                    flags: h.flags,
+                    total_splat_count: h.total_splat_count,
+                    total_bytes: h.total_bytes,
+                    base_flags: h.base_flags,
+                    pos_bits: h.pos_bits,
+                    _reserved: [0; 2],
+                    header_crc32: h.header_crc32,
+                    layers: [SubWspAtlasLodLayerInfo::default(); SUB_WSP_ATLAS_MAX_LOD_LAYERS],
+                };
+                for (dst, src) in c_info.layers.iter_mut().zip(h.layers.iter()) {
+                    *dst = SubWspAtlasLodLayerInfo {
+                        layer_index: src.layer_index,
+                        _reserved: [0; 3],
+                        byte_offset: src.byte_offset,
+                        byte_len: src.byte_len,
+                        splat_count: src.splat_count,
+                        layer_crc32: src.layer_crc32,
+                    };
+                }
+                // SAFETY: `out_info` is non-null, aligned, writable, and disjoint from `data`.
+                unsafe {
+                    out_info.write(c_info);
+                }
+                SUB_WSP_OK
+            }
+            Err(e) => {
+                set_last_error(e.to_string());
+                SUB_WSP_ERR_CODEC
+            }
+        }
+    }));
+
+    match res {
+        Ok(code) => code,
+        Err(payload) => {
+            record_panic(payload);
+            SUB_WSP_ERR_PANIC
+        }
+    }
+}
+
+/// Validate CRC-32C and extract a zero-copy pointer + length for embedded `WSA1` layer
+/// `layer_index` inside `data[..len]`.
+///
+/// # Safety
+/// - `data` must point to `len` readable bytes.
+/// - `out_layer_ptr` and `out_layer_len` must be aligned, writable, and mutually disjoint from
+///   each other and from `data`.
+#[no_mangle]
+pub unsafe extern "C" fn sub_wsp_atlas_lod_extract_layer(
+    data: *const u8,
+    len: usize,
+    layer_index: u32,
+    out_layer_ptr: *mut *const u8,
+    out_layer_len: *mut usize,
+) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
+        if data.is_null() || out_layer_ptr.is_null() || out_layer_len.is_null() {
+            set_last_error("null pointer passed to sub_wsp_atlas_lod_extract_layer");
+            return SUB_WSP_ERR_NULL_POINTER;
+        }
+        if len == 0 || len > isize::MAX as usize {
+            set_last_error("invalid WSAP buffer length");
+            return SUB_WSP_ERR_INVALID_ARG;
+        }
+        let ptr_sz = std::mem::size_of::<*const u8>();
+        let len_sz = std::mem::size_of::<usize>();
+        if (data as usize).checked_add(len).is_none()
+            || (out_layer_ptr as usize).checked_add(ptr_sz).is_none()
+            || (out_layer_len as usize).checked_add(len_sz).is_none()
+        {
+            set_last_error("buffer range overflows address space");
+            return SUB_WSP_ERR_INVALID_ARG;
+        }
+        if ranges_overlap(data as usize, len, out_layer_ptr as usize, ptr_sz)
+            || ranges_overlap(data as usize, len, out_layer_len as usize, len_sz)
+            || ranges_overlap(
+                out_layer_ptr as usize,
+                ptr_sz,
+                out_layer_len as usize,
+                len_sz,
+            )
+        {
+            set_last_error("overlapping pointers passed to sub_wsp_atlas_lod_extract_layer");
+            return SUB_WSP_ERR_INVALID_ARG;
+        }
+        // SAFETY: `data` is non-null and readable for `len` bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+        match extract_progressive_layer(bytes, layer_index as usize) {
+            Ok(slice) => {
+                // SAFETY: `out_layer_ptr` and `out_layer_len` are non-null, aligned, and disjoint.
+                unsafe {
+                    out_layer_ptr.write(slice.as_ptr());
+                    out_layer_len.write(slice.len());
+                }
+                SUB_WSP_OK
+            }
+            Err(e) => {
+                set_last_error(e.to_string());
+                SUB_WSP_ERR_CODEC
+            }
+        }
+    }));
+
+    match res {
+        Ok(code) => code,
+        Err(payload) => {
+            record_panic(payload);
+            SUB_WSP_ERR_PANIC
+        }
+    }
 }

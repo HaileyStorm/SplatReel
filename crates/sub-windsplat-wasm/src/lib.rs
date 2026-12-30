@@ -6,10 +6,11 @@
 
 use sub_windsplat_core::atlas::{
     decode_atlas_planes_ruzstd, decode_atlas_raw_planes_ruzstd, inspect_atlas, AtlasHeader,
-    DecodedAtlasPlanes, PlaneId, GPU_PLANE_OPACITY, GPU_PLANE_POS_X_HI, GPU_PLANE_POS_X_LO,
-    GPU_PLANE_POS_Y_HI, GPU_PLANE_POS_Y_LO, GPU_PLANE_POS_Z_HI, GPU_PLANE_POS_Z_LO,
-    GPU_PLANE_ROT_0, GPU_PLANE_ROT_1, GPU_PLANE_ROT_2, GPU_PLANE_ROT_3, GPU_PLANE_SCALE_X,
-    GPU_PLANE_SCALE_Y, GPU_PLANE_SCALE_Z, GPU_PLANE_SH_DC_B, GPU_PLANE_SH_DC_G, GPU_PLANE_SH_DC_R,
+    DecodedAtlasPlanes, PlaneId, ProgressiveStreamDecoder, GPU_PLANE_OPACITY, GPU_PLANE_POS_X_HI,
+    GPU_PLANE_POS_X_LO, GPU_PLANE_POS_Y_HI, GPU_PLANE_POS_Y_LO, GPU_PLANE_POS_Z_HI,
+    GPU_PLANE_POS_Z_LO, GPU_PLANE_ROT_0, GPU_PLANE_ROT_1, GPU_PLANE_ROT_2, GPU_PLANE_ROT_3,
+    GPU_PLANE_SCALE_X, GPU_PLANE_SCALE_Y, GPU_PLANE_SCALE_Z, GPU_PLANE_SH_DC_B, GPU_PLANE_SH_DC_G,
+    GPU_PLANE_SH_DC_R,
 };
 use sub_windsplat_core::{Decoder, Error, RuzstdDecoder};
 use wasm_bindgen::prelude::*;
@@ -467,6 +468,257 @@ impl AtlasDecoder {
     }
 }
 
+/// Incremental WebAssembly streaming decoder for progressive LOD `WSAP` containers.
+///
+/// Push arbitrary HTTP / MoQ byte chunks via [`Self::push_chunk`]; as soon as Layer 0
+/// arrives and passes CRC-32C validation, callers can decode and render Layer 0 immediately
+/// while refinement layers continue downloading. Backed by pure-Rust `ruzstd` + `rANS`
+/// with zero `unsafe` code.
+#[wasm_bindgen]
+pub struct ProgressiveAtlasDecoder {
+    inner: ProgressiveStreamDecoder,
+}
+
+impl Default for ProgressiveAtlasDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ProgressiveAtlasDecoder {
+    fn push_chunk_inner(&mut self, chunk: &[u8]) -> Result<usize, Error> {
+        self.inner.push_bytes(chunk)
+    }
+
+    fn header_info_inner(&self) -> Result<Vec<u32>, Error> {
+        let h = self
+            .inner
+            .header()
+            .ok_or(Error::Invalid("WSAP header not yet received"))?;
+        let mut out = Vec::with_capacity(7 + h.layers.len() * 2);
+        out.push(u32::from(h.version));
+        out.push(u32::from(h.layer_count));
+        out.push(u32::from(h.flags));
+        out.push(h.total_splat_count);
+        out.push(h.total_bytes);
+        out.push(u32::from(h.base_flags));
+        out.push(u32::from(h.pos_bits));
+        for l in &h.layers {
+            out.push(l.splat_count);
+            out.push(l.byte_len);
+        }
+        Ok(out)
+    }
+
+    fn layer_slice(&self, layer_idx: usize) -> Result<&[u8], Error> {
+        self.inner
+            .layer_bytes(layer_idx)
+            .ok_or(Error::Invalid("WSAP layer not yet available"))
+    }
+
+    fn layer_predictors_inner(&self, layer_idx: usize) -> Result<Vec<u32>, Error> {
+        let info = inspect_atlas(self.layer_slice(layer_idx)?)?;
+        let mut preds = [0u32; 17];
+        for entry in &info.planes {
+            if let Some(slot) = gpu_plane_slot(entry.plane_id) {
+                preds[slot] = u32::from(entry.predictor as u8);
+            }
+        }
+        Ok(preds.to_vec())
+    }
+
+    fn decode_layer_raw_gpu_plane_words_inner(&self, layer_idx: usize) -> Result<Vec<u32>, Error> {
+        Ok(decode_atlas_raw_planes_ruzstd(self.layer_slice(layer_idx)?)?.to_gpu_raw_plane_words())
+    }
+
+    fn decode_layer_packed_splats_inner(&self, layer_idx: usize) -> Result<Vec<u32>, Error> {
+        let planes = decode_atlas_planes_ruzstd(self.layer_slice(layer_idx)?)?;
+        Ok(pack_planes_to_flat_u32(&planes))
+    }
+
+    fn decode_layer_positions_inner(&self, layer_idx: usize) -> Result<Vec<f32>, Error> {
+        let planes = decode_atlas_planes_ruzstd(self.layer_slice(layer_idx)?)?;
+        Ok(planes.unpack_positions_f32())
+    }
+
+    fn decode_layer_attributes_inner(&self, layer_idx: usize) -> Result<Vec<f32>, Error> {
+        let planes = decode_atlas_planes_ruzstd(self.layer_slice(layer_idx)?)?;
+        Ok(planes.unpack_attributes_f32())
+    }
+}
+
+#[wasm_bindgen]
+impl ProgressiveAtlasDecoder {
+    /// Create a new empty progressive `WSAP` stream decoder.
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> ProgressiveAtlasDecoder {
+        ProgressiveAtlasDecoder {
+            inner: ProgressiveStreamDecoder::new(),
+        }
+    }
+
+    /// Push the next downloaded byte chunk into the stream.
+    ///
+    /// Returns the number of CRC-verified layers ready to decode.
+    #[wasm_bindgen]
+    pub fn push_chunk(&mut self, chunk: &[u8]) -> Result<usize, JsValue> {
+        self.push_chunk_inner(chunk).map_err(to_js_error)
+    }
+
+    /// Whether the `WSAP` header and layer table have been received and verified.
+    #[wasm_bindgen]
+    pub fn has_header(&self) -> bool {
+        self.inner.header().is_some()
+    }
+
+    /// Whether all layers of the `WSAP` stream have arrived and passed CRC-32C validation.
+    #[wasm_bindgen]
+    pub fn is_complete(&self) -> bool {
+        self.inner.is_complete()
+    }
+
+    /// Number of layers declared in the `WSAP` header (`0` until header arrives).
+    #[wasm_bindgen]
+    pub fn layer_count(&self) -> u8 {
+        self.inner.header().map_or(0, |h| h.layer_count)
+    }
+
+    /// Total splat count across all layers (`0` until header arrives).
+    #[wasm_bindgen]
+    pub fn total_splat_count(&self) -> u32 {
+        self.inner.header().map_or(0, |h| h.total_splat_count)
+    }
+
+    /// Total stream byte size (`0` until header arrives).
+    #[wasm_bindgen]
+    pub fn total_bytes(&self) -> u32 {
+        self.inner.header().map_or(0, |h| h.total_bytes)
+    }
+
+    /// Total number of CRC-verified layers received so far (`0..=layer_count`).
+    #[wasm_bindgen]
+    pub fn completed_layer_count(&self) -> usize {
+        self.inner.completed_layer_count()
+    }
+
+    /// Number of unconsumed layers queued for [`Self::take_next_layer_bytes`].
+    #[wasm_bindgen]
+    pub fn ready_layer_count(&self) -> usize {
+        self.inner.ready_layer_count()
+    }
+
+    /// Compact `Uint32Array` summary of the parsed `WSAP` header:
+    /// `[version, layer_count, flags, total_splat_count, total_bytes, base_flags, pos_bits,
+    ///   layer0_splats, layer0_bytes, ...]`.
+    #[wasm_bindgen]
+    pub fn header_info(&self) -> Result<Vec<u32>, JsValue> {
+        self.header_info_inner().map_err(to_js_error)
+    }
+
+    /// Splat count in layer `layer_idx`.
+    #[wasm_bindgen]
+    pub fn layer_splat_count(&self, layer_idx: usize) -> Result<u32, JsValue> {
+        let h = self
+            .inner
+            .header()
+            .ok_or_else(|| to_js_error(Error::Invalid("WSAP header not yet received")))?;
+        h.layers
+            .get(layer_idx)
+            .map(|l| l.splat_count)
+            .ok_or_else(|| to_js_error(Error::Invalid("WSAP layer index out of range")))
+    }
+
+    /// Embedded `WSA1` header geometry `[atlas_width, atlas_height, splat_count, flags, pos_bits]`
+    /// for completed layer `layer_idx`.
+    #[wasm_bindgen]
+    pub fn layer_atlas_dimensions(&self, layer_idx: usize) -> Result<Vec<u32>, JsValue> {
+        let info = inspect_atlas(self.layer_slice(layer_idx).map_err(to_js_error)?)
+            .map_err(to_js_error)?;
+        let h = info.header;
+        Ok(vec![
+            h.atlas_width,
+            h.atlas_height,
+            h.splat_count,
+            u32::from(h.flags),
+            u32::from(h.pos_bits),
+        ])
+    }
+
+    /// Metric position bounds `[min_x, min_y, min_z, max_x, max_y, max_z]` for completed layer `layer_idx`.
+    #[wasm_bindgen]
+    pub fn layer_pos_bounds(&self, layer_idx: usize) -> Result<Vec<f32>, JsValue> {
+        let info = inspect_atlas(self.layer_slice(layer_idx).map_err(to_js_error)?)
+            .map_err(to_js_error)?;
+        let h = info.header;
+        Ok(vec![
+            h.pos_min_m[0],
+            h.pos_min_m[1],
+            h.pos_min_m[2],
+            h.pos_max_m[0],
+            h.pos_max_m[1],
+            h.pos_max_m[2],
+        ])
+    }
+
+    /// Attribute dequantization bounds `[scale_log_min, scale_log_max, sh_min, sh_max, opacity_min, opacity_max]`
+    /// for completed layer `layer_idx`.
+    #[wasm_bindgen]
+    pub fn layer_scale_sh_bounds(&self, layer_idx: usize) -> Result<Vec<f32>, JsValue> {
+        let info = inspect_atlas(self.layer_slice(layer_idx).map_err(to_js_error)?)
+            .map_err(to_js_error)?;
+        let h = info.header;
+        Ok(vec![
+            h.scale_log_min,
+            h.scale_log_max,
+            h.sh_min,
+            h.sh_max,
+            h.opacity_min,
+            h.opacity_max,
+        ])
+    }
+
+    /// 17-element `Uint32Array` of 2D predictor IDs for `atlas_unpredict.wgsl` on completed layer `layer_idx`.
+    #[wasm_bindgen]
+    pub fn layer_predictors(&self, layer_idx: usize) -> Result<Vec<u32>, JsValue> {
+        self.layer_predictors_inner(layer_idx).map_err(to_js_error)
+    }
+
+    /// Decode raw post-entropy `W x H` plane words (`Uint32Array`) for completed layer `layer_idx`
+    /// ready for GPU `atlas_unpredict.wgsl`.
+    #[wasm_bindgen]
+    pub fn decode_layer_raw_gpu_plane_words(&self, layer_idx: usize) -> Result<Vec<u32>, JsValue> {
+        self.decode_layer_raw_gpu_plane_words_inner(layer_idx)
+            .map_err(to_js_error)
+    }
+
+    /// Decode completed layer `layer_idx` directly into packed `4 * N` `u32` splats (`Uint32Array`).
+    #[wasm_bindgen]
+    pub fn decode_layer_packed_splats(&self, layer_idx: usize) -> Result<Vec<u32>, JsValue> {
+        self.decode_layer_packed_splats_inner(layer_idx)
+            .map_err(to_js_error)
+    }
+
+    /// Decode completed layer `layer_idx` positions into `3 * N` `f32` (`Float32Array`).
+    #[wasm_bindgen]
+    pub fn decode_layer_positions(&self, layer_idx: usize) -> Result<Vec<f32>, JsValue> {
+        self.decode_layer_positions_inner(layer_idx)
+            .map_err(to_js_error)
+    }
+
+    /// Decode completed layer `layer_idx` SH0 attributes into `14 * N` `f32` (`Float32Array`).
+    #[wasm_bindgen]
+    pub fn decode_layer_attributes(&self, layer_idx: usize) -> Result<Vec<f32>, JsValue> {
+        self.decode_layer_attributes_inner(layer_idx)
+            .map_err(to_js_error)
+    }
+
+    /// Pop the next ready embedded `WSA1` layer payload bytes from the streaming queue.
+    #[wasm_bindgen]
+    pub fn take_next_layer_bytes(&mut self) -> Option<Vec<u8>> {
+        self.inner.take_next_layer_bytes().map(|(_, bytes)| bytes)
+    }
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
@@ -666,5 +918,68 @@ mod tests {
 
         // Reject corrupt header/magic cleanly.
         assert!(AtlasDecoder::from_bytes_inner(b"BAD!1234".to_vec()).is_err());
+    }
+
+    #[test]
+    fn wasm_progressive_atlas_decoder_streams_chunks_and_decodes_layers() {
+        use sub_windsplat_core::atlas::{
+            decode_atlas_planes, decode_atlas_raw_planes, encode_progressive_atlas,
+            extract_progressive_layer, generate_synthetic_canopy_asset, ProgressiveAtlasOptions,
+        };
+
+        let splats = generate_synthetic_canopy_asset(640, 123, false);
+        let opts = ProgressiveAtlasOptions::default();
+        let (wsap, info) = encode_progressive_atlas(&splats, &opts).unwrap();
+
+        let mut dec = ProgressiveAtlasDecoder::new();
+        assert!(!dec.has_header());
+        assert!(!dec.is_complete());
+
+        let mut saw_layer0_early = false;
+        for chunk in wsap.chunks(257) {
+            dec.push_chunk_inner(chunk).unwrap();
+            if dec.completed_layer_count() >= 1 && !dec.is_complete() {
+                saw_layer0_early = true;
+            }
+        }
+        assert!(saw_layer0_early, "Layer 0 must become ready before stream completes");
+        assert!(dec.has_header());
+        assert!(dec.is_complete());
+        assert_eq!(dec.layer_count(), 3);
+        assert_eq!(dec.total_splat_count(), info.header.total_splat_count);
+        assert_eq!(dec.total_bytes(), wsap.len() as u32);
+        assert_eq!(dec.completed_layer_count(), 3);
+
+        let hinfo = dec.header_info_inner().unwrap();
+        assert_eq!(hinfo[0], 1);
+        assert_eq!(hinfo[1], 3);
+        assert_eq!(hinfo[3], info.header.total_splat_count);
+
+        for layer_idx in 0..3 {
+            let ref_layer = extract_progressive_layer(&wsap, layer_idx).unwrap();
+            let ref_raw = decode_atlas_raw_planes(ref_layer).unwrap();
+            let ref_planes = decode_atlas_planes(ref_layer).unwrap();
+
+            assert_eq!(
+                dec.layer_predictors_inner(layer_idx).unwrap(),
+                ref_raw.gpu_plane_predictors().to_vec()
+            );
+            assert_eq!(
+                dec.decode_layer_raw_gpu_plane_words_inner(layer_idx).unwrap(),
+                ref_raw.to_gpu_raw_plane_words()
+            );
+            assert_eq!(
+                dec.decode_layer_packed_splats_inner(layer_idx).unwrap(),
+                ref_planes.pack_gpu_splats_flat()
+            );
+            assert_eq!(
+                dec.decode_layer_positions_inner(layer_idx).unwrap(),
+                ref_planes.unpack_positions_f32()
+            );
+            assert_eq!(
+                dec.decode_layer_attributes_inner(layer_idx).unwrap(),
+                ref_planes.unpack_attributes_f32()
+            );
+        }
     }
 }

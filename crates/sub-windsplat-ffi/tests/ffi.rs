@@ -6,14 +6,15 @@ use std::ptr;
 
 use sub_windsplat::{
     sub_wsp_atlas_decode, sub_wsp_atlas_decode_ruzstd, sub_wsp_atlas_encode, sub_wsp_atlas_free,
-    sub_wsp_atlas_info, sub_wsp_atlas_options_default, sub_wsp_close, sub_wsp_decode,
+    sub_wsp_atlas_info, sub_wsp_atlas_lod_encode, sub_wsp_atlas_lod_extract_layer,
+    sub_wsp_atlas_lod_info, sub_wsp_atlas_options_default, sub_wsp_close, sub_wsp_decode,
     sub_wsp_entry_info, sub_wsp_find_tick, sub_wsp_info, sub_wsp_last_error, sub_wsp_open_bytes,
     sub_wsp_open_bytes_ruzstd, sub_wsp_verify, sub_wsp_version, SubWspAtlasBuffer,
-    SubWspAtlasGaussian, SubWspAtlasInfo, SubWspAtlasOptions, SubWspEntryInfo, SubWspStreamInfo,
-    SUB_WSP_ATLAS_CODEC_RANS, SUB_WSP_ATLAS_CODEC_ZSTD, SUB_WSP_ATLAS_FLAG_COMPACT_ROT_8BIT,
-    SUB_WSP_ATLAS_FLAG_HAS_SH1, SUB_WSP_ATLAS_FLAG_RANS_PLANES, SUB_WSP_ATLAS_FLAG_ZSTD_PLANES,
-    SUB_WSP_ERR_BUFFER_TOO_SMALL, SUB_WSP_ERR_CODEC, SUB_WSP_ERR_INVALID_ARG,
-    SUB_WSP_ERR_NULL_POINTER, SUB_WSP_OK,
+    SubWspAtlasGaussian, SubWspAtlasInfo, SubWspAtlasLodInfo, SubWspAtlasOptions, SubWspEntryInfo,
+    SubWspStreamInfo, SUB_WSP_ATLAS_CODEC_RANS, SUB_WSP_ATLAS_CODEC_ZSTD,
+    SUB_WSP_ATLAS_FLAG_COMPACT_ROT_8BIT, SUB_WSP_ATLAS_FLAG_HAS_SH1,
+    SUB_WSP_ATLAS_FLAG_RANS_PLANES, SUB_WSP_ATLAS_FLAG_ZSTD_PLANES, SUB_WSP_ERR_BUFFER_TOO_SMALL,
+    SUB_WSP_ERR_CODEC, SUB_WSP_ERR_INVALID_ARG, SUB_WSP_ERR_NULL_POINTER, SUB_WSP_OK,
 };
 use sub_windsplat_core::atlas::{
     generate_synthetic_canopy_asset, quaternion_dot_abs, quaternion_to_rotation_matrix,
@@ -493,5 +494,147 @@ fn ffi_atlas_roundtrip_zstd_ruzstd_and_rans() {
             assert!((det - 1.0).abs() < 1e-3);
         }
         sub_wsp_atlas_free(&mut rans_buf);
+    }
+}
+
+#[test]
+fn ffi_atlas_lod_roundtrip_and_safety() {
+    let cloud = generate_synthetic_canopy_asset(512, 0x10D0_0001, false);
+    let c_splats: Vec<SubWspAtlasGaussian> = cloud.iter().map(SubWspAtlasGaussian::from).collect();
+
+    unsafe {
+        // Null / invalid / overlap checks.
+        let mut buf = SubWspAtlasBuffer::default();
+        assert_eq!(
+            sub_wsp_atlas_lod_encode(ptr::null(), 8, ptr::null(), ptr::null(), 0, &mut buf),
+            SUB_WSP_ERR_NULL_POINTER
+        );
+        assert_eq!(
+            sub_wsp_atlas_lod_encode(c_splats.as_ptr(), 8, ptr::null(), ptr::null(), 2, &mut buf),
+            SUB_WSP_ERR_NULL_POINTER
+        );
+        let fracs = [0.2f32, 0.3, 0.5];
+        assert_eq!(
+            sub_wsp_atlas_lod_encode(c_splats.as_ptr(), 8, ptr::null(), fracs.as_ptr(), 9, &mut buf),
+            SUB_WSP_ERR_INVALID_ARG
+        );
+
+        let mut overlap_splat = c_splats[0];
+        let saved_splat = overlap_splat;
+        assert_eq!(
+            sub_wsp_atlas_lod_encode(
+                &overlap_splat,
+                1,
+                ptr::null(),
+                ptr::null(),
+                0,
+                (&mut overlap_splat as *mut SubWspAtlasGaussian).cast::<SubWspAtlasBuffer>(),
+            ),
+            SUB_WSP_ERR_INVALID_ARG
+        );
+        assert_eq!(overlap_splat, saved_splat);
+
+        let mut lod_info = SubWspAtlasLodInfo::default();
+        assert_eq!(
+            sub_wsp_atlas_lod_info(ptr::null(), 32, &mut lod_info),
+            SUB_WSP_ERR_NULL_POINTER
+        );
+        let bad = [0x55u8; 64];
+        assert_eq!(
+            sub_wsp_atlas_lod_info(bad.as_ptr(), bad.len(), &mut lod_info),
+            SUB_WSP_ERR_CODEC
+        );
+
+        // 3-layer Zstd WSAP encode -> info -> zero-copy extract -> decode + ruzstd parity.
+        let mut opts = SubWspAtlasOptions::default();
+        sub_wsp_atlas_options_default(&mut opts);
+        opts.retention_ratio = 0.5;
+        opts.plane_codec = SUB_WSP_ATLAS_CODEC_ZSTD;
+
+        assert_eq!(
+            sub_wsp_atlas_lod_encode(
+                c_splats.as_ptr(),
+                c_splats.len(),
+                &opts,
+                fracs.as_ptr(),
+                fracs.len(),
+                &mut buf,
+            ),
+            SUB_WSP_OK,
+            "lod encode failed: {}",
+            last_error_str()
+        );
+        assert!(!buf.data.is_null());
+        assert!(buf.len > 32);
+
+        assert_eq!(
+            sub_wsp_atlas_lod_info(buf.data, buf.len, &mut lod_info),
+            SUB_WSP_OK
+        );
+        assert_eq!(lod_info.version, 1);
+        assert_eq!(lod_info.layer_count, 3);
+        assert_eq!(lod_info.total_splat_count, 256);
+        assert_eq!(lod_info.total_bytes as usize, buf.len);
+
+        let mut total_decoded = 0usize;
+        for layer in 0u32..3 {
+            let mut layer_ptr: *const u8 = ptr::null();
+            let mut layer_len: usize = 0;
+            assert_eq!(
+                sub_wsp_atlas_lod_extract_layer(
+                    buf.data,
+                    buf.len,
+                    layer,
+                    &mut layer_ptr,
+                    &mut layer_len,
+                ),
+                SUB_WSP_OK
+            );
+            assert_eq!(layer_len, lod_info.layers[layer as usize].byte_len as usize);
+
+            let mut ainfo = SubWspAtlasInfo::default();
+            assert_eq!(sub_wsp_atlas_info(layer_ptr, layer_len, &mut ainfo), SUB_WSP_OK);
+            assert_eq!(ainfo.splat_count, lod_info.layers[layer as usize].splat_count);
+
+            let n = ainfo.splat_count as usize;
+            let mut out_z = vec![SubWspAtlasGaussian::default(); n];
+            let mut got_z = 0usize;
+            assert_eq!(
+                sub_wsp_atlas_decode(layer_ptr, layer_len, out_z.as_mut_ptr(), n, &mut got_z),
+                SUB_WSP_OK
+            );
+            assert_eq!(got_z, n);
+
+            #[cfg(feature = "ruzstd")]
+            {
+                let mut out_r = vec![SubWspAtlasGaussian::default(); n];
+                let mut got_r = 0usize;
+                assert_eq!(
+                    sub_wsp_atlas_decode_ruzstd(
+                        layer_ptr,
+                        layer_len,
+                        out_r.as_mut_ptr(),
+                        n,
+                        &mut got_r,
+                    ),
+                    SUB_WSP_OK
+                );
+                assert_eq!(got_r, n);
+                assert_eq!(out_z, out_r);
+            }
+            total_decoded += got_z;
+        }
+        assert_eq!(total_decoded, lod_info.total_splat_count as usize);
+
+        // Out-of-range layer index fails cleanly.
+        let mut bad_ptr: *const u8 = ptr::null();
+        let mut bad_len: usize = 0;
+        assert_eq!(
+            sub_wsp_atlas_lod_extract_layer(buf.data, buf.len, 3, &mut bad_ptr, &mut bad_len),
+            SUB_WSP_ERR_CODEC
+        );
+
+        sub_wsp_atlas_free(&mut buf);
+        assert!(buf.data.is_null());
     }
 }

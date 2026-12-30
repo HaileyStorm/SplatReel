@@ -1,6 +1,7 @@
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 use sub_windsplat_wgpu::{
-    ATLAS_DEQUANT_WGSL, ATLAS_UNPACK_WGSL, ATLAS_UNPREDICT_WGSL, SHADER_MODULES,
+    ATLAS_DEPTH_KEYS_WGSL, ATLAS_DEQUANT_WGSL, ATLAS_GPU_ENCODE_WGSL, ATLAS_RADIX_SORT_WGSL,
+    ATLAS_UNPACK_WGSL, ATLAS_UNPREDICT_WGSL, SHADER_MODULES,
 };
 
 #[test]
@@ -10,6 +11,9 @@ fn all_wgsl_modules_parse_and_validate_with_baseline_capabilities() {
         ("atlas_unpredict.wgsl", ATLAS_UNPREDICT_WGSL),
         ("atlas_unpack.wgsl", ATLAS_UNPACK_WGSL),
         ("atlas_dequant.wgsl", ATLAS_DEQUANT_WGSL),
+        ("atlas_depth_keys.wgsl", ATLAS_DEPTH_KEYS_WGSL),
+        ("atlas_radix_sort.wgsl", ATLAS_RADIX_SORT_WGSL),
+        ("atlas_gpu_encode.wgsl", ATLAS_GPU_ENCODE_WGSL),
     ] {
         assert!(
             SHADER_MODULES

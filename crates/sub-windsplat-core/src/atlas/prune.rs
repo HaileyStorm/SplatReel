@@ -517,6 +517,104 @@ pub fn prune_local_competition(splats: &[Gaussian3D], opts: &AtlasOptions) -> Pr
     }
 }
 
+/// Per-kept-splat metadata returned by [`prune_local_competition_detailed`] for progressive
+/// silhouette-first layer partitioning (`WSAP`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KeptSplatMeta {
+    pub orig_idx: usize,
+    pub importance: f32,
+    pub boundary_score: f32,
+    /// `true` for the single highest-importance retained splat in each occupied exterior cell.
+    pub is_boundary_rep: bool,
+}
+
+pub(crate) struct DetailedPruneResult {
+    pub kept: Vec<KeptSplatMeta>,
+    pub occupied_cells: u32,
+    pub boundary_cells_total: u32,
+    pub boundary_cells_retained: u32,
+}
+
+/// Stage 1 pruning variant that also returns per-kept-splat boundary representative flags and
+/// importance scores so progressive LOD encoding can pack exterior silhouettes into Layer 0.
+pub(crate) fn prune_local_competition_detailed(
+    splats: &[Gaussian3D],
+    opts: &AtlasOptions,
+) -> DetailedPruneResult {
+    let base = prune_local_competition(splats, opts);
+    let n = splats.len();
+    if n == 0 || base.kept_indices.is_empty() {
+        return DetailedPruneResult {
+            kept: Vec::new(),
+            occupied_cells: base.occupied_cells,
+            boundary_cells_total: base.boundary_cells_total,
+            boundary_cells_retained: base.boundary_cells_retained,
+        };
+    }
+
+    let g = opts.grid_resolution.clamp(4, 64) as usize;
+    let g_max = g - 1;
+    let g2 = g * g;
+    let g3 = g2 * g;
+    let p = g + 2;
+    let p2 = p * p;
+    let p3 = p2 * p;
+    let (lo, hi) = compute_pos_bounds(splats);
+    let gf = g as f32;
+    let scale_g = [
+        if hi[0] > lo[0] { gf / (hi[0] - lo[0]) } else { 0.0 },
+        if hi[1] > lo[1] { gf / (hi[1] - lo[1]) } else { 0.0 },
+        if hi[2] > lo[2] { gf / (hi[2] - lo[2]) } else { 0.0 },
+    ];
+
+    // Reconstruct full-cloud padded occupancy so boundary cells match Stage 1 exactly.
+    let mut occ = vec![0u8; p3];
+    for s in splats {
+        let cx = cell_coord_scaled(s.pos[0], lo[0], scale_g[0], g_max);
+        let cy = cell_coord_scaled(s.pos[1], lo[1], scale_g[1], g_max);
+        let cz = cell_coord_scaled(s.pos[2], lo[2], scale_g[2], g_max);
+        occ[(cz + 1) * p2 + (cy + 1) * p + (cx + 1)] = 1;
+    }
+
+    // Track the single highest-importance kept splat in each exterior boundary cell.
+    let mut best_in_cell: Vec<(f32, usize)> = vec![(f32::NEG_INFINITY, usize::MAX); g3];
+    let mut kept = Vec::with_capacity(base.kept_indices.len());
+    for (k_pos, &orig_idx) in base.kept_indices.iter().enumerate() {
+        let s = &splats[orig_idx];
+        let cx = cell_coord_scaled(s.pos[0], lo[0], scale_g[0], g_max);
+        let cy = cell_coord_scaled(s.pos[1], lo[1], scale_g[1], g_max);
+        let cz = cell_coord_scaled(s.pos[2], lo[2], scale_g[2], g_max);
+        let cid = cz * g2 + cy * g + cx;
+        let bscore = padded_boundary_score(&occ, cx, cy, cz, p, p2);
+        let imp = base_importance(s);
+        if bscore > 0.0 {
+            let entry = &mut best_in_cell[cid];
+            if imp > entry.0 || (imp == entry.0 && orig_idx < entry.1) {
+                *entry = (imp, k_pos);
+            }
+        }
+        kept.push(KeptSplatMeta {
+            orig_idx,
+            importance: imp,
+            boundary_score: bscore,
+            is_boundary_rep: false,
+        });
+    }
+
+    for &(_, k_pos) in &best_in_cell {
+        if k_pos != usize::MAX {
+            kept[k_pos].is_boundary_rep = true;
+        }
+    }
+
+    DetailedPruneResult {
+        kept,
+        occupied_cells: base.occupied_cells,
+        boundary_cells_total: base.boundary_cells_total,
+        boundary_cells_retained: base.boundary_cells_retained,
+    }
+}
+
 /// Baseline global top-k opacity pruning (for silhouette retention A/B verification).
 pub fn prune_global_top_k_opacity(splats: &[Gaussian3D], target_count: usize) -> Vec<usize> {
     let n = splats.len();

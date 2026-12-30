@@ -7,7 +7,7 @@
 struct AtlasDequantParams {
     splat_count: u32,
     dispatch_row_stride: u32,
-    _pad0: u32,
+    dst_offset: u32,
     _pad1: u32,
     pos_min_m: vec4<f32>,
     pos_step_m: vec4<f32>,
@@ -83,7 +83,7 @@ fn atlas_dequant(@builtin(global_invocation_id) gid: vec3<u32>) {
     let logit_op = f32((w3 >> 24u) & 0xffu) * params.attr_step.z + params.attr_min.z;
     let alpha = 1.0 / (1.0 + exp(-clamp(logit_op, -80.0, 80.0)));
 
-    render_out[idx] = RenderGaussian(
+    render_out[params.dst_offset + idx] = RenderGaussian(
         vec4<f32>(px, py, pz, alpha),
         vec4<f32>(scale_lin, logit_op),
         q,
