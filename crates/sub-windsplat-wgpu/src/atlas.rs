@@ -1,20 +1,25 @@
-//! Portable `wgpu` WGSL GPU compute unpacker for AtlasLC (`WSA1`) 2D attribute atlases.
+//! Portable `wgpu` WGSL GPU compute pipeline for AtlasLC (`WSA1`) 2D attribute atlases.
 //!
-//! Takes decoded quantized 2D attribute planes ([`DecodedAtlasPlanes`]) and unpacks them
-//! directly on the GPU via `atlas_unpack.wgsl` into a 16-byte-per-splat `array<vec4<u32>>`
-//! storage buffer (`STORAGE | COPY_SRC | VERTEX`), bit-identical to
-//! [`DecodedAtlasPlanes::pack_gpu_splats`].
+//! Supports three composable GPU stages (`naga::Capabilities::empty()`):
+//! 1. **`atlas_unpredict.wgsl`** — GPU 2D inverse spatial prediction (`RAW`, `LEFT_DELTA`,
+//!    `MED_2D`, `PAETH_2D`) from post-entropy [`DecodedRawAtlasPlanes`] directly into
+//!    reconstructed plane storage buffers (zero CPU 2D unpredict).
+//! 2. **`atlas_unpack.wgsl`** — coalesced 4-splat/thread bit-packing from quantized 2D planes
+//!    into 16-byte-per-splat `array<vec4<u32>>` (`STORAGE | COPY_SRC | VERTEX`), bit-identical
+//!    to [`DecodedAtlasPlanes::pack_gpu_splats`].
+//! 3. **`atlas_dequant.wgsl`** — render-ready dequantization from `array<vec4<u32>>` into
+//!    64-byte-per-splat `array<RenderGaussian>` (`STORAGE | COPY_SRC | VERTEX`).
 
 use std::mem::size_of;
 use std::num::NonZeroU64;
 
 use bytemuck::{Pod, Zeroable};
 use sub_windsplat_core::atlas::{
-    AtlasHeader, DecodedAtlasPlanes, GpuPackedSplat, GPU_PLANE_OPACITY, GPU_PLANE_POS_X_HI,
-    GPU_PLANE_POS_X_LO, GPU_PLANE_POS_Y_HI, GPU_PLANE_POS_Y_LO, GPU_PLANE_POS_Z_HI,
-    GPU_PLANE_POS_Z_LO, GPU_PLANE_ROT_0, GPU_PLANE_ROT_1, GPU_PLANE_ROT_2, GPU_PLANE_ROT_3,
-    GPU_PLANE_SCALE_X, GPU_PLANE_SCALE_Y, GPU_PLANE_SCALE_Z, GPU_PLANE_SH_DC_B, GPU_PLANE_SH_DC_G,
-    GPU_PLANE_SH_DC_R,
+    AtlasHeader, DecodedAtlasPlanes, DecodedRawAtlasPlanes, GpuPackedSplat, GPU_PLANE_OPACITY,
+    GPU_PLANE_POS_X_HI, GPU_PLANE_POS_X_LO, GPU_PLANE_POS_Y_HI, GPU_PLANE_POS_Y_LO,
+    GPU_PLANE_POS_Z_HI, GPU_PLANE_POS_Z_LO, GPU_PLANE_ROT_0, GPU_PLANE_ROT_1, GPU_PLANE_ROT_2,
+    GPU_PLANE_ROT_3, GPU_PLANE_SCALE_X, GPU_PLANE_SCALE_Y, GPU_PLANE_SCALE_Z, GPU_PLANE_SH_DC_B,
+    GPU_PLANE_SH_DC_G, GPU_PLANE_SH_DC_R,
 };
 use sub_windsplat_core::MAX_RECORDS;
 
@@ -24,10 +29,28 @@ use crate::{
 
 /// WGSL compute shader source for unpacking `WSA1` quantized attribute planes into `array<vec4<u32>>`.
 pub const ATLAS_UNPACK_WGSL: &str = include_str!("shaders/atlas_unpack.wgsl");
+/// WGSL compute shader source for GPU 2D inverse spatial prediction of raw `WSA1` planes.
+pub const ATLAS_UNPREDICT_WGSL: &str = include_str!("shaders/atlas_unpredict.wgsl");
+/// WGSL compute shader source for dequantizing packed `vec4<u32>` splats into [`RenderGaussian`].
+pub const ATLAS_DEQUANT_WGSL: &str = include_str!("shaders/atlas_dequant.wgsl");
 
 const ATLAS_WG_SIZE: u32 = 256;
 const MAX_WG_PER_DIM: u32 = 65_535;
 const INITIAL_ATLAS_CAP: usize = 256;
+
+/// Render-ready 64-byte (`16`-byte aligned) 3D Gaussian record produced by `atlas_dequant.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct RenderGaussian {
+    /// `(x_m, y_m, z_m, sigmoid(opacity))` in right-handed metric object space.
+    pub pos_alpha: [f32; 4],
+    /// `(exp(sx), exp(sy), exp(sz), logit_opacity)` (positive metric scales + raw logit).
+    pub scale_logit_op: [f32; 4],
+    /// Normalized right-handed unit quaternion `(w, x, y, z)` (`w >= 0`, `det(R) = +1`).
+    pub rot_quat: [f32; 4],
+    /// `(sh_dc_r, sh_dc_g, sh_dc_b, 0.0)` degree-0 spherical harmonics RGB.
+    pub sh_dc_pad: [f32; 4],
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
@@ -42,20 +65,105 @@ struct AtlasUnpackParams {
     _pad2: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+struct AtlasUnpredictParams {
+    atlas_width: u32,
+    atlas_height: u32,
+    plane_stride_words: u32,
+    flags: u32,
+    pred_lo: u32,
+    pred_hi: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+struct AtlasDequantParams {
+    splat_count: u32,
+    dispatch_row_stride: u32,
+    _pad0: u32,
+    _pad1: u32,
+    pos_min_m: [f32; 4],
+    pos_step_m: [f32; 4],
+    attr_min: [f32; 4],
+    attr_step: [f32; 4],
+}
+
 const _: () = {
     assert!(size_of::<AtlasUnpackParams>() == 32);
+    assert!(size_of::<AtlasUnpredictParams>() == 32);
+    assert!(size_of::<AtlasDequantParams>() == 80);
     assert!(size_of::<GpuPackedSplat>() == 16);
+    assert!(size_of::<RenderGaussian>() == 64);
 };
 
-/// Compute a 2D compute dispatch grid covering `word_count` packed `u32` words
-/// (each invocation unpacks up to 4 splats) within WebGPU's `65535` per-dimension limit.
+/// Compute a 2D compute dispatch grid covering `item_count` invocations within WebGPU's
+/// `65535` per-dimension limit.
 #[inline]
-fn compute_dispatch_grid(word_count: u32) -> (u32, u32, u32) {
-    let total_wg = word_count.div_ceil(ATLAS_WG_SIZE).max(1);
+fn compute_dispatch_grid(item_count: u32) -> (u32, u32, u32) {
+    let total_wg = item_count.div_ceil(ATLAS_WG_SIZE).max(1);
     let wg_x = total_wg.min(MAX_WG_PER_DIM);
     let wg_y = total_wg.div_ceil(wg_x);
     let row_stride = wg_x.saturating_mul(ATLAS_WG_SIZE);
     (wg_x, wg_y, row_stride)
+}
+
+#[inline]
+fn pack_predictor_words(predictors: &[u32; 17]) -> Result<(u32, u32), WgpuError> {
+    let mut lo = 0u32;
+    for (i, &p) in predictors.iter().take(16).enumerate() {
+        if p > 3 {
+            return Err(WgpuError::InvalidInput("invalid atlas predictor id"));
+        }
+        lo |= (p & 3) << (i * 2);
+    }
+    if predictors[16] > 3 {
+        return Err(WgpuError::InvalidInput("invalid atlas predictor id"));
+    }
+    Ok((lo, predictors[16] & 3))
+}
+
+#[inline]
+fn build_dequant_params(header: &AtlasHeader, row_stride: u32) -> AtlasDequantParams {
+    let step = |lo: f32, hi: f32, qmax: f32| -> f32 {
+        if hi > lo {
+            (hi - lo) / qmax
+        } else {
+            0.0
+        }
+    };
+    AtlasDequantParams {
+        splat_count: header.splat_count,
+        dispatch_row_stride: row_stride,
+        _pad0: 0,
+        _pad1: 0,
+        pos_min_m: [
+            header.pos_min_m[0],
+            header.pos_min_m[1],
+            header.pos_min_m[2],
+            0.0,
+        ],
+        pos_step_m: [
+            step(header.pos_min_m[0], header.pos_max_m[0], 65_535.0),
+            step(header.pos_min_m[1], header.pos_max_m[1], 65_535.0),
+            step(header.pos_min_m[2], header.pos_max_m[2], 65_535.0),
+            0.0,
+        ],
+        attr_min: [
+            header.scale_log_min,
+            header.sh_min,
+            header.opacity_min,
+            0.0,
+        ],
+        attr_step: [
+            step(header.scale_log_min, header.scale_log_max, 255.0),
+            step(header.sh_min, header.sh_max, 255.0),
+            step(header.opacity_min, header.opacity_max, 255.0),
+            0.0,
+        ],
+    }
 }
 
 #[inline]
@@ -76,6 +184,40 @@ fn expected_gpu_plane_words(header: &AtlasHeader) -> Result<(usize, u32), WgpuEr
         .checked_mul(stride as usize)
         .ok_or(WgpuError::InvalidInput("atlas plane word count overflow"))?;
     Ok((total_words, stride))
+}
+
+#[inline]
+fn expected_raw_gpu_plane_words(header: &AtlasHeader) -> Result<(usize, u32, usize), WgpuError> {
+    if header.splat_count > MAX_RECORDS {
+        return Err(WgpuError::InvalidInput(
+            "atlas splat_count exceeds MAX_RECORDS",
+        ));
+    }
+    if !(12..=16).contains(&header.pos_bits) {
+        return Err(WgpuError::InvalidInput(
+            "atlas pos_bits must be in 12..=16",
+        ));
+    }
+    let pixels_u64 = u64::from(header.atlas_width)
+        .checked_mul(u64::from(header.atlas_height))
+        .ok_or(WgpuError::InvalidInput("atlas dimensions overflow"))?;
+    if pixels_u64 < u64::from(header.splat_count) {
+        return Err(WgpuError::InvalidInput(
+            "atlas_width * atlas_height smaller than splat_count",
+        ));
+    }
+    let pixels = usize::try_from(pixels_u64)
+        .map_err(|_| WgpuError::InvalidInput("atlas pixel count exceeds addressable memory"))?;
+    let stride_u64 = pixels_u64.div_ceil(4);
+    let stride = u32::try_from(stride_u64)
+        .map_err(|_| WgpuError::InvalidInput("atlas raw plane stride exceeds u32"))?;
+    let plane_count: usize = if header.compact_rot() { 16 } else { 17 };
+    let total_words = plane_count
+        .checked_mul(stride as usize)
+        .ok_or(WgpuError::InvalidInput(
+            "atlas raw plane word count overflow",
+        ))?;
+    Ok((total_words, stride, pixels))
 }
 
 fn validate_decoded_planes(planes: &DecodedAtlasPlanes) -> Result<(), WgpuError> {
@@ -119,6 +261,61 @@ fn validate_decoded_planes(planes: &DecodedAtlasPlanes) -> Result<(), WgpuError>
     Ok(())
 }
 
+fn validate_raw_planes(raw: &DecodedRawAtlasPlanes) -> Result<usize, WgpuError> {
+    let (_, _, pixels) = expected_raw_gpu_plane_words(&raw.header)?;
+    let required: [&[u8]; 16] = [
+        &raw.pos_x_hi,
+        &raw.pos_x_lo,
+        &raw.pos_y_hi,
+        &raw.pos_y_lo,
+        &raw.pos_z_hi,
+        &raw.pos_z_lo,
+        &raw.scale_x,
+        &raw.scale_y,
+        &raw.scale_z,
+        &raw.rot_0,
+        &raw.rot_1,
+        &raw.rot_2,
+        &raw.opacity,
+        &raw.sh_dc_r,
+        &raw.sh_dc_g,
+        &raw.sh_dc_b,
+    ];
+    if required.iter().any(|p| p.len() < pixels) {
+        return Err(WgpuError::InvalidInput(
+            "raw atlas plane shorter than atlas_width * atlas_height",
+        ));
+    }
+    if !raw.header.compact_rot() {
+        let Some(ref rot3) = raw.rot_3 else {
+            return Err(WgpuError::InvalidInput(
+                "missing rot_3 plane for full-precision rotation atlas",
+            ));
+        };
+        if rot3.len() < pixels {
+            return Err(WgpuError::InvalidInput(
+                "raw rot_3 plane shorter than atlas_width * atlas_height",
+            ));
+        }
+    }
+    Ok(pixels)
+}
+
+#[inline]
+fn pack_plane_slice_le(src: &[u8], len: usize, dst: &mut [u32]) {
+    let src = &src[..len];
+    let chunks = src.chunks_exact(4);
+    let rem = chunks.remainder();
+    for (slot, c) in dst.iter_mut().zip(chunks) {
+        *slot = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+    }
+    if !rem.is_empty() {
+        let mut tail = [0u8; 4];
+        tail[..rem.len()].copy_from_slice(rem);
+        dst[len / 4] = u32::from_le_bytes(tail);
+    }
+}
+
 /// Pack decoded byte planes directly into a reusable `Vec<u32>` scratch buffer without
 /// per-call heap reallocation when capacity suffices.
 fn pack_planes_into_words(planes: &DecodedAtlasPlanes, out: &mut Vec<u32>) {
@@ -129,17 +326,7 @@ fn pack_planes_into_words(planes: &DecodedAtlasPlanes, out: &mut Vec<u32>) {
 
     let mut pack_one = |plane_idx: usize, src: &[u8]| {
         let dst = &mut out[plane_idx * stride..(plane_idx + 1) * stride];
-        let src = &src[..n];
-        let chunks = src.chunks_exact(4);
-        let rem = chunks.remainder();
-        for (slot, c) in dst.iter_mut().zip(chunks) {
-            *slot = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-        }
-        if !rem.is_empty() {
-            let mut tail = [0u8; 4];
-            tail[..rem.len()].copy_from_slice(rem);
-            dst[n / 4] = u32::from_le_bytes(tail);
-        }
+        pack_plane_slice_le(src, n, dst);
     };
 
     pack_one(GPU_PLANE_POS_X_HI, &planes.pos_x_hi);
@@ -163,13 +350,149 @@ fn pack_planes_into_words(planes: &DecodedAtlasPlanes, out: &mut Vec<u32>) {
     }
 }
 
-/// Reusable `wgpu` GPU compute unpacker for AtlasLC (`WSA1`) 2D attribute atlases.
+/// Pack raw post-entropy `W x H` byte planes directly into a reusable `Vec<u32>` scratch buffer.
+fn pack_raw_planes_into_words(raw: &DecodedRawAtlasPlanes, pixels: usize, out: &mut Vec<u32>) {
+    let stride = raw.gpu_plane_stride_words() as usize;
+    let total_words = raw.gpu_plane_count() * stride;
+    out.resize(total_words, 0);
+
+    let mut pack_one = |plane_idx: usize, src: &[u8]| {
+        let dst = &mut out[plane_idx * stride..(plane_idx + 1) * stride];
+        pack_plane_slice_le(src, pixels, dst);
+    };
+
+    pack_one(GPU_PLANE_POS_X_HI, &raw.pos_x_hi);
+    pack_one(GPU_PLANE_POS_X_LO, &raw.pos_x_lo);
+    pack_one(GPU_PLANE_POS_Y_HI, &raw.pos_y_hi);
+    pack_one(GPU_PLANE_POS_Y_LO, &raw.pos_y_lo);
+    pack_one(GPU_PLANE_POS_Z_HI, &raw.pos_z_hi);
+    pack_one(GPU_PLANE_POS_Z_LO, &raw.pos_z_lo);
+    pack_one(GPU_PLANE_SCALE_X, &raw.scale_x);
+    pack_one(GPU_PLANE_SCALE_Y, &raw.scale_y);
+    pack_one(GPU_PLANE_SCALE_Z, &raw.scale_z);
+    pack_one(GPU_PLANE_ROT_0, &raw.rot_0);
+    pack_one(GPU_PLANE_ROT_1, &raw.rot_1);
+    pack_one(GPU_PLANE_ROT_2, &raw.rot_2);
+    pack_one(GPU_PLANE_OPACITY, &raw.opacity);
+    pack_one(GPU_PLANE_SH_DC_R, &raw.sh_dc_r);
+    pack_one(GPU_PLANE_SH_DC_G, &raw.sh_dc_g);
+    pack_one(GPU_PLANE_SH_DC_B, &raw.sh_dc_b);
+    if let Some(ref rot3) = raw.rot_3 {
+        pack_one(GPU_PLANE_ROT_3, rot3);
+    }
+}
+
+fn create_three_buf_bgl(
+    device: &wgpu::Device,
+    label: &str,
+    uniform_size: usize,
+) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(uniform_size as u64),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    })
+}
+
+fn build_three_buf_bg(
+    device: &wgpu::Device,
+    label: &str,
+    bgl: &wgpu::BindGroupLayout,
+    uniform_buf: &wgpu::Buffer,
+    in_buf: &wgpu::Buffer,
+    out_buf: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout: bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: in_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: out_buf.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+fn compile_compute_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    bgl: &wgpu::BindGroupLayout,
+    wgsl: &str,
+    entry_point: &str,
+) -> wgpu::ComputePipeline {
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(label),
+        bind_group_layouts: &[bgl],
+        push_constant_ranges: &[],
+    });
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+    });
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(label),
+        layout: Some(&layout),
+        module: &module,
+        entry_point: Some(entry_point),
+        compilation_options: wgpu::PipelineCompilationOptions::default(),
+        cache: None,
+    })
+}
+
+/// Reusable `wgpu` GPU compute reconstructor for AtlasLC (`WSA1`) 2D attribute atlases.
 ///
-/// Pre-compiles `atlas_unpack.wgsl` once in [`Self::new`] and reuses GPU storage buffers,
-/// bind groups, and host packing scratch across calls with zero reallocations or bind-group
-/// rebuilds while `splat_count <= capacity`.
+/// Pre-compiles `atlas_unpredict.wgsl`, `atlas_unpack.wgsl`, and `atlas_dequant.wgsl` once
+/// in [`Self::new`] and reuses GPU storage buffers, bind groups, and host packing scratch
+/// across calls with zero reallocations or bind-group rebuilds while `splat_count <= capacity`
+/// and `plane_words <= plane_capacity`.
 pub struct AtlasReconstructor {
     device: wgpu::Device,
+
+    unpredict_bgl: wgpu::BindGroupLayout,
+    unpredict_pipeline: wgpu::ComputePipeline,
+    unpredict_params_buf: wgpu::Buffer,
+    raw_planes_buf: wgpu::Buffer,
+    unpredict_bg: wgpu::BindGroup,
+
     bgl: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
     params_buf: wgpu::Buffer,
@@ -178,109 +501,150 @@ pub struct AtlasReconstructor {
     output_buf: wgpu::Buffer,
     output_cap_splats: usize,
     bg: wgpu::BindGroup,
+
+    dequant_bgl: wgpu::BindGroupLayout,
+    dequant_pipeline: wgpu::ComputePipeline,
+    dequant_params_buf: wgpu::Buffer,
+    render_buf: wgpu::Buffer,
+    dequant_bg: wgpu::BindGroup,
+
     buffer_generation: u64,
     plane_scratch: Vec<u32>,
     #[cfg(not(target_arch = "wasm32"))]
     readback_buf: Option<wgpu::Buffer>,
     #[cfg(not(target_arch = "wasm32"))]
-    readback_cap_splats: usize,
+    readback_cap_bytes: u64,
     last_count: u32,
 }
 
 impl AtlasReconstructor {
-    /// Pre-compile `atlas_unpack.wgsl` and allocate initial reusable GPU buffers.
+    /// Pre-compile all AtlasLC WGSL pipelines and allocate initial reusable GPU buffers.
     pub fn new(device: &wgpu::Device) -> Self {
         Self::with_capacity(device, INITIAL_ATLAS_CAP)
     }
 
-    /// Pre-compile `atlas_unpack.wgsl` with buffers pre-sized for `initial_splats` Gaussians.
+    /// Pre-compile all AtlasLC WGSL pipelines with buffers pre-sized for `initial_splats`.
     pub fn with_capacity(device: &wgpu::Device, initial_splats: usize) -> Self {
         let output_cap_splats = clamp_capacity(initial_splats, INITIAL_ATLAS_CAP);
         let planes_cap_words = 17usize
             .saturating_mul(output_cap_splats.div_ceil(4))
             .max(16);
 
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("subwsp-atlas-unpack-bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: NonZeroU64::new(size_of::<AtlasUnpackParams>() as u64),
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
+        let unpredict_bgl = create_three_buf_bgl(
+            device,
+            "subwsp-atlas-unpredict-bgl",
+            size_of::<AtlasUnpredictParams>(),
+        );
+        let unpredict_pipeline = compile_compute_pipeline(
+            device,
+            "subwsp-atlas-unpredict",
+            &unpredict_bgl,
+            ATLAS_UNPREDICT_WGSL,
+            "atlas_unpredict",
+        );
 
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("subwsp-atlas-unpack-layout"),
-            bind_group_layouts: &[&bgl],
-            push_constant_ranges: &[],
-        });
+        let bgl = create_three_buf_bgl(
+            device,
+            "subwsp-atlas-unpack-bgl",
+            size_of::<AtlasUnpackParams>(),
+        );
+        let pipeline = compile_compute_pipeline(
+            device,
+            "subwsp-atlas-unpack",
+            &bgl,
+            ATLAS_UNPACK_WGSL,
+            "atlas_unpack",
+        );
 
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("subwsp-atlas-unpack-shader"),
-            source: wgpu::ShaderSource::Wgsl(ATLAS_UNPACK_WGSL.into()),
-        });
+        let dequant_bgl = create_three_buf_bgl(
+            device,
+            "subwsp-atlas-dequant-bgl",
+            size_of::<AtlasDequantParams>(),
+        );
+        let dequant_pipeline = compile_compute_pipeline(
+            device,
+            "subwsp-atlas-dequant",
+            &dequant_bgl,
+            ATLAS_DEQUANT_WGSL,
+            "atlas_dequant",
+        );
 
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("subwsp-atlas-unpack-pipeline"),
-            layout: Some(&layout),
-            module: &module,
-            entry_point: Some("atlas_unpack"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
-            cache: None,
+        let unpredict_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("subwsp-atlas-unpredict-params"),
+            size: size_of::<AtlasUnpredictParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
-
         let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("subwsp-atlas-unpack-params"),
             size: size_of::<AtlasUnpackParams>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let dequant_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("subwsp-atlas-dequant-params"),
+            size: size_of::<AtlasDequantParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
+        let raw_planes_buf = create_storage_buf(
+            device,
+            "subwsp-atlas-raw-planes",
+            checked_buf_bytes(planes_cap_words, size_of::<u32>()),
+            wgpu::BufferUsages::COPY_DST,
+        );
         let planes_buf = create_storage_buf(
             device,
             "subwsp-atlas-planes",
             checked_buf_bytes(planes_cap_words, size_of::<u32>()),
             wgpu::BufferUsages::COPY_DST,
         );
-
         let output_buf = create_storage_buf(
             device,
             "subwsp-atlas-output",
             checked_buf_bytes(output_cap_splats, size_of::<GpuPackedSplat>()),
             wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::VERTEX,
         );
+        let render_buf = create_storage_buf(
+            device,
+            "subwsp-atlas-render",
+            checked_buf_bytes(output_cap_splats, size_of::<RenderGaussian>()),
+            wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::VERTEX,
+        );
 
-        let bg = Self::build_bind_group(device, &bgl, &params_buf, &planes_buf, &output_buf);
+        let unpredict_bg = build_three_buf_bg(
+            device,
+            "subwsp-atlas-unpredict-bg",
+            &unpredict_bgl,
+            &unpredict_params_buf,
+            &raw_planes_buf,
+            &planes_buf,
+        );
+        let bg = build_three_buf_bg(
+            device,
+            "subwsp-atlas-unpack-bg",
+            &bgl,
+            &params_buf,
+            &planes_buf,
+            &output_buf,
+        );
+        let dequant_bg = build_three_buf_bg(
+            device,
+            "subwsp-atlas-dequant-bg",
+            &dequant_bgl,
+            &dequant_params_buf,
+            &output_buf,
+            &render_buf,
+        );
 
         Self {
             device: device.clone(),
+            unpredict_bgl,
+            unpredict_pipeline,
+            unpredict_params_buf,
+            raw_planes_buf,
+            unpredict_bg,
             bgl,
             pipeline,
             params_buf,
@@ -289,41 +653,19 @@ impl AtlasReconstructor {
             output_buf,
             output_cap_splats,
             bg,
+            dequant_bgl,
+            dequant_pipeline,
+            dequant_params_buf,
+            render_buf,
+            dequant_bg,
             buffer_generation: 0,
             plane_scratch: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             readback_buf: None,
             #[cfg(not(target_arch = "wasm32"))]
-            readback_cap_splats: 0,
+            readback_cap_bytes: 0,
             last_count: 0,
         }
-    }
-
-    fn build_bind_group(
-        device: &wgpu::Device,
-        bgl: &wgpu::BindGroupLayout,
-        params_buf: &wgpu::Buffer,
-        planes_buf: &wgpu::Buffer,
-        output_buf: &wgpu::Buffer,
-    ) -> wgpu::BindGroup {
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("subwsp-atlas-unpack-bg"),
-            layout: bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: params_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: planes_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: output_buf.as_entire_binding(),
-                },
-            ],
-        })
     }
 
     #[inline]
@@ -337,7 +679,9 @@ impl AtlasReconstructor {
     }
 
     fn ensure_capacity(&mut self, device: &wgpu::Device, splat_count: usize, plane_words: usize) {
-        let mut rebuilt = false;
+        let mut output_rebuilt = false;
+        let mut planes_rebuilt = false;
+
         if splat_count > self.output_cap_splats {
             let new_cap = next_clamped_capacity(splat_count);
             self.output_buf = create_storage_buf(
@@ -346,39 +690,94 @@ impl AtlasReconstructor {
                 checked_buf_bytes(new_cap, size_of::<GpuPackedSplat>()),
                 wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::VERTEX,
             );
+            self.render_buf = create_storage_buf(
+                device,
+                "subwsp-atlas-render",
+                checked_buf_bytes(new_cap, size_of::<RenderGaussian>()),
+                wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::VERTEX,
+            );
             self.output_cap_splats = new_cap;
-            rebuilt = true;
+            output_rebuilt = true;
         }
-        // Size `planes_buf` alongside `output_cap_splats` so switching between 16-plane
-        // compact-rot and 17-plane full-rot at `<= output_cap_splats` never forces a second
-        // reallocation or bind-group rebuild.
-        let required_plane_words = plane_words.max(17usize.saturating_mul(self.output_cap_splats.div_ceil(4)));
+
+        // Size both plane buffers alongside `output_cap_splats` for 17 planes so switching
+        // between compact-rot (16) and full-rot (17) at `<= capacity` never forces a rebuild.
+        let required_plane_words =
+            plane_words.max(17usize.saturating_mul(self.output_cap_splats.div_ceil(4)));
         if plane_words > self.planes_cap_words {
             let new_cap = required_plane_words
                 .checked_next_power_of_two()
                 .unwrap_or(required_plane_words);
+            let bytes = checked_buf_bytes(new_cap, size_of::<u32>());
+            self.raw_planes_buf = create_storage_buf(
+                device,
+                "subwsp-atlas-raw-planes",
+                bytes,
+                wgpu::BufferUsages::COPY_DST,
+            );
             self.planes_buf = create_storage_buf(
                 device,
                 "subwsp-atlas-planes",
-                checked_buf_bytes(new_cap, size_of::<u32>()),
+                bytes,
                 wgpu::BufferUsages::COPY_DST,
             );
             self.planes_cap_words = new_cap;
-            rebuilt = true;
+            planes_rebuilt = true;
         }
-        if rebuilt {
-            self.bg = Self::build_bind_group(
+
+        if planes_rebuilt {
+            self.unpredict_bg = build_three_buf_bg(
                 device,
+                "subwsp-atlas-unpredict-bg",
+                &self.unpredict_bgl,
+                &self.unpredict_params_buf,
+                &self.raw_planes_buf,
+                &self.planes_buf,
+            );
+        }
+        if planes_rebuilt || output_rebuilt {
+            self.bg = build_three_buf_bg(
+                device,
+                "subwsp-atlas-unpack-bg",
                 &self.bgl,
                 &self.params_buf,
                 &self.planes_buf,
                 &self.output_buf,
             );
+        }
+        if output_rebuilt {
+            self.dequant_bg = build_three_buf_bg(
+                device,
+                "subwsp-atlas-dequant-bg",
+                &self.dequant_bgl,
+                &self.dequant_params_buf,
+                &self.output_buf,
+                &self.render_buf,
+            );
+        }
+        if planes_rebuilt || output_rebuilt {
             self.buffer_generation += 1;
         }
     }
 
-    fn submit_raw_planes(
+    #[cfg(not(target_arch = "wasm32"))]
+    fn ensure_readback_bytes(&mut self, device: &wgpu::Device, needed_bytes: u64) {
+        if self.readback_buf.is_none() || needed_bytes > self.readback_cap_bytes {
+            let new_cap = needed_bytes
+                .max(4096)
+                .checked_next_power_of_two()
+                .unwrap_or(needed_bytes);
+            self.readback_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("subwsp-atlas-readback"),
+                size: new_cap,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }));
+            self.readback_cap_bytes = new_cap;
+        }
+    }
+
+    fn submit_unpredicted_words(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -403,17 +802,9 @@ impl AtlasReconstructor {
         self.ensure_capacity(device, count as usize, expected_words);
 
         #[cfg(not(target_arch = "wasm32"))]
-        if copy_to_readback
-            && (self.readback_buf.is_none() || count as usize > self.readback_cap_splats)
-        {
-            let new_cap = next_clamped_capacity(count as usize);
-            self.readback_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("subwsp-atlas-readback"),
-                size: checked_buf_bytes(new_cap, size_of::<GpuPackedSplat>()),
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            }));
-            self.readback_cap_splats = new_cap;
+        if copy_to_readback {
+            let byte_len = checked_buf_bytes(count as usize, size_of::<GpuPackedSplat>());
+            self.ensure_readback_bytes(device, byte_len);
         }
 
         let (wg_x, wg_y, row_stride) = compute_dispatch_grid(stride);
@@ -461,6 +852,145 @@ impl AtlasReconstructor {
         Ok(Some(sub))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn submit_raw_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        header: &AtlasHeader,
+        predictors: &[u32; 17],
+        raw_plane_words: &[u32],
+        run_dequant: bool,
+        #[cfg(not(target_arch = "wasm32"))] readback_render: bool,
+        #[cfg(not(target_arch = "wasm32"))] readback_packed: bool,
+    ) -> Result<Option<wgpu::SubmissionIndex>, WgpuError> {
+        self.validate_device(device)?;
+        let (expected_words, raw_stride, _) = expected_raw_gpu_plane_words(header)?;
+        if raw_plane_words.len() < expected_words {
+            return Err(WgpuError::InvalidInput(
+                "raw_plane_words slice shorter than required WxH GPU atlas buffer",
+            ));
+        }
+        let (pred_lo, pred_hi) = pack_predictor_words(predictors)?;
+
+        let count = header.splat_count;
+        self.last_count = count;
+        if count == 0 {
+            return Ok(None);
+        }
+
+        self.ensure_capacity(device, count as usize, expected_words);
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if readback_render {
+            let byte_len = checked_buf_bytes(count as usize, size_of::<RenderGaussian>());
+            self.ensure_readback_bytes(device, byte_len);
+        } else if readback_packed {
+            let byte_len = checked_buf_bytes(count as usize, size_of::<GpuPackedSplat>());
+            self.ensure_readback_bytes(device, byte_len);
+        }
+
+        let unpredict_params = AtlasUnpredictParams {
+            atlas_width: header.atlas_width,
+            atlas_height: header.atlas_height,
+            plane_stride_words: raw_stride,
+            flags: u32::from(header.flags),
+            pred_lo,
+            pred_hi,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        let unpack_words = count.div_ceil(4);
+        let (unpack_wg_x, unpack_wg_y, unpack_row_stride) = compute_dispatch_grid(unpack_words);
+        let unpack_params = AtlasUnpackParams {
+            splat_count: count,
+            plane_stride_words: raw_stride,
+            flags: u32::from(header.flags),
+            pos_bits: u32::from(header.pos_bits),
+            dispatch_row_stride: unpack_row_stride,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+
+        queue.write_buffer(
+            &self.unpredict_params_buf,
+            0,
+            bytemuck::bytes_of(&unpredict_params),
+        );
+        queue.write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&unpack_params));
+        queue.write_buffer(
+            &self.raw_planes_buf,
+            0,
+            bytemuck::cast_slice(&raw_plane_words[..expected_words]),
+        );
+
+        let dequant_grid = if run_dequant {
+            let (dq_x, dq_y, dq_row) = compute_dispatch_grid(count);
+            let dq_params = build_dequant_params(header, dq_row);
+            queue.write_buffer(&self.dequant_params_buf, 0, bytemuck::bytes_of(&dq_params));
+            Some((dq_x, dq_y))
+        } else {
+            None
+        };
+
+        let job_count: u32 = if header.compact_rot() { 13 } else { 14 };
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("subwsp-atlas-raw-pipeline-encoder"),
+        });
+
+        // Pass 1: GPU 2D inverse prediction (`raw_planes_buf` -> `planes_buf`).
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("subwsp-atlas-unpredict-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.unpredict_pipeline);
+            pass.set_bind_group(0, &self.unpredict_bg, &[]);
+            pass.dispatch_workgroups(job_count, 1, 1);
+        }
+
+        // Pass 2: Coalesced 4-splat/thread unpack (`planes_buf` -> `output_buf`).
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("subwsp-atlas-unpack-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.bg, &[]);
+            pass.dispatch_workgroups(unpack_wg_x, unpack_wg_y, 1);
+        }
+
+        // Pass 3 (optional): Render-ready dequantization (`output_buf` -> `render_buf`).
+        if let Some((dq_x, dq_y)) = dequant_grid {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("subwsp-atlas-dequant-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.dequant_pipeline);
+            pass.set_bind_group(0, &self.dequant_bg, &[]);
+            pass.dispatch_workgroups(dq_x, dq_y, 1);
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if readback_render {
+            let byte_len = checked_buf_bytes(count as usize, size_of::<RenderGaussian>());
+            let rb = self.readback_buf.as_ref().ok_or(WgpuError::ReadbackFailed(
+                "atlas readback staging buffer missing",
+            ))?;
+            encoder.copy_buffer_to_buffer(&self.render_buf, 0, rb, 0, byte_len);
+        } else if readback_packed {
+            let byte_len = checked_buf_bytes(count as usize, size_of::<GpuPackedSplat>());
+            let rb = self.readback_buf.as_ref().ok_or(WgpuError::ReadbackFailed(
+                "atlas readback staging buffer missing",
+            ))?;
+            encoder.copy_buffer_to_buffer(&self.output_buf, 0, rb, 0, byte_len);
+        }
+
+        let sub = queue.submit(std::iter::once(encoder.finish()));
+        Ok(Some(sub))
+    }
+
     fn submit_decoded_planes(
         &mut self,
         device: &wgpu::Device,
@@ -471,7 +1001,7 @@ impl AtlasReconstructor {
         validate_decoded_planes(planes)?;
         let mut scratch = std::mem::take(&mut self.plane_scratch);
         pack_planes_into_words(planes, &mut scratch);
-        let res = self.submit_raw_planes(
+        let res = self.submit_unpredicted_words(
             device,
             queue,
             &planes.header,
@@ -483,7 +1013,61 @@ impl AtlasReconstructor {
         res
     }
 
-    /// Unpack decoded `WSA1` quantized attribute planes on the GPU into the zero-copy
+    fn submit_dequant_only(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        header: &AtlasHeader,
+        #[cfg(not(target_arch = "wasm32"))] copy_to_readback: bool,
+    ) -> Result<Option<wgpu::SubmissionIndex>, WgpuError> {
+        self.validate_device(device)?;
+        if header.splat_count > self.last_count {
+            return Err(WgpuError::InvalidInput(
+                "dequantize_on_gpu splat_count exceeds last unpacked splat count",
+            ));
+        }
+        let count = header.splat_count;
+        if count == 0 {
+            return Ok(None);
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if copy_to_readback {
+            let byte_len = checked_buf_bytes(count as usize, size_of::<RenderGaussian>());
+            self.ensure_readback_bytes(device, byte_len);
+        }
+
+        let (dq_x, dq_y, dq_row) = compute_dispatch_grid(count);
+        let dq_params = build_dequant_params(header, dq_row);
+        queue.write_buffer(&self.dequant_params_buf, 0, bytemuck::bytes_of(&dq_params));
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("subwsp-atlas-dequant-encoder"),
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("subwsp-atlas-dequant-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.dequant_pipeline);
+            pass.set_bind_group(0, &self.dequant_bg, &[]);
+            pass.dispatch_workgroups(dq_x, dq_y, 1);
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        if copy_to_readback {
+            let byte_len = checked_buf_bytes(count as usize, size_of::<RenderGaussian>());
+            let rb = self.readback_buf.as_ref().ok_or(WgpuError::ReadbackFailed(
+                "atlas readback staging buffer missing",
+            ))?;
+            encoder.copy_buffer_to_buffer(&self.render_buf, 0, rb, 0, byte_len);
+        }
+
+        let sub = queue.submit(std::iter::once(encoder.finish()));
+        Ok(Some(sub))
+    }
+
+    /// Unpack CPU-unpredicted `WSA1` quantized attribute planes on the GPU into the zero-copy
     /// GPU-resident storage buffer (`array<vec4<u32>>`, 16 bytes per splat).
     pub fn unpack(
         &mut self,
@@ -510,7 +1094,7 @@ impl AtlasReconstructor {
         header: &AtlasHeader,
         plane_words: &[u32],
     ) -> Result<&wgpu::Buffer, WgpuError> {
-        let _ = self.submit_raw_planes(
+        let _ = self.submit_unpredicted_words(
             device,
             queue,
             header,
@@ -521,14 +1105,115 @@ impl AtlasReconstructor {
         Ok(&self.output_buf)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    fn readback_mapped<T>(
+    /// Execute GPU 2D inverse prediction (`atlas_unpredict.wgsl`) followed by coalesced
+    /// packing (`atlas_unpack.wgsl`) in a single command submission (zero CPU 2D unpredict).
+    pub fn unpack_raw_planes_on_gpu(
         &mut self,
-        count: usize,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        raw: &DecodedRawAtlasPlanes,
+    ) -> Result<&wgpu::Buffer, WgpuError> {
+        let pixels = validate_raw_planes(raw)?;
+        let predictors = raw.gpu_plane_predictors();
+        let mut scratch = std::mem::take(&mut self.plane_scratch);
+        pack_raw_planes_into_words(raw, pixels, &mut scratch);
+        let res = self.submit_raw_pipeline(
+            device,
+            queue,
+            &raw.header,
+            &predictors,
+            &scratch,
+            false,
+            #[cfg(not(target_arch = "wasm32"))]
+            false,
+            #[cfg(not(target_arch = "wasm32"))]
+            false,
+        );
+        self.plane_scratch = scratch;
+        let _ = res?;
+        Ok(&self.output_buf)
+    }
+
+    /// Execute GPU 2D inverse prediction + coalesced unpack from pre-packed raw `W x H`
+    /// plane words (e.g., from `sub-windsplat-wasm`'s `AtlasDecoder::decode_raw_gpu_plane_words`).
+    pub fn unpack_raw_plane_words_on_gpu(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        header: &AtlasHeader,
+        predictors: &[u32; 17],
+        raw_plane_words: &[u32],
+    ) -> Result<&wgpu::Buffer, WgpuError> {
+        let _ = self.submit_raw_pipeline(
+            device,
+            queue,
+            header,
+            predictors,
+            raw_plane_words,
+            false,
+            #[cfg(not(target_arch = "wasm32"))]
+            false,
+            #[cfg(not(target_arch = "wasm32"))]
+            false,
+        )?;
+        Ok(&self.output_buf)
+    }
+
+    /// Dequantize the packed `array<vec4<u32>>` splats currently in [`Self::output_buffer`]
+    /// into [`Self::render_buffer`] (`array<RenderGaussian>`, 64 bytes per splat).
+    pub fn dequantize_on_gpu(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        header: &AtlasHeader,
+    ) -> Result<&wgpu::Buffer, WgpuError> {
+        let _ = self.submit_dequant_only(
+            device,
+            queue,
+            header,
+            #[cfg(not(target_arch = "wasm32"))]
+            false,
+        )?;
+        Ok(&self.render_buf)
+    }
+
+    /// Execute the full GPU decode pipeline (`atlas_unpredict.wgsl` -> `atlas_unpack.wgsl` ->
+    /// `atlas_dequant.wgsl`) in one submission and return the render-ready
+    /// `array<RenderGaussian>` storage buffer.
+    pub fn unpack_and_dequantize_raw(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        raw: &DecodedRawAtlasPlanes,
+    ) -> Result<&wgpu::Buffer, WgpuError> {
+        let pixels = validate_raw_planes(raw)?;
+        let predictors = raw.gpu_plane_predictors();
+        let mut scratch = std::mem::take(&mut self.plane_scratch);
+        pack_raw_planes_into_words(raw, pixels, &mut scratch);
+        let res = self.submit_raw_pipeline(
+            device,
+            queue,
+            &raw.header,
+            &predictors,
+            &scratch,
+            true,
+            #[cfg(not(target_arch = "wasm32"))]
+            false,
+            #[cfg(not(target_arch = "wasm32"))]
+            false,
+        );
+        self.plane_scratch = scratch;
+        let _ = res?;
+        Ok(&self.render_buf)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn readback_mapped_bytes<T>(
+        &mut self,
+        byte_len: u64,
         sub: Option<wgpu::SubmissionIndex>,
-        map_words: impl FnOnce(&[u32]) -> T,
+        map_bytes: impl FnOnce(&[u8]) -> T,
     ) -> Result<T, WgpuError> {
-        let byte_len = checked_buf_bytes(count, size_of::<GpuPackedSplat>());
         let readback = self.readback_buf.take().ok_or(WgpuError::ReadbackFailed(
             "atlas readback staging buffer missing",
         ))?;
@@ -571,8 +1256,7 @@ impl AtlasReconstructor {
                 let out = {
                     let _unmap_guard = UnmapGuard { buf: &readback };
                     let data = slice.get_mapped_range();
-                    let u32_words: &[u32] = bytemuck::cast_slice(&data);
-                    let out = map_words(&u32_words[..count * 4]);
+                    let out = map_bytes(&data);
                     drop(data);
                     out
                 };
@@ -581,12 +1265,12 @@ impl AtlasReconstructor {
             }
             Ok(Err(_)) => {
                 drop(readback);
-                self.readback_cap_splats = 0;
+                self.readback_cap_bytes = 0;
                 Err(WgpuError::ReadbackFailed("buffer map_async failed"))
             }
             Err(e) => {
                 drop(readback);
-                self.readback_cap_splats = 0;
+                self.readback_cap_bytes = 0;
                 Err(e)
             }
         }
@@ -594,8 +1278,6 @@ impl AtlasReconstructor {
 
     /// Unpack decoded `WSA1` planes on the GPU and synchronously read back the
     /// `splat_count * 4` packed `u32` words (`array<vec4<u32>>`) into host memory.
-    ///
-    /// Native-only (`#[cfg(not(target_arch = "wasm32"))]`).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn unpack_to_u32_vec(
         &mut self,
@@ -608,7 +1290,11 @@ impl AtlasReconstructor {
         if count == 0 {
             return Ok(Vec::new());
         }
-        self.readback_mapped(count, sub, |words| words.to_vec())
+        let byte_len = checked_buf_bytes(count, size_of::<GpuPackedSplat>());
+        self.readback_mapped_bytes(byte_len, sub, |bytes| {
+            let words: &[u32] = bytemuck::cast_slice(bytes);
+            words[..count * 4].to_vec()
+        })
     }
 
     /// Unpack decoded `WSA1` planes on the GPU and synchronously read back
@@ -625,9 +1311,11 @@ impl AtlasReconstructor {
         if count == 0 {
             return Ok(Vec::new());
         }
-        self.readback_mapped(count, sub, |words| {
+        let byte_len = checked_buf_bytes(count, size_of::<GpuPackedSplat>());
+        self.readback_mapped_bytes(byte_len, sub, |bytes| {
+            let words: &[u32] = bytemuck::cast_slice(bytes);
             let mut out = Vec::with_capacity(count);
-            for c in words.chunks_exact(4) {
+            for c in words[..count * 4].chunks_exact(4) {
                 out.push(GpuPackedSplat {
                     words: [c[0], c[1], c[2], c[3]],
                 });
@@ -636,10 +1324,110 @@ impl AtlasReconstructor {
         })
     }
 
+    /// Execute GPU 2D unpredict + unpack on raw post-entropy planes and read back the
+    /// `4 * splat_count` packed `u32` words into host memory.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn unpack_raw_to_u32_vec(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        raw: &DecodedRawAtlasPlanes,
+    ) -> Result<Vec<u32>, WgpuError> {
+        let pixels = validate_raw_planes(raw)?;
+        let predictors = raw.gpu_plane_predictors();
+        let mut scratch = std::mem::take(&mut self.plane_scratch);
+        pack_raw_planes_into_words(raw, pixels, &mut scratch);
+        let sub = self.submit_raw_pipeline(
+            device,
+            queue,
+            &raw.header,
+            &predictors,
+            &scratch,
+            false,
+            false,
+            true,
+        );
+        self.plane_scratch = scratch;
+        let sub = sub?;
+        let count = raw.header.splat_count as usize;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let byte_len = checked_buf_bytes(count, size_of::<GpuPackedSplat>());
+        self.readback_mapped_bytes(byte_len, sub, |bytes| {
+            let words: &[u32] = bytemuck::cast_slice(bytes);
+            words[..count * 4].to_vec()
+        })
+    }
+
+    /// Dequantize the packed splats currently in [`Self::output_buffer`] on the GPU and
+    /// read back `header.splat_count` [`RenderGaussian`] records into host memory.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn dequantize_to_vec(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        header: &AtlasHeader,
+    ) -> Result<Vec<RenderGaussian>, WgpuError> {
+        let sub = self.submit_dequant_only(device, queue, header, true)?;
+        let count = header.splat_count as usize;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let byte_len = checked_buf_bytes(count, size_of::<RenderGaussian>());
+        self.readback_mapped_bytes(byte_len, sub, |bytes| {
+            let recs: &[RenderGaussian] = bytemuck::cast_slice(bytes);
+            recs[..count].to_vec()
+        })
+    }
+
+    /// Execute the full GPU decode pipeline (`atlas_unpredict` -> `atlas_unpack` ->
+    /// `atlas_dequant`) on raw post-entropy planes and read back `splat_count`
+    /// [`RenderGaussian`] records into host memory.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn unpack_and_dequantize_raw_to_vec(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        raw: &DecodedRawAtlasPlanes,
+    ) -> Result<Vec<RenderGaussian>, WgpuError> {
+        let pixels = validate_raw_planes(raw)?;
+        let predictors = raw.gpu_plane_predictors();
+        let mut scratch = std::mem::take(&mut self.plane_scratch);
+        pack_raw_planes_into_words(raw, pixels, &mut scratch);
+        let sub = self.submit_raw_pipeline(
+            device,
+            queue,
+            &raw.header,
+            &predictors,
+            &scratch,
+            true,
+            true,
+            false,
+        );
+        self.plane_scratch = scratch;
+        let sub = sub?;
+        let count = raw.header.splat_count as usize;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let byte_len = checked_buf_bytes(count, size_of::<RenderGaussian>());
+        self.readback_mapped_bytes(byte_len, sub, |bytes| {
+            let recs: &[RenderGaussian] = bytemuck::cast_slice(bytes);
+            recs[..count].to_vec()
+        })
+    }
+
     /// GPU-resident packed output buffer (`array<vec4<u32>>`, 16 bytes per splat).
     #[inline]
     pub fn output_buffer(&self) -> &wgpu::Buffer {
         &self.output_buf
+    }
+
+    /// GPU-resident render-ready dequantized output buffer (`array<RenderGaussian>`, 64 bytes/splat).
+    #[inline]
+    pub fn render_buffer(&self) -> &wgpu::Buffer {
+        &self.render_buf
     }
 
     /// Number of valid packed splat records written by the most recent unpack call.
@@ -654,8 +1442,8 @@ impl AtlasReconstructor {
         self.output_cap_splats
     }
 
-    /// Monotonic counter incremented only when GPU storage buffers grow and the bind group
-    /// is rebuilt (`0` after construction; stays constant across repeated calls at `<= capacity`).
+    /// Monotonic counter incremented only when GPU storage buffers grow and bind groups
+    /// are rebuilt (`0` after construction; stays constant across repeated calls at `<= capacity`).
     #[inline]
     pub fn buffer_generation(&self) -> u64 {
         self.buffer_generation
@@ -734,5 +1522,21 @@ mod tests {
         assert!(expected_gpu_plane_words(&dummy_header(10, 11, false)).is_err());
         assert!(expected_gpu_plane_words(&dummy_header(10, 17, false)).is_err());
         assert!(expected_gpu_plane_words(&dummy_header(MAX_RECORDS + 1, 16, false)).is_err());
+    }
+
+    #[test]
+    fn pack_predictor_words_roundtrips_and_rejects_invalid_ids() {
+        let mut preds = [0u32; 17];
+        for (i, p) in preds.iter_mut().enumerate() {
+            *p = (i as u32) % 4;
+        }
+        let (lo, hi) = pack_predictor_words(&preds).unwrap();
+        for (i, &p) in preds.iter().take(16).enumerate() {
+            assert_eq!((lo >> (i * 2)) & 3, p);
+        }
+        assert_eq!(hi & 3, preds[16]);
+
+        preds[5] = 4;
+        assert!(pack_predictor_words(&preds).is_err());
     }
 }

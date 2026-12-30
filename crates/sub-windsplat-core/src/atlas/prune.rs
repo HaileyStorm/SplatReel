@@ -4,13 +4,22 @@
 //! grid for branchless 6-neighbor boundary detection, water-filling computed before per-splat
 //! scoring, compact `u32`-only CSR scatter for partially-pruned cells, fast single-precision
 //! importance scoring only on partially-pruned cells, and `O(cell_len)` partial selection
-//! (`select_nth_unstable_by`).
+//! (`select_nth_unstable_by`). Under `rayon`, coarse-chunked parallel bbox, cell-id/histogram
+//! reduction, and per-cell selection accelerate large clouds deterministically.
 
 use alloc::vec;
 use alloc::vec::Vec;
 
+#[cfg(feature = "rayon")]
+use rayon::prelude::*;
+
 use super::math::{fast_exp_f32, fast_sigmoid_f32, round_f32};
+use super::simd;
 use super::{AtlasOptions, Gaussian3D};
+
+/// Minimum splats before engaging coarse-chunk Rayon parallelism in Stage 1.
+#[cfg(feature = "rayon")]
+const PRUNE_RAYON_MIN_SPLATS: usize = 16_384;
 
 /// Outcome of Stage 1 coarse-cell local-competition pruning.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,34 +34,28 @@ pub struct PruneResult {
     pub boundary_cells_retained: u32,
 }
 
+#[cfg(feature = "rayon")]
+#[inline]
+fn merge_bounds(a: ([f32; 3], [f32; 3]), b: ([f32; 3], [f32; 3])) -> ([f32; 3], [f32; 3]) {
+    (
+        [a.0[0].min(b.0[0]), a.0[1].min(b.0[1]), a.0[2].min(b.0[2])],
+        [a.1[0].max(b.1[0]), a.1[1].max(b.1[1]), a.1[2].max(b.1[2])],
+    )
+}
+
 /// Compute axis-aligned bounding box `[min_xyz, max_xyz]` over non-empty `splats`.
 pub(crate) fn compute_pos_bounds(splats: &[Gaussian3D]) -> ([f32; 3], [f32; 3]) {
-    let mut lo = [f32::INFINITY; 3];
-    let mut hi = [f32::NEG_INFINITY; 3];
-    for s in splats {
-        let x = s.pos[0];
-        let y = s.pos[1];
-        let z = s.pos[2];
-        if x.is_finite() {
-            lo[0] = lo[0].min(x);
-            hi[0] = hi[0].max(x);
-        }
-        if y.is_finite() {
-            lo[1] = lo[1].min(y);
-            hi[1] = hi[1].max(y);
-        }
-        if z.is_finite() {
-            lo[2] = lo[2].min(z);
-            hi[2] = hi[2].max(z);
-        }
+    #[cfg(feature = "rayon")]
+    if splats.len() >= PRUNE_RAYON_MIN_SPLATS {
+        return splats
+            .par_chunks(16_384)
+            .map(simd::compute_pos_bounds_simd)
+            .reduce(
+                || ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]),
+                merge_bounds,
+            );
     }
-    for a in 0..3 {
-        if !lo[a].is_finite() || !hi[a].is_finite() {
-            lo[a] = 0.0;
-            hi[a] = 0.0;
-        }
-    }
-    (lo, hi)
+    simd::compute_pos_bounds_simd(splats)
 }
 
 /// Compute axis-aligned bounding box over an indexed subset of `splats`.
@@ -60,26 +63,46 @@ pub(crate) fn compute_pos_bounds_indexed(
     splats: &[Gaussian3D],
     indices: &[usize],
 ) -> ([f32; 3], [f32; 3]) {
-    let mut lo = [f32::INFINITY; 3];
-    let mut hi = [f32::NEG_INFINITY; 3];
-    for &idx in indices {
-        let s = &splats[idx];
-        let x = s.pos[0];
-        let y = s.pos[1];
-        let z = s.pos[2];
-        if x.is_finite() {
-            lo[0] = lo[0].min(x);
-            hi[0] = hi[0].max(x);
+    let chunk_bounds = |chunk: &[usize]| -> ([f32; 3], [f32; 3]) {
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for &idx in chunk {
+            let s = &splats[idx];
+            let x = s.pos[0];
+            let y = s.pos[1];
+            let z = s.pos[2];
+            if x.is_finite() {
+                lo[0] = lo[0].min(x);
+                hi[0] = hi[0].max(x);
+            }
+            if y.is_finite() {
+                lo[1] = lo[1].min(y);
+                hi[1] = hi[1].max(y);
+            }
+            if z.is_finite() {
+                lo[2] = lo[2].min(z);
+                hi[2] = hi[2].max(z);
+            }
         }
-        if y.is_finite() {
-            lo[1] = lo[1].min(y);
-            hi[1] = hi[1].max(y);
-        }
-        if z.is_finite() {
-            lo[2] = lo[2].min(z);
-            hi[2] = hi[2].max(z);
-        }
-    }
+        (lo, hi)
+    };
+
+    #[cfg(feature = "rayon")]
+    let (mut lo, mut hi) = if indices.len() >= PRUNE_RAYON_MIN_SPLATS {
+        indices
+            .par_chunks(16_384)
+            .map(chunk_bounds)
+            .reduce(
+                || ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]),
+                merge_bounds,
+            )
+    } else {
+        chunk_bounds(indices)
+    };
+
+    #[cfg(not(feature = "rayon"))]
+    let (mut lo, mut hi) = chunk_bounds(indices);
+
     for a in 0..3 {
         if !lo[a].is_finite() || !hi[a].is_finite() {
             lo[a] = 0.0;
@@ -164,16 +187,69 @@ pub fn prune_local_competition(splats: &[Gaussian3D], opts: &AtlasOptions) -> Pr
     ];
 
     // Pass 1: count splats per coarse cell and mark zero-padded occupancy grid.
-    let mut cell_of = Vec::with_capacity(n);
+    let mut cell_of = vec![0u32; n];
     let mut counts = vec![0u32; g3];
     let mut occ = vec![0u8; p3];
 
-    for s in splats {
+    #[cfg(feature = "rayon")]
+    if n >= PRUNE_RAYON_MIN_SPLATS {
+        let chunk_size = 16_384;
+        let local_counts: Vec<Vec<u32>> = cell_of
+            .par_chunks_mut(chunk_size)
+            .zip(splats.par_chunks(chunk_size))
+            .map(|(cid_chunk, s_chunk)| {
+                let mut local = vec![0u32; g3];
+                for (dst, s) in cid_chunk.iter_mut().zip(s_chunk.iter()) {
+                    let cx = cell_coord_scaled(s.pos[0], lo[0], scale_g[0], g_max);
+                    let cy = cell_coord_scaled(s.pos[1], lo[1], scale_g[1], g_max);
+                    let cz = cell_coord_scaled(s.pos[2], lo[2], scale_g[2], g_max);
+                    let cid = cz * g2 + cy * g + cx;
+                    *dst = cid as u32;
+                    local[cid] += 1;
+                }
+                local
+            })
+            .collect();
+        for local in local_counts {
+            for (dst, &v) in counts.iter_mut().zip(local.iter()) {
+                *dst += v;
+            }
+        }
+        for cz in 0..g {
+            let cz_g2 = cz * g2;
+            let cz_p2 = (cz + 1) * p2;
+            for cy in 0..g {
+                let row_g = cz_g2 + cy * g;
+                let row_p = cz_p2 + (cy + 1) * p + 1;
+                for cx in 0..g {
+                    if counts[row_g + cx] != 0 {
+                        occ[row_p + cx] = 1;
+                    }
+                }
+            }
+        }
+    } else {
+        for (dst, s) in cell_of.iter_mut().zip(splats.iter()) {
+            let cx = cell_coord_scaled(s.pos[0], lo[0], scale_g[0], g_max);
+            let cy = cell_coord_scaled(s.pos[1], lo[1], scale_g[1], g_max);
+            let cz = cell_coord_scaled(s.pos[2], lo[2], scale_g[2], g_max);
+            let cid = cz * g2 + cy * g + cx;
+            *dst = cid as u32;
+            let prev = counts[cid];
+            counts[cid] = prev + 1;
+            if prev == 0 {
+                occ[(cz + 1) * p2 + (cy + 1) * p + (cx + 1)] = 1;
+            }
+        }
+    }
+
+    #[cfg(not(feature = "rayon"))]
+    for (dst, s) in cell_of.iter_mut().zip(splats.iter()) {
         let cx = cell_coord_scaled(s.pos[0], lo[0], scale_g[0], g_max);
         let cy = cell_coord_scaled(s.pos[1], lo[1], scale_g[1], g_max);
         let cz = cell_coord_scaled(s.pos[2], lo[2], scale_g[2], g_max);
         let cid = cz * g2 + cy * g + cx;
-        cell_of.push(cid as u32);
+        *dst = cid as u32;
         let prev = counts[cid];
         counts[cid] = prev + 1;
         if prev == 0 {
@@ -244,7 +320,6 @@ pub fn prune_local_competition(splats: &[Gaussian3D], opts: &AtlasOptions) -> Pr
             allocated += grant;
         }
     } else {
-        // Rare tight-budget path (< total boundary cells): rank boundary cells by max splat score.
         let mut cell_max = vec![f32::NEG_INFINITY; num_occ];
         for (i, &cid) in cell_of.iter().enumerate() {
             let aid = active_id_of[cid as usize] as usize;
@@ -329,9 +404,8 @@ pub fn prune_local_competition(splats: &[Gaussian3D], opts: &AtlasOptions) -> Pr
     }
 
     // Pass 4: build compact u32-only CSR buckets ONLY for partially-pruned cells (0 < k < cap).
-    // Cells with k == cap emit directly to kept_indices with zero scoring/sorting; cells with
-    // k == 0 are skipped completely!
     let mut partial_offsets = vec![0usize; num_occ + 1];
+    let mut partial_tasks: Vec<(usize, usize, usize)> = Vec::with_capacity(num_occ);
     let mut partial_total = 0usize;
     let mut boundary_retained = 0u32;
     for a in 0..num_occ {
@@ -342,6 +416,7 @@ pub fn prune_local_competition(splats: &[Gaussian3D], opts: &AtlasOptions) -> Pr
             boundary_retained += 1;
         }
         if k > 0 && k < cap {
+            partial_tasks.push((partial_total, partial_total + cap, k));
             partial_total += cap;
         }
     }
@@ -368,27 +443,69 @@ pub fn prune_local_competition(splats: &[Gaussian3D], opts: &AtlasOptions) -> Pr
     }
 
     // Pass 5: L1-resident per-cell importance scoring + O(cap) partial selection ONLY on
-    // partially-pruned cells. Note `(1 + sw * bscores[aid]) > 0` is constant within a cell and
-    // preserves local ordering identically without extra multiplication.
-    let mut cell_buf: Vec<(f32, u32)> = Vec::with_capacity(64);
-    for a in 0..num_occ {
-        let start = partial_offsets[a];
-        let end = partial_offsets[a + 1];
-        if start == end {
-            continue;
+    // partially-pruned cells. Parallelized in coarse chunks under `rayon` deterministically.
+    #[cfg(feature = "rayon")]
+    if partial_total >= PRUNE_RAYON_MIN_SPLATS && partial_tasks.len() >= 128 {
+        let chunks: Vec<Vec<usize>> = partial_tasks
+            .par_chunks(128)
+            .map(|task_chunk| {
+                let cap_est: usize = task_chunk.iter().map(|&(_, _, k)| k).sum();
+                let mut local_kept = Vec::with_capacity(cap_est);
+                let mut cell_buf: Vec<(f32, u32)> = Vec::with_capacity(64);
+                for &(start, end, k) in task_chunk {
+                    cell_buf.clear();
+                    for &idx in &partial_members[start..end] {
+                        cell_buf.push((base_importance(&splats[idx as usize]), idx));
+                    }
+                    if k < cell_buf.len() {
+                        cell_buf.select_nth_unstable_by(k - 1, |x, y| {
+                            y.0.total_cmp(&x.0).then_with(|| x.1.cmp(&y.1))
+                        });
+                    }
+                    for &(_, idx) in &cell_buf[..k] {
+                        local_kept.push(idx as usize);
+                    }
+                }
+                local_kept
+            })
+            .collect();
+        for chunk in chunks {
+            kept_indices.extend_from_slice(&chunk);
         }
-        let k = keep[a];
-        cell_buf.clear();
-        for &idx in &partial_members[start..end] {
-            cell_buf.push((base_importance(&splats[idx as usize]), idx));
+    } else {
+        let mut cell_buf: Vec<(f32, u32)> = Vec::with_capacity(64);
+        for &(start, end, k) in &partial_tasks {
+            cell_buf.clear();
+            for &idx in &partial_members[start..end] {
+                cell_buf.push((base_importance(&splats[idx as usize]), idx));
+            }
+            if k < cell_buf.len() {
+                cell_buf.select_nth_unstable_by(k - 1, |x, y| {
+                    y.0.total_cmp(&x.0).then_with(|| x.1.cmp(&y.1))
+                });
+            }
+            for &(_, idx) in &cell_buf[..k] {
+                kept_indices.push(idx as usize);
+            }
         }
-        if k < cell_buf.len() {
-            cell_buf.select_nth_unstable_by(k - 1, |x, y| {
-                y.0.total_cmp(&x.0).then_with(|| x.1.cmp(&y.1))
-            });
-        }
-        for &(_, idx) in &cell_buf[..k] {
-            kept_indices.push(idx as usize);
+    }
+
+    #[cfg(not(feature = "rayon"))]
+    {
+        let mut cell_buf: Vec<(f32, u32)> = Vec::with_capacity(64);
+        for &(start, end, k) in &partial_tasks {
+            cell_buf.clear();
+            for &idx in &partial_members[start..end] {
+                cell_buf.push((base_importance(&splats[idx as usize]), idx));
+            }
+            if k < cell_buf.len() {
+                cell_buf.select_nth_unstable_by(k - 1, |x, y| {
+                    y.0.total_cmp(&x.0).then_with(|| x.1.cmp(&y.1))
+                });
+            }
+            for &(_, idx) in &cell_buf[..k] {
+                kept_indices.push(idx as usize);
+            }
         }
     }
 

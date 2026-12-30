@@ -1,9 +1,9 @@
 use sub_windsplat_core::atlas::{
-    decode_atlas_planes, encode_atlas, generate_synthetic_canopy_asset, quaternion_dot_abs,
-    quaternion_to_rotation_matrix, rotation_matrix_det, AtlasHeader, AtlasOptions, Gaussian3D,
-    GpuPackedSplat, PlaneCodec,
+    decode_atlas_planes, decode_atlas_raw_planes, encode_atlas, generate_synthetic_canopy_asset,
+    quaternion_dot_abs, quaternion_to_rotation_matrix, rotation_matrix_det, AtlasHeader,
+    AtlasOptions, AtlasPredictor, Gaussian3D, GpuPackedSplat, PlaneCodec,
 };
-use sub_windsplat_wgpu::AtlasReconstructor;
+use sub_windsplat_wgpu::{AtlasReconstructor, RenderGaussian};
 
 fn request_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
@@ -227,5 +227,201 @@ fn gpu_atlas_unpack_bit_exact_parity_and_landmark_orientation() {
             settled_gen = Some(reconstructor.buffer_generation());
         }
         splats.clear();
+    }
+}
+
+fn verify_render_gaussians_match_cpu(
+    header: &AtlasHeader,
+    cpu_packed: &[GpuPackedSplat],
+    gpu_render: &[RenderGaussian],
+) {
+    assert_eq!(gpu_render.len(), cpu_packed.len());
+    for (i, (packed, g)) in cpu_packed.iter().zip(gpu_render.iter()).enumerate() {
+        let cpu = packed.unpack(header);
+        for axis in 0..3 {
+            let err = (g.pos_alpha[axis] - cpu.pos[axis]).abs();
+            assert!(err <= 1e-4, "splat {i} pos[{axis}] err {err} > 1e-4");
+            let exp_s = cpu.scale[axis].exp();
+            let s_err = (g.scale_logit_op[axis] - exp_s).abs();
+            let s_tol = 1e-4 + exp_s.abs() * 1e-4;
+            assert!(
+                s_err <= s_tol,
+                "splat {i} exp(scale[{axis}]) err {s_err} > {s_tol}"
+            );
+            let sh_err = (g.sh_dc_pad[axis] - cpu.sh_dc[axis]).abs();
+            assert!(sh_err <= 1e-4, "splat {i} sh_dc[{axis}] err {sh_err} > 1e-4");
+        }
+        assert_eq!(g.sh_dc_pad[3], 0.0);
+
+        let logit_err = (g.scale_logit_op[3] - cpu.opacity).abs();
+        assert!(logit_err <= 1e-4, "splat {i} logit_op err {logit_err}");
+        let expected_alpha = 1.0 / (1.0 + (-cpu.opacity.clamp(-80.0, 80.0)).exp());
+        let alpha_err = (g.pos_alpha[3] - expected_alpha).abs();
+        assert!(alpha_err <= 1e-4, "splat {i} alpha err {alpha_err}");
+
+        assert!(
+            g.rot_quat[0] >= -1e-6,
+            "splat {i} quaternion w={} not canonicalized >= 0",
+            g.rot_quat[0]
+        );
+        let qdot = quaternion_dot_abs(g.rot_quat, cpu.rot);
+        assert!(
+            qdot >= 0.99999,
+            "splat {i} GPU dequant quat dot {qdot} < 0.99999"
+        );
+        let r = quaternion_to_rotation_matrix(g.rot_quat);
+        let det = rotation_matrix_det(&r);
+        assert!(
+            (det - 1.0).abs() <= 1e-4,
+            "splat {i} GPU dequant det(R) = {det} (expected +1.0)"
+        );
+    }
+}
+
+#[test]
+fn gpu_atlas_unpredict_and_dequant_bit_exact_parity_across_all_predictors() {
+    let Some((device, queue)) = request_headless_device() else {
+        eprintln!("No headless GPU adapter available; skipping GPU unpredict/dequant parity test.");
+        return;
+    };
+
+    let landmarks = asymmetric_landmarks();
+    let mut reconstructor = AtlasReconstructor::new(&device);
+
+    // Test every predictor explicitly (Raw, LeftDelta, Med2d, Paeth2d) plus auto-selected
+    // predictor, across Zstd & rANS, full & compact rot, 12/14/16-bit pos, and both
+    // W % 4 == 0 wavefront and non-multiple-of-4 counts.
+    let cases: &[(usize, u8, bool, PlaneCodec, Option<AtlasPredictor>)] = &[
+        (1103, 16, false, PlaneCodec::Zstd, Some(AtlasPredictor::Med2d)),
+        (1024, 16, false, PlaneCodec::Zstd, Some(AtlasPredictor::Paeth2d)),
+        (777, 16, true, PlaneCodec::Rans, Some(AtlasPredictor::LeftDelta)),
+        (515, 14, true, PlaneCodec::Rans, Some(AtlasPredictor::Raw)),
+        (603, 16, false, PlaneCodec::Zstd, None),
+        (5, 12, false, PlaneCodec::Raw, Some(AtlasPredictor::Paeth2d)),
+        (3, 16, true, PlaneCodec::Zstd, Some(AtlasPredictor::Med2d)),
+        (1, 16, false, PlaneCodec::Raw, Some(AtlasPredictor::LeftDelta)),
+    ];
+
+    let mut settled_gen: Option<u64> = None;
+
+    for &(base_count, pos_bits, compact_rot, plane_codec, predictor) in cases {
+        let splats = if base_count <= 3 {
+            landmarks[..base_count].to_vec()
+        } else {
+            let mut cloud = generate_synthetic_canopy_asset(base_count - 3, 29, false);
+            cloud.extend_from_slice(&landmarks);
+            cloud
+        };
+        let opts = AtlasOptions {
+            retention_ratio: 1.0,
+            pos_bits,
+            compact_rot,
+            plane_codec,
+            predictor,
+            ..AtlasOptions::default()
+        };
+        let (encoded, _) = encode_atlas(&splats, &opts).unwrap();
+        let cpu_planes = decode_atlas_planes(&encoded).unwrap();
+        let cpu_flat = cpu_planes.pack_gpu_splats_flat();
+        let cpu_packed = cpu_planes.pack_gpu_splats();
+        let raw_planes = decode_atlas_raw_planes(&encoded).unwrap();
+
+        // 1. GPU unpredict + unpack must be 100% bit-exact with CPU decode_atlas_planes().
+        let gpu_flat = reconstructor
+            .unpack_raw_to_u32_vec(&device, &queue, &raw_planes)
+            .unwrap();
+        assert_eq!(
+            gpu_flat, cpu_flat,
+            "GPU unpredict+unpack mismatch (n={base_count}, pos_bits={pos_bits}, compact={compact_rot}, pred={predictor:?})"
+        );
+
+        // 2. Standalone dequantize_to_vec() on the unpacked buffer must match CPU unpack.
+        let gpu_render_step = reconstructor
+            .dequantize_to_vec(&device, &queue, &raw_planes.header)
+            .unwrap();
+        verify_render_gaussians_match_cpu(&raw_planes.header, &cpu_packed, &gpu_render_step);
+
+        // 3. Fused single-submission raw -> unpredict -> unpack -> dequantize must match exactly.
+        let gpu_render_fused = reconstructor
+            .unpack_and_dequantize_raw_to_vec(&device, &queue, &raw_planes)
+            .unwrap();
+        assert_eq!(gpu_render_fused, gpu_render_step);
+
+        // 4. Verify zero-copy GPU-resident entry points (`unpack_raw_planes_on_gpu`,
+        // `dequantize_on_gpu`, `unpack_and_dequantize_raw`) and buffer/bind-group reuse.
+        let _ = reconstructor
+            .unpack_raw_planes_on_gpu(&device, &queue, &raw_planes)
+            .unwrap();
+        let _ = reconstructor
+            .dequantize_on_gpu(&device, &queue, &raw_planes.header)
+            .unwrap();
+        let render_buf = reconstructor
+            .unpack_and_dequantize_raw(&device, &queue, &raw_planes)
+            .unwrap();
+        assert!(render_buf.size() >= (splats.len() as u64) * 64);
+
+        if let Some(expected_gen) = settled_gen {
+            assert_eq!(
+                reconstructor.buffer_generation(),
+                expected_gen,
+                "unexpected GPU buffer reallocation / bind-group rebuild at <= capacity"
+            );
+        } else {
+            settled_gen = Some(reconstructor.buffer_generation());
+        }
+    }
+
+    // Also exercise the non-multiple-of-4 width fallback explicitly by fabricating a small
+    // 5x3 raw atlas (W = 5, H = 3) across LeftDelta, Med2d, and Paeth2d.
+    let small_splats = generate_synthetic_canopy_asset(15, 77, false);
+    for pred in [
+        AtlasPredictor::LeftDelta,
+        AtlasPredictor::Med2d,
+        AtlasPredictor::Paeth2d,
+    ] {
+        let opts = AtlasOptions {
+            retention_ratio: 1.0,
+            predictor: Some(pred),
+            plane_codec: PlaneCodec::Raw,
+            ..AtlasOptions::default()
+        };
+        let (encoded, _) = encode_atlas(&small_splats, &opts).unwrap();
+        let mut raw = decode_atlas_raw_planes(&encoded).unwrap();
+        // Reshape the 15+ pixels to 5x3 (W % 4 != 0) to hit the sequential WGSL fallback.
+        raw.header.atlas_width = 5;
+        raw.header.atlas_height = 3;
+        raw.header.splat_count = 15;
+        for p in [
+            &mut raw.pos_x_hi,
+            &mut raw.pos_x_lo,
+            &mut raw.pos_y_hi,
+            &mut raw.pos_y_lo,
+            &mut raw.pos_z_hi,
+            &mut raw.pos_z_lo,
+            &mut raw.scale_x,
+            &mut raw.scale_y,
+            &mut raw.scale_z,
+            &mut raw.rot_0,
+            &mut raw.rot_1,
+            &mut raw.rot_2,
+            &mut raw.opacity,
+            &mut raw.sh_dc_r,
+            &mut raw.sh_dc_g,
+            &mut raw.sh_dc_b,
+        ] {
+            p.truncate(15);
+        }
+        if let Some(ref mut r3) = raw.rot_3 {
+            r3.truncate(15);
+        }
+        let cpu_unpred = raw.unpredict_cpu().unwrap();
+        let cpu_flat = cpu_unpred.pack_gpu_splats_flat();
+        let gpu_flat = reconstructor
+            .unpack_raw_to_u32_vec(&device, &queue, &raw)
+            .unwrap();
+        assert_eq!(
+            gpu_flat, cpu_flat,
+            "non-multiple-of-4 width (5x3) GPU unpredict mismatch for {pred:?}"
+        );
     }
 }

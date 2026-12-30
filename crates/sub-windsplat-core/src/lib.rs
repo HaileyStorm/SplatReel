@@ -7,7 +7,7 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
-#[forbid(unsafe_code)]
+#[deny(unsafe_code)]
 pub mod atlas;
 pub mod codec;
 pub mod compute;

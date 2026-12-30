@@ -18,6 +18,7 @@ use crate::error::{check, Error, Result};
 use crate::rans;
 
 use super::math::{fast_inv_sqrt_f32, fast_sqrt_f32, ln_f32};
+use super::simd;
 use super::wire::{
     parse_atlas_container, AtlasHeader, AtlasPredictor, PlaneCodec, PlaneId, PlaneTableEntry,
     ATLAS_HEADER_SIZE, ATLAS_VERSION, FLAG_COMPACT_ROT_8BIT, FLAG_HAS_SH1, FLAG_RANS_PLANES,
@@ -892,9 +893,7 @@ fn predict_plane_u8(src: &[u8], w: usize, h: usize, pred: AtlasPredictor) -> Vec
         let cur = &src[..w];
         let dst = &mut out[..w];
         dst[0] = cur[0];
-        for c in 1..w {
-            dst[c] = cur[c].wrapping_sub(cur[c - 1]);
-        }
+        simd::predict_left_delta_row(cur, dst);
     }
 
     match pred {
@@ -905,9 +904,7 @@ fn predict_plane_u8(src: &[u8], w: usize, h: usize, pred: AtlasPredictor) -> Vec
                 let cur = &src[r * w..(r + 1) * w];
                 let dst = &mut out[r * w..(r + 1) * w];
                 dst[0] = cur[0].wrapping_sub(prev[0]);
-                for c in 1..w {
-                    dst[c] = cur[c].wrapping_sub(cur[c - 1]);
-                }
+                simd::predict_left_delta_row(cur, dst);
             }
         }
         AtlasPredictor::Med2d => {
@@ -916,10 +913,7 @@ fn predict_plane_u8(src: &[u8], w: usize, h: usize, pred: AtlasPredictor) -> Vec
                 let cur = &src[r * w..(r + 1) * w];
                 let dst = &mut out[r * w..(r + 1) * w];
                 dst[0] = cur[0].wrapping_sub(prev[0]);
-                for c in 1..w {
-                    let p = med_pred(i32::from(cur[c - 1]), i32::from(prev[c]), i32::from(prev[c - 1])) as u8;
-                    dst[c] = cur[c].wrapping_sub(p);
-                }
+                simd::predict_med2d_row(cur, prev, dst);
             }
         }
         AtlasPredictor::Paeth2d => {
@@ -928,10 +922,7 @@ fn predict_plane_u8(src: &[u8], w: usize, h: usize, pred: AtlasPredictor) -> Vec
                 let cur = &src[r * w..(r + 1) * w];
                 let dst = &mut out[r * w..(r + 1) * w];
                 dst[0] = cur[0].wrapping_sub(prev[0]);
-                for c in 1..w {
-                    let p = paeth_pred(i32::from(cur[c - 1]), i32::from(prev[c]), i32::from(prev[c - 1])) as u8;
-                    dst[c] = cur[c].wrapping_sub(p);
-                }
+                simd::predict_paeth2d_row(cur, prev, dst);
             }
         }
     }
@@ -944,15 +935,8 @@ fn unpredict_plane_u8(res: Vec<u8>, w: usize, h: usize, pred: AtlasPredictor) ->
     }
     let mut out = res;
 
-    // Row 0 in-place prefix sum.
-    {
-        let row0 = &mut out[..w];
-        let mut left = row0[0];
-        for slot in &mut row0[1..] {
-            left = slot.wrapping_add(left);
-            *slot = left;
-        }
-    }
+    // Row 0 in-place SIMD prefix sum.
+    simd::unpredict_left_delta_row(&mut out[..w]);
 
     match pred {
         AtlasPredictor::Raw => unreachable!(),
@@ -961,12 +945,8 @@ fn unpredict_plane_u8(res: Vec<u8>, w: usize, h: usize, pred: AtlasPredictor) ->
                 let (head, tail) = out.split_at_mut(r * w);
                 let prev = &head[(r - 1) * w..r * w];
                 let cur = &mut tail[..w];
-                let mut left = cur[0].wrapping_add(prev[0]);
-                cur[0] = left;
-                for slot in &mut cur[1..] {
-                    left = slot.wrapping_add(left);
-                    *slot = left;
-                }
+                cur[0] = cur[0].wrapping_add(prev[0]);
+                simd::unpredict_left_delta_row(cur);
             }
         }
         AtlasPredictor::Med2d => {
@@ -2313,11 +2293,290 @@ fn assemble_decoded_planes_parallel(
     })
 }
 
-/// Decode a `WSA1` byte stream into decompressed, 2D-unpredicted quantized attribute planes.
-pub fn decode_atlas_planes_with<D: FrameDecoder>(
+/// Post-entropy (decompressed, pre-2D-inverse-prediction) residual planes from a `WSA1` container.
+///
+/// Designed for GPU-side 2D inverse prediction (`atlas_unpredict.wgsl`) followed directly by
+/// `atlas_unpack.wgsl` and `atlas_dequant.wgsl`, or CPU fallback via [`Self::unpredict_cpu`].
+/// Every present plane has exact length `header.atlas_width * header.atlas_height` bytes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DecodedRawAtlasPlanes {
+    pub header: AtlasHeader,
+    /// Per-plane 2D spatial predictor indexed by `GPU_PLANE_*` (`0..17`; slot 16 is `Raw` when
+    /// `header.compact_rot()`). Paired position planes (`0/1`, `2/3`, `4/5`) always share an
+    /// identical predictor and store 16-bit zigzagged residuals when `predictor != Raw`.
+    pub gpu_predictors: [AtlasPredictor; 17],
+    /// Per-plane predictors for optional SH1 planes (`Sh1_0..=Sh1_8`).
+    pub sh1_predictors: Option<[AtlasPredictor; 9]>,
+    pub pos_x_hi: Vec<u8>,
+    pub pos_x_lo: Vec<u8>,
+    pub pos_y_hi: Vec<u8>,
+    pub pos_y_lo: Vec<u8>,
+    pub pos_z_hi: Vec<u8>,
+    pub pos_z_lo: Vec<u8>,
+    pub scale_x: Vec<u8>,
+    pub scale_y: Vec<u8>,
+    pub scale_z: Vec<u8>,
+    pub rot_0: Vec<u8>,
+    pub rot_1: Vec<u8>,
+    pub rot_2: Vec<u8>,
+    /// Present (`Some`) iff `!header.compact_rot()`.
+    pub rot_3: Option<Vec<u8>>,
+    pub opacity: Vec<u8>,
+    pub sh_dc_r: Vec<u8>,
+    pub sh_dc_g: Vec<u8>,
+    pub sh_dc_b: Vec<u8>,
+    /// Present (`Some`, 9 planes) iff `header.has_sh1()`.
+    pub sh1: Option<[Vec<u8>; 9]>,
+}
+
+impl DecodedRawAtlasPlanes {
+    /// Number of GPU planes packed by [`Self::to_gpu_raw_plane_words`] (`16` compact rot, `17` full).
+    #[inline]
+    pub const fn gpu_plane_count(&self) -> usize {
+        if self.header.compact_rot() {
+            16
+        } else {
+            17
+        }
+    }
+
+    /// Stride in `u32` words per full `W x H` plane in [`Self::to_gpu_raw_plane_words`]
+    /// (`ceil((atlas_width * atlas_height) / 4)`). Full `W x H` pixels are packed because 2D
+    /// inverse predictors operate on the complete 2D grid.
+    #[inline]
+    pub const fn gpu_plane_stride_words(&self) -> u32 {
+        (self.header.atlas_width * self.header.atlas_height).div_ceil(4)
+    }
+
+    /// Numeric predictor IDs (`0=RAW, 1=LEFT_DELTA, 2=MED_2D, 3=PAETH_2D`) indexed by `GPU_PLANE_*`.
+    #[inline]
+    pub fn gpu_plane_predictors(&self) -> [u32; 17] {
+        self.gpu_predictors.map(|p| p as u32)
+    }
+
+    /// Pack all 16 or 17 full `W x H` raw post-entropy residual planes into a contiguous
+    /// little-endian `Vec<u32>` storage buffer in `GPU_PLANE_*` order for `atlas_unpredict.wgsl`.
+    pub fn to_gpu_raw_plane_words(&self) -> Vec<u32> {
+        let pixels = self.header.atlas_pixels();
+        let stride = self.gpu_plane_stride_words() as usize;
+        let plane_count = self.gpu_plane_count();
+        let mut out = vec![0u32; plane_count * stride];
+
+        let mut pack_one = |plane_idx: usize, src: &[u8]| {
+            let dst = &mut out[plane_idx * stride..(plane_idx + 1) * stride];
+            let src_n = &src[..pixels];
+            let chunks = src_n.chunks_exact(4);
+            let rem = chunks.remainder();
+            for (slot, chunk) in dst.iter_mut().zip(chunks) {
+                *slot = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            }
+            if !rem.is_empty() {
+                let mut bytes = [0u8; 4];
+                bytes[..rem.len()].copy_from_slice(rem);
+                dst[pixels / 4] = u32::from_le_bytes(bytes);
+            }
+        };
+
+        pack_one(GPU_PLANE_POS_X_HI, &self.pos_x_hi);
+        pack_one(GPU_PLANE_POS_X_LO, &self.pos_x_lo);
+        pack_one(GPU_PLANE_POS_Y_HI, &self.pos_y_hi);
+        pack_one(GPU_PLANE_POS_Y_LO, &self.pos_y_lo);
+        pack_one(GPU_PLANE_POS_Z_HI, &self.pos_z_hi);
+        pack_one(GPU_PLANE_POS_Z_LO, &self.pos_z_lo);
+        pack_one(GPU_PLANE_SCALE_X, &self.scale_x);
+        pack_one(GPU_PLANE_SCALE_Y, &self.scale_y);
+        pack_one(GPU_PLANE_SCALE_Z, &self.scale_z);
+        pack_one(GPU_PLANE_ROT_0, &self.rot_0);
+        pack_one(GPU_PLANE_ROT_1, &self.rot_1);
+        pack_one(GPU_PLANE_ROT_2, &self.rot_2);
+        pack_one(GPU_PLANE_OPACITY, &self.opacity);
+        pack_one(GPU_PLANE_SH_DC_R, &self.sh_dc_r);
+        pack_one(GPU_PLANE_SH_DC_G, &self.sh_dc_g);
+        pack_one(GPU_PLANE_SH_DC_B, &self.sh_dc_b);
+        if let Some(ref rot3) = self.rot_3 {
+            pack_one(GPU_PLANE_ROT_3, rot3);
+        }
+        out
+    }
+
+    /// Run 2D inverse prediction on CPU (bit-exact with [`decode_atlas_planes_with`]).
+    pub fn unpredict_cpu(&self) -> Result<DecodedAtlasPlanes> {
+        self.clone().into_unpredicted_cpu()
+    }
+
+    /// Consume `self` and run 2D inverse prediction in-place on CPU (parallelized under `rayon`).
+    pub fn into_unpredicted_cpu(self) -> Result<DecodedAtlasPlanes> {
+        let mut raw_slots: [Option<(AtlasPredictor, Vec<u8>)>; PlaneId::COUNT] =
+            core::array::from_fn(|_| None);
+        raw_slots[PlaneId::PosXHi as usize] =
+            Some((self.gpu_predictors[GPU_PLANE_POS_X_HI], self.pos_x_hi));
+        raw_slots[PlaneId::PosXLo as usize] =
+            Some((self.gpu_predictors[GPU_PLANE_POS_X_LO], self.pos_x_lo));
+        raw_slots[PlaneId::PosYHi as usize] =
+            Some((self.gpu_predictors[GPU_PLANE_POS_Y_HI], self.pos_y_hi));
+        raw_slots[PlaneId::PosYLo as usize] =
+            Some((self.gpu_predictors[GPU_PLANE_POS_Y_LO], self.pos_y_lo));
+        raw_slots[PlaneId::PosZHi as usize] =
+            Some((self.gpu_predictors[GPU_PLANE_POS_Z_HI], self.pos_z_hi));
+        raw_slots[PlaneId::PosZLo as usize] =
+            Some((self.gpu_predictors[GPU_PLANE_POS_Z_LO], self.pos_z_lo));
+        raw_slots[PlaneId::ScaleX as usize] =
+            Some((self.gpu_predictors[GPU_PLANE_SCALE_X], self.scale_x));
+        raw_slots[PlaneId::ScaleY as usize] =
+            Some((self.gpu_predictors[GPU_PLANE_SCALE_Y], self.scale_y));
+        raw_slots[PlaneId::ScaleZ as usize] =
+            Some((self.gpu_predictors[GPU_PLANE_SCALE_Z], self.scale_z));
+        raw_slots[PlaneId::Rot0 as usize] =
+            Some((self.gpu_predictors[GPU_PLANE_ROT_0], self.rot_0));
+        raw_slots[PlaneId::Rot1 as usize] =
+            Some((self.gpu_predictors[GPU_PLANE_ROT_1], self.rot_1));
+        raw_slots[PlaneId::Rot2 as usize] =
+            Some((self.gpu_predictors[GPU_PLANE_ROT_2], self.rot_2));
+        if let Some(rot3) = self.rot_3 {
+            raw_slots[PlaneId::Rot3 as usize] =
+                Some((self.gpu_predictors[GPU_PLANE_ROT_3], rot3));
+        }
+        raw_slots[PlaneId::Opacity as usize] =
+            Some((self.gpu_predictors[GPU_PLANE_OPACITY], self.opacity));
+        raw_slots[PlaneId::ShDcR as usize] =
+            Some((self.gpu_predictors[GPU_PLANE_SH_DC_R], self.sh_dc_r));
+        raw_slots[PlaneId::ShDcG as usize] =
+            Some((self.gpu_predictors[GPU_PLANE_SH_DC_G], self.sh_dc_g));
+        raw_slots[PlaneId::ShDcB as usize] =
+            Some((self.gpu_predictors[GPU_PLANE_SH_DC_B], self.sh_dc_b));
+        if let (Some(sh1), Some(preds)) = (self.sh1, self.sh1_predictors) {
+            let ids = [
+                PlaneId::Sh1_0,
+                PlaneId::Sh1_1,
+                PlaneId::Sh1_2,
+                PlaneId::Sh1_3,
+                PlaneId::Sh1_4,
+                PlaneId::Sh1_5,
+                PlaneId::Sh1_6,
+                PlaneId::Sh1_7,
+                PlaneId::Sh1_8,
+            ];
+            for ((pid, pred), buf) in ids.into_iter().zip(preds).zip(sh1) {
+                raw_slots[pid as usize] = Some((pred, buf));
+            }
+        }
+
+        #[cfg(feature = "rayon")]
+        if self.header.atlas_pixels() >= PARALLEL_PLANE_MIN_PIXELS {
+            return assemble_decoded_planes_parallel(self.header, raw_slots);
+        }
+        assemble_decoded_planes(self.header, raw_slots)
+    }
+}
+
+fn assemble_raw_planes(
+    header: AtlasHeader,
+    mut raw_slots: [Option<(AtlasPredictor, Vec<u8>)>; PlaneId::COUNT],
+) -> Result<DecodedRawAtlasPlanes> {
+    let take = |slots: &mut [Option<(AtlasPredictor, Vec<u8>)>; PlaneId::COUNT],
+                id: PlaneId|
+     -> Result<(AtlasPredictor, Vec<u8>)> {
+        slots[id as usize]
+            .take()
+            .ok_or(Error::Invalid("Missing required WSA1 plane"))
+    };
+
+    let mut gpu_predictors = [AtlasPredictor::Raw; 17];
+    let (p, pos_x_hi) = take(&mut raw_slots, PlaneId::PosXHi)?;
+    gpu_predictors[GPU_PLANE_POS_X_HI] = p;
+    let (p, pos_x_lo) = take(&mut raw_slots, PlaneId::PosXLo)?;
+    gpu_predictors[GPU_PLANE_POS_X_LO] = p;
+    let (p, pos_y_hi) = take(&mut raw_slots, PlaneId::PosYHi)?;
+    gpu_predictors[GPU_PLANE_POS_Y_HI] = p;
+    let (p, pos_y_lo) = take(&mut raw_slots, PlaneId::PosYLo)?;
+    gpu_predictors[GPU_PLANE_POS_Y_LO] = p;
+    let (p, pos_z_hi) = take(&mut raw_slots, PlaneId::PosZHi)?;
+    gpu_predictors[GPU_PLANE_POS_Z_HI] = p;
+    let (p, pos_z_lo) = take(&mut raw_slots, PlaneId::PosZLo)?;
+    gpu_predictors[GPU_PLANE_POS_Z_LO] = p;
+    let (p, scale_x) = take(&mut raw_slots, PlaneId::ScaleX)?;
+    gpu_predictors[GPU_PLANE_SCALE_X] = p;
+    let (p, scale_y) = take(&mut raw_slots, PlaneId::ScaleY)?;
+    gpu_predictors[GPU_PLANE_SCALE_Y] = p;
+    let (p, scale_z) = take(&mut raw_slots, PlaneId::ScaleZ)?;
+    gpu_predictors[GPU_PLANE_SCALE_Z] = p;
+    let (p, rot_0) = take(&mut raw_slots, PlaneId::Rot0)?;
+    gpu_predictors[GPU_PLANE_ROT_0] = p;
+    let (p, rot_1) = take(&mut raw_slots, PlaneId::Rot1)?;
+    gpu_predictors[GPU_PLANE_ROT_1] = p;
+    let (p, rot_2) = take(&mut raw_slots, PlaneId::Rot2)?;
+    gpu_predictors[GPU_PLANE_ROT_2] = p;
+    let rot_3 = if header.compact_rot() {
+        None
+    } else {
+        let (p, buf) = take(&mut raw_slots, PlaneId::Rot3)?;
+        gpu_predictors[GPU_PLANE_ROT_3] = p;
+        Some(buf)
+    };
+    let (p, opacity) = take(&mut raw_slots, PlaneId::Opacity)?;
+    gpu_predictors[GPU_PLANE_OPACITY] = p;
+    let (p, sh_dc_r) = take(&mut raw_slots, PlaneId::ShDcR)?;
+    gpu_predictors[GPU_PLANE_SH_DC_R] = p;
+    let (p, sh_dc_g) = take(&mut raw_slots, PlaneId::ShDcG)?;
+    gpu_predictors[GPU_PLANE_SH_DC_G] = p;
+    let (p, sh_dc_b) = take(&mut raw_slots, PlaneId::ShDcB)?;
+    gpu_predictors[GPU_PLANE_SH_DC_B] = p;
+
+    let (sh1, sh1_predictors) = if header.has_sh1() {
+        let sh1_ids = [
+            PlaneId::Sh1_0,
+            PlaneId::Sh1_1,
+            PlaneId::Sh1_2,
+            PlaneId::Sh1_3,
+            PlaneId::Sh1_4,
+            PlaneId::Sh1_5,
+            PlaneId::Sh1_6,
+            PlaneId::Sh1_7,
+            PlaneId::Sh1_8,
+        ];
+        let mut planes: [Vec<u8>; 9] = core::array::from_fn(|_| Vec::new());
+        let mut preds = [AtlasPredictor::Raw; 9];
+        for ((dst, pred_slot), pid) in planes.iter_mut().zip(preds.iter_mut()).zip(sh1_ids) {
+            let (p, buf) = take(&mut raw_slots, pid)?;
+            *pred_slot = p;
+            *dst = buf;
+        }
+        (Some(planes), Some(preds))
+    } else {
+        (None, None)
+    };
+
+    Ok(DecodedRawAtlasPlanes {
+        header,
+        gpu_predictors,
+        sh1_predictors,
+        pos_x_hi,
+        pos_x_lo,
+        pos_y_hi,
+        pos_y_lo,
+        pos_z_hi,
+        pos_z_lo,
+        scale_x,
+        scale_y,
+        scale_z,
+        rot_0,
+        rot_1,
+        rot_2,
+        rot_3,
+        opacity,
+        sh_dc_r,
+        sh_dc_g,
+        sh_dc_b,
+        sh1,
+    })
+}
+
+/// Decode a `WSA1` container through entropy decompression ONLY (skipping CPU 2D inverse
+/// prediction) so `sub-windsplat-wgpu` can execute `atlas_unpredict.wgsl` on the GPU.
+pub fn decode_atlas_raw_planes_with<D: FrameDecoder>(
     data: &[u8],
     decoder: &mut D,
-) -> Result<DecodedAtlasPlanes> {
+) -> Result<DecodedRawAtlasPlanes> {
     let parsed = parse_atlas_container(data)?;
     let header = parsed.header;
     let pixels = header.atlas_pixels();
@@ -2343,7 +2602,7 @@ pub fn decode_atlas_planes_with<D: FrameDecoder>(
         for (id, pred, buf) in decoded? {
             raw_slots[id as usize] = Some((pred, buf));
         }
-        return assemble_decoded_planes_parallel(header, raw_slots);
+        return assemble_raw_planes(header, raw_slots);
     }
 
     let mut raw_slots: [Option<(AtlasPredictor, Vec<u8>)>; PlaneId::COUNT] =
@@ -2359,19 +2618,19 @@ pub fn decode_atlas_planes_with<D: FrameDecoder>(
         raw_slots[entry.plane_id as usize] = Some((entry.predictor, buf));
     }
 
-    assemble_decoded_planes(header, raw_slots)
+    assemble_raw_planes(header, raw_slots)
 }
 
-/// Parallel `libzstd` plane decoder under `rayon` with thread-local reusable `ZstdCodec`.
+/// Parallel `libzstd` entropy-only plane decoder under `rayon` with thread-local `ZstdCodec`.
 #[cfg(all(feature = "rayon", feature = "zstd"))]
-pub(crate) fn decode_atlas_planes_parallel_zstd(data: &[u8]) -> Result<DecodedAtlasPlanes> {
+pub(crate) fn decode_atlas_raw_planes_parallel_zstd(data: &[u8]) -> Result<DecodedRawAtlasPlanes> {
     let parsed = parse_atlas_container(data)?;
     let header = parsed.header;
     let pixels = header.atlas_pixels();
     let codec = header.plane_codec();
 
     if pixels < PARALLEL_PLANE_MIN_PIXELS || codec != PlaneCodec::Zstd {
-        return with_tls_zstd(|z| decode_atlas_planes_with(data, z));
+        return with_tls_zstd(|z| decode_atlas_raw_planes_with(data, z));
     }
 
     let decoded: Result<Vec<(PlaneId, AtlasPredictor, Vec<u8>)>> = parsed
@@ -2391,19 +2650,21 @@ pub(crate) fn decode_atlas_planes_parallel_zstd(data: &[u8]) -> Result<DecodedAt
     for (id, pred, buf) in decoded? {
         raw_slots[id as usize] = Some((pred, buf));
     }
-    assemble_decoded_planes_parallel(header, raw_slots)
+    assemble_raw_planes(header, raw_slots)
 }
 
-/// Parallel pure-Rust `ruzstd` plane decoder under `rayon` with thread-local reusable `RuzstdDecoder`.
+/// Parallel pure-Rust `ruzstd` entropy-only plane decoder under `rayon` with thread-local decoder.
 #[cfg(all(feature = "rayon", feature = "ruzstd"))]
-pub(crate) fn decode_atlas_planes_parallel_ruzstd(data: &[u8]) -> Result<DecodedAtlasPlanes> {
+pub(crate) fn decode_atlas_raw_planes_parallel_ruzstd(
+    data: &[u8],
+) -> Result<DecodedRawAtlasPlanes> {
     let parsed = parse_atlas_container(data)?;
     let header = parsed.header;
     let pixels = header.atlas_pixels();
     let codec = header.plane_codec();
 
     if pixels < PARALLEL_PLANE_MIN_PIXELS || codec != PlaneCodec::Zstd {
-        return with_tls_ruzstd(|dec| decode_atlas_planes_with(data, dec));
+        return with_tls_ruzstd(|dec| decode_atlas_raw_planes_with(data, dec));
     }
 
     let decoded: Result<Vec<(PlaneId, AtlasPredictor, Vec<u8>)>> = parsed
@@ -2423,7 +2684,27 @@ pub(crate) fn decode_atlas_planes_parallel_ruzstd(data: &[u8]) -> Result<Decoded
     for (id, pred, buf) in decoded? {
         raw_slots[id as usize] = Some((pred, buf));
     }
-    assemble_decoded_planes_parallel(header, raw_slots)
+    assemble_raw_planes(header, raw_slots)
+}
+
+/// Decode a `WSA1` byte stream into decompressed, 2D-unpredicted quantized attribute planes.
+pub fn decode_atlas_planes_with<D: FrameDecoder>(
+    data: &[u8],
+    decoder: &mut D,
+) -> Result<DecodedAtlasPlanes> {
+    decode_atlas_raw_planes_with(data, decoder)?.into_unpredicted_cpu()
+}
+
+/// Parallel `libzstd` plane decoder under `rayon` with thread-local reusable `ZstdCodec`.
+#[cfg(all(feature = "rayon", feature = "zstd"))]
+pub(crate) fn decode_atlas_planes_parallel_zstd(data: &[u8]) -> Result<DecodedAtlasPlanes> {
+    decode_atlas_raw_planes_parallel_zstd(data)?.into_unpredicted_cpu()
+}
+
+/// Parallel pure-Rust `ruzstd` plane decoder under `rayon` with thread-local reusable `RuzstdDecoder`.
+#[cfg(all(feature = "rayon", feature = "ruzstd"))]
+pub(crate) fn decode_atlas_planes_parallel_ruzstd(data: &[u8]) -> Result<DecodedAtlasPlanes> {
+    decode_atlas_raw_planes_parallel_ruzstd(data)?.into_unpredicted_cpu()
 }
 
 /// Decode a `WSA1` container into [`DecodedAtlas`] using a caller-supplied [`FrameDecoder`].

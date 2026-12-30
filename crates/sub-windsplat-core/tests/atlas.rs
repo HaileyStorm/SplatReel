@@ -1,10 +1,11 @@
 use sub_windsplat_core::atlas::{
-    crc32c, decode_atlas, decode_atlas_no_zstd, decode_atlas_planes, decode_atlas_planes_no_zstd,
+    active_simd_backend, crc32c, decode_atlas, decode_atlas_no_zstd, decode_atlas_planes,
+    decode_atlas_planes_no_zstd, decode_atlas_raw_planes, decode_atlas_raw_planes_no_zstd,
     encode_atlas, encode_atlas_no_zstd, evaluate_boundary_retention,
     generate_synthetic_canopy_asset, inspect_atlas, pack_indexed_atlas,
     pack_indexed_atlas_no_zstd, pack_ordered_atlas, pack_ordered_atlas_no_zstd,
     prune_global_top_k_opacity, prune_local_competition, quaternion_dot_abs,
-    quaternion_to_rotation_matrix, read_atlas_header, rotation_matrix_det, spherical_sort_2d,
+    quaternion_to_rotation_matrix, read_atlas_header, rotation_matrix_det, simd, spherical_sort_2d,
     spherical_sort_2d_indexed, AtlasOptions, AtlasPredictor, Gaussian3D, PlaneCodec,
     ATLAS_HEADER_SIZE, FLAG_COMPACT_ROT_8BIT, FLAG_HAS_SH1, FLAG_RANS_PLANES, FLAG_ZSTD_PLANES,
     MAX_ATLAS_DIM, RAW_3DGS_PLY_BYTES_PER_SPLAT,
@@ -12,7 +13,9 @@ use sub_windsplat_core::atlas::{
 use sub_windsplat_core::MAX_RECORDS;
 
 #[cfg(feature = "ruzstd")]
-use sub_windsplat_core::atlas::{decode_atlas_planes_ruzstd, decode_atlas_ruzstd};
+use sub_windsplat_core::atlas::{
+    decode_atlas_planes_ruzstd, decode_atlas_raw_planes_ruzstd, decode_atlas_ruzstd,
+};
 
 fn rewrite_header_crc(buf: &mut [u8]) {
     let crc = crc32c(&buf[0..68]);
@@ -543,4 +546,136 @@ fn adversarial_inputs_return_clean_errors_without_panicking() {
     let mut bad_pred = valid_zstd.clone();
     bad_pred[ATLAS_HEADER_SIZE + 1] = 99;
     assert!(decode_atlas(&bad_pred).is_err());
+}
+
+#[test]
+fn simd_kernels_match_scalar_bit_exact_across_edge_widths() {
+    let backend = active_simd_backend();
+    assert!(
+        matches!(backend, "avx2" | "sse2" | "neon" | "wasm-simd128" | "scalar"),
+        "unexpected SIMD backend string: {backend}"
+    );
+
+    let widths = [1usize, 2, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 224, 515];
+    let mut state = 0x51AD_1234_5678_9ABCu64;
+    let mut next_u8 = || -> u8 {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (state >> 56) as u8
+    };
+
+    for &w in &widths {
+        let cur: Vec<u8> = (0..w).map(|_| next_u8()).collect();
+        let prev: Vec<u8> = (0..w).map(|_| next_u8()).collect();
+
+        // 1. Forward LeftDelta.
+        let mut dst_simd = vec![0u8; w];
+        let mut dst_scalar = vec![0u8; w];
+        dst_simd[0] = cur[0].wrapping_sub(prev[0]);
+        dst_scalar[0] = dst_simd[0];
+        simd::predict_left_delta_row(&cur, &mut dst_simd);
+        simd::predict_left_delta_row_scalar(&cur, &mut dst_scalar);
+        assert_eq!(dst_simd, dst_scalar, "LeftDelta mismatch at width={w}");
+
+        // 2. Inverse LeftDelta (roundtrip + scalar parity).
+        let mut inv_simd = dst_simd.clone();
+        let mut inv_scalar = dst_scalar.clone();
+        inv_simd[0] = cur[0];
+        inv_scalar[0] = cur[0];
+        simd::unpredict_left_delta_row(&mut inv_simd);
+        simd::unpredict_left_delta_row_scalar(&mut inv_scalar);
+        assert_eq!(inv_simd, inv_scalar, "Inverse LeftDelta mismatch at width={w}");
+        assert_eq!(inv_simd, cur, "Inverse LeftDelta roundtrip failed at width={w}");
+
+        // 3. Forward Med2d.
+        let mut med_simd = vec![0u8; w];
+        let mut med_scalar = vec![0u8; w];
+        med_simd[0] = cur[0].wrapping_sub(prev[0]);
+        med_scalar[0] = med_simd[0];
+        simd::predict_med2d_row(&cur, &prev, &mut med_simd);
+        simd::predict_med2d_row_scalar(&cur, &prev, &mut med_scalar);
+        assert_eq!(med_simd, med_scalar, "Med2d mismatch at width={w}");
+
+        // 4. Forward Paeth2d.
+        let mut paeth_simd = vec![0u8; w];
+        let mut paeth_scalar = vec![0u8; w];
+        paeth_simd[0] = cur[0].wrapping_sub(prev[0]);
+        paeth_scalar[0] = paeth_simd[0];
+        simd::predict_paeth2d_row(&cur, &prev, &mut paeth_simd);
+        simd::predict_paeth2d_row_scalar(&cur, &prev, &mut paeth_scalar);
+        assert_eq!(paeth_simd, paeth_scalar, "Paeth2d mismatch at width={w}");
+    }
+
+    // 5. SIMD AABB bounds match scalar (finite + non-finite fallback).
+    let mut cloud = generate_synthetic_canopy_asset(257, 0xB0AD_5000, false);
+    assert_eq!(
+        simd::compute_pos_bounds_simd(&cloud),
+        simd::compute_pos_bounds_scalar(&cloud)
+    );
+    cloud[123].pos[1] = f32::NAN;
+    cloud[200].pos[2] = f32::INFINITY;
+    assert_eq!(
+        simd::compute_pos_bounds_simd(&cloud),
+        simd::compute_pos_bounds_scalar(&cloud)
+    );
+}
+
+#[test]
+fn raw_planes_decode_and_unpredict_cpu_matches_decode_atlas_planes() {
+    let cloud = generate_synthetic_canopy_asset(1_029, 0x9A11_7777, true);
+    for (codec, compact_rot, include_sh1, pred) in [
+        (PlaneCodec::Zstd, false, false, None),
+        (PlaneCodec::Zstd, true, true, Some(AtlasPredictor::Raw)),
+        (PlaneCodec::Zstd, false, true, Some(AtlasPredictor::LeftDelta)),
+        (PlaneCodec::Zstd, true, false, Some(AtlasPredictor::Med2d)),
+        (PlaneCodec::Zstd, false, false, Some(AtlasPredictor::Paeth2d)),
+        (PlaneCodec::Rans, false, true, Some(AtlasPredictor::Med2d)),
+        (PlaneCodec::Rans, true, false, Some(AtlasPredictor::Paeth2d)),
+    ] {
+        let opts = AtlasOptions {
+            retention_ratio: 0.5,
+            pos_bits: 16,
+            compact_rot,
+            include_sh1,
+            predictor: pred,
+            plane_codec: codec,
+            zstd_level: 3,
+            ..AtlasOptions::default()
+        };
+        let (blob, _) = match codec {
+            PlaneCodec::Zstd => encode_atlas(&cloud, &opts).unwrap(),
+            _ => encode_atlas_no_zstd(&cloud, &opts).unwrap(),
+        };
+
+        let expected = match codec {
+            PlaneCodec::Zstd => decode_atlas_planes(&blob).unwrap(),
+            _ => decode_atlas_planes_no_zstd(&blob).unwrap(),
+        };
+        let raw = match codec {
+            PlaneCodec::Zstd => decode_atlas_raw_planes(&blob).unwrap(),
+            _ => decode_atlas_raw_planes_no_zstd(&blob).unwrap(),
+        };
+
+        assert_eq!(raw.gpu_plane_count(), if compact_rot { 16 } else { 17 });
+        let expected_stride =
+            (raw.header.atlas_width * raw.header.atlas_height).div_ceil(4);
+        assert_eq!(raw.gpu_plane_stride_words(), expected_stride);
+        assert_eq!(
+            raw.to_gpu_raw_plane_words().len(),
+            raw.gpu_plane_count() * expected_stride as usize
+        );
+        let preds = raw.gpu_plane_predictors();
+        assert_eq!(preds[0], preds[1]);
+        assert_eq!(preds[2], preds[3]);
+        assert_eq!(preds[4], preds[5]);
+
+        let unpred = raw.unpredict_cpu().unwrap();
+        assert_eq!(unpred, expected);
+
+        #[cfg(feature = "ruzstd")]
+        {
+            let raw_ruz = decode_atlas_raw_planes_ruzstd(&blob).unwrap();
+            assert_eq!(raw_ruz, raw);
+            assert_eq!(raw_ruz.unpredict_cpu().unwrap(), expected);
+        }
+    }
 }

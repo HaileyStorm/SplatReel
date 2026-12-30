@@ -30,7 +30,9 @@ use sub_windsplat_core::{ComputeFrame, ComputePatch, ComputeSite, MAX_RECORDS};
 
 mod atlas;
 
-pub use atlas::{AtlasReconstructor, ATLAS_UNPACK_WGSL};
+pub use atlas::{
+    AtlasReconstructor, RenderGaussian, ATLAS_DEQUANT_WGSL, ATLAS_UNPACK_WGSL, ATLAS_UNPREDICT_WGSL,
+};
 
 /// Stage 1 WGSL source: segmented inclusive scan over `ComputeSite` slopes and depths.
 pub const SITE_SCAN_WGSL: &str = include_str!("shaders/site_scan.wgsl");
@@ -47,7 +49,9 @@ pub const SHADER_MODULES: &[(&str, &str)] = &[
     ("array_scan.wgsl", ARRAY_SCAN_WGSL),
     ("radix.wgsl", RADIX_WGSL),
     ("pack.wgsl", PACK_WGSL),
+    ("atlas_unpredict.wgsl", ATLAS_UNPREDICT_WGSL),
     ("atlas_unpack.wgsl", ATLAS_UNPACK_WGSL),
+    ("atlas_dequant.wgsl", ATLAS_DEQUANT_WGSL),
 ];
 
 /// Default number of ring slots used by [`WgpuRingReconstructor::new`] (double-buffered).

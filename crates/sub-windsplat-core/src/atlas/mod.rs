@@ -15,6 +15,7 @@
 mod math;
 pub mod pack;
 pub mod prune;
+pub mod simd;
 pub mod sort;
 pub mod wire;
 
@@ -30,15 +31,17 @@ use crate::error::{check, Error, Result};
 use crate::wire::MAX_RECORDS;
 
 pub use pack::{
-    decode_atlas_planes_with, decode_atlas_with, DecodedAtlasPlanes, GpuPackedSplat,
-    GPU_PLANE_OPACITY, GPU_PLANE_POS_X_HI, GPU_PLANE_POS_X_LO, GPU_PLANE_POS_Y_HI,
-    GPU_PLANE_POS_Y_LO, GPU_PLANE_POS_Z_HI, GPU_PLANE_POS_Z_LO, GPU_PLANE_ROT_0, GPU_PLANE_ROT_1,
-    GPU_PLANE_ROT_2, GPU_PLANE_ROT_3, GPU_PLANE_SCALE_X, GPU_PLANE_SCALE_Y, GPU_PLANE_SCALE_Z,
-    GPU_PLANE_SH_DC_B, GPU_PLANE_SH_DC_G, GPU_PLANE_SH_DC_R,
+    decode_atlas_planes_with, decode_atlas_raw_planes_with, decode_atlas_with, DecodedAtlasPlanes,
+    DecodedRawAtlasPlanes, GpuPackedSplat, GPU_PLANE_OPACITY, GPU_PLANE_POS_X_HI,
+    GPU_PLANE_POS_X_LO, GPU_PLANE_POS_Y_HI, GPU_PLANE_POS_Y_LO, GPU_PLANE_POS_Z_HI,
+    GPU_PLANE_POS_Z_LO, GPU_PLANE_ROT_0, GPU_PLANE_ROT_1, GPU_PLANE_ROT_2, GPU_PLANE_ROT_3,
+    GPU_PLANE_SCALE_X, GPU_PLANE_SCALE_Y, GPU_PLANE_SCALE_Z, GPU_PLANE_SH_DC_B, GPU_PLANE_SH_DC_G,
+    GPU_PLANE_SH_DC_R,
 };
 pub use prune::{
     evaluate_boundary_retention, prune_global_top_k_opacity, prune_local_competition, PruneResult,
 };
+pub use simd::active_simd_backend;
 pub use sort::{choose_atlas_dimensions, spherical_sort_2d, spherical_sort_2d_indexed, AtlasLayout};
 pub use wire::{
     crc32c, read_atlas_header, AtlasHeader, AtlasPredictor, PlaneCodec, PlaneId, PlaneTableEntry,
@@ -421,6 +424,12 @@ pub fn decode_atlas_planes_no_zstd(data: &[u8]) -> Result<DecodedAtlasPlanes> {
     decode_atlas_planes_with(data, &mut codec)
 }
 
+/// Pure `#![no_std]` entropy-only raw plane decoder for `PlaneCodec::Rans` or `PlaneCodec::Raw`.
+pub fn decode_atlas_raw_planes_no_zstd(data: &[u8]) -> Result<DecodedRawAtlasPlanes> {
+    let mut codec = NoZstdCodec;
+    decode_atlas_raw_planes_with(data, &mut codec)
+}
+
 /// Encode `splats` into a `WSA1` container using the native `libzstd` backend (or rANS/Raw when
 /// configured in `opts.plane_codec`). Zero-copy across Stages 1–3 and parallelized across
 /// independent planes under `rayon`.
@@ -486,6 +495,21 @@ pub fn decode_atlas_planes(data: &[u8]) -> Result<DecodedAtlasPlanes> {
     }
 }
 
+/// Decode a `WSA1` container through entropy decompression ONLY (skipping CPU 2D inverse
+/// prediction) using the native `libzstd` backend, ready for GPU `atlas_unpredict.wgsl`.
+#[cfg(feature = "zstd")]
+pub fn decode_atlas_raw_planes(data: &[u8]) -> Result<DecodedRawAtlasPlanes> {
+    #[cfg(feature = "rayon")]
+    {
+        pack::decode_atlas_raw_planes_parallel_zstd(data)
+    }
+    #[cfg(not(feature = "rayon"))]
+    {
+        let mut codec = ZstdCodec::new()?;
+        decode_atlas_raw_planes_with(data, &mut codec)
+    }
+}
+
 /// Decode a `WSA1` container into [`DecodedAtlas`] using the pure-Rust `#![no_std]` `ruzstd`
 /// backend (and built-in safe rANS for `RANS_PLANES`). Parallelized under `rayon`.
 #[cfg(feature = "ruzstd")]
@@ -510,6 +534,21 @@ pub fn decode_atlas_planes_ruzstd(data: &[u8]) -> Result<DecodedAtlasPlanes> {
     {
         let mut codec = RuzstdDecoder::new();
         decode_atlas_planes_with(data, &mut codec)
+    }
+}
+
+/// Decode a `WSA1` container through entropy decompression ONLY using pure-Rust `ruzstd`
+/// (and built-in safe rANS), ready for WebGPU `atlas_unpredict.wgsl` without CPU unpredict.
+#[cfg(feature = "ruzstd")]
+pub fn decode_atlas_raw_planes_ruzstd(data: &[u8]) -> Result<DecodedRawAtlasPlanes> {
+    #[cfg(feature = "rayon")]
+    {
+        pack::decode_atlas_raw_planes_parallel_ruzstd(data)
+    }
+    #[cfg(not(feature = "rayon"))]
+    {
+        let mut codec = RuzstdDecoder::new();
+        decode_atlas_raw_planes_with(data, &mut codec)
     }
 }
 

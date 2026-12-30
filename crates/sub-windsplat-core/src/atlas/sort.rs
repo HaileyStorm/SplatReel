@@ -21,10 +21,10 @@ use super::math::{fast_inv_sqrt_f32, fast_sqrt_f32, isqrt_ceil};
 use super::prune::{compute_pos_bounds, compute_pos_bounds_indexed};
 use super::Gaussian3D;
 
-/// Only engage coarse multi-shell Rayon parallelism on very large clouds (`>= 131,072` splats)
-/// where per-shell work amortizes thread-pool wakeups on shared/containerized hosts.
+/// Engage coarse multi-shell Rayon parallelism (4 shell tasks + coarse keygen chunks) once
+/// `n >= 16,384` so 50k–100k+ clouds scale across cores with zero micro-task jitter.
 #[cfg(feature = "rayon")]
-const SORT_RAYON_MIN_SPLATS: usize = 131_072;
+const SORT_RAYON_MIN_SPLATS: usize = 16_384;
 
 /// Result of Stage 2 conditional 2D spherical rank ordering.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -239,16 +239,24 @@ pub fn spherical_sort_2d_indexed(splats: &[Gaussian3D], indices: &[usize]) -> At
     let max_r = 0.5 * fast_sqrt_f32(ex * ex + ey * ey + ez * ez);
     let inv_max_r = if max_r > 1e-12 { 16383.0 / max_r } else { 0.0 };
 
-    let mut keys = Vec::with_capacity(n);
-    for &orig_idx in indices {
-        keys.push(pack_spherical_key(
-            &splats[orig_idx],
-            orig_idx,
-            cx,
-            cy,
-            cz,
-            inv_max_r,
-        ));
+    let mut keys = vec![0u64; n];
+    #[cfg(feature = "rayon")]
+    if n >= SORT_RAYON_MIN_SPLATS {
+        keys.par_chunks_mut(8192)
+            .zip(indices.par_chunks(8192))
+            .for_each(|(k_chunk, idx_chunk)| {
+                for (dst, &orig_idx) in k_chunk.iter_mut().zip(idx_chunk.iter()) {
+                    *dst = pack_spherical_key(&splats[orig_idx], orig_idx, cx, cy, cz, inv_max_r);
+                }
+            });
+    } else {
+        for (dst, &orig_idx) in keys.iter_mut().zip(indices.iter()) {
+            *dst = pack_spherical_key(&splats[orig_idx], orig_idx, cx, cy, cz, inv_max_r);
+        }
+    }
+    #[cfg(not(feature = "rayon"))]
+    for (dst, &orig_idx) in keys.iter_mut().zip(indices.iter()) {
+        *dst = pack_spherical_key(&splats[orig_idx], orig_idx, cx, cy, cz, inv_max_r);
     }
     sort_packed_keys(keys, width, height)
 }
@@ -278,9 +286,26 @@ pub fn spherical_sort_2d(splats: &[Gaussian3D]) -> AtlasLayout {
     let max_r = 0.5 * fast_sqrt_f32(ex * ex + ey * ey + ez * ez);
     let inv_max_r = if max_r > 1e-12 { 16383.0 / max_r } else { 0.0 };
 
-    let mut keys = Vec::with_capacity(n);
-    for (i, s) in splats.iter().enumerate() {
-        keys.push(pack_spherical_key(s, i, cx, cy, cz, inv_max_r));
+    let mut keys = vec![0u64; n];
+    #[cfg(feature = "rayon")]
+    if n >= SORT_RAYON_MIN_SPLATS {
+        keys.par_chunks_mut(8192)
+            .enumerate()
+            .for_each(|(chunk_idx, k_chunk)| {
+                let base = chunk_idx * 8192;
+                for (j, dst) in k_chunk.iter_mut().enumerate() {
+                    let i = base + j;
+                    *dst = pack_spherical_key(&splats[i], i, cx, cy, cz, inv_max_r);
+                }
+            });
+    } else {
+        for (i, (dst, s)) in keys.iter_mut().zip(splats.iter()).enumerate() {
+            *dst = pack_spherical_key(s, i, cx, cy, cz, inv_max_r);
+        }
+    }
+    #[cfg(not(feature = "rayon"))]
+    for (i, (dst, s)) in keys.iter_mut().zip(splats.iter()).enumerate() {
+        *dst = pack_spherical_key(s, i, cx, cy, cz, inv_max_r);
     }
     sort_packed_keys(keys, width, height)
 }

@@ -36,8 +36,10 @@ jobs:
           fi
           if printf '%s\n' "$targets" | grep -Fx 'wasm32-unknown-unknown' >/dev/null; then
             cargo check --locked --no-default-features --features ruzstd -p sub-windsplat-core --target wasm32-unknown-unknown
+            RUSTFLAGS="-C target-feature=+simd128" cargo check --locked --no-default-features --features ruzstd -p sub-windsplat-core --target wasm32-unknown-unknown
             cargo check --locked -p sub-windsplat-wgpu --target wasm32-unknown-unknown
             cargo check --locked -p sub-windsplat-wasm --target wasm32-unknown-unknown
+            RUSTFLAGS="-C target-feature=+simd128" cargo check --locked -p sub-windsplat-wasm --target wasm32-unknown-unknown
             cargo clippy --locked -p sub-windsplat-wasm --target wasm32-unknown-unknown -- -D warnings
           fi
       - name: Check core (all features)

@@ -1,15 +1,23 @@
 use naga::valid::{Capabilities, ValidationFlags, Validator};
-use sub_windsplat_wgpu::{ATLAS_UNPACK_WGSL, SHADER_MODULES};
+use sub_windsplat_wgpu::{
+    ATLAS_DEQUANT_WGSL, ATLAS_UNPACK_WGSL, ATLAS_UNPREDICT_WGSL, SHADER_MODULES,
+};
 
 #[test]
 fn all_wgsl_modules_parse_and_validate_with_baseline_capabilities() {
     assert!(!SHADER_MODULES.is_empty());
-    assert!(
-        SHADER_MODULES
-            .iter()
-            .any(|&(name, src)| name == "atlas_unpack.wgsl" && src == ATLAS_UNPACK_WGSL),
-        "SHADER_MODULES must include atlas_unpack.wgsl"
-    );
+    for (expected_name, expected_src) in [
+        ("atlas_unpredict.wgsl", ATLAS_UNPREDICT_WGSL),
+        ("atlas_unpack.wgsl", ATLAS_UNPACK_WGSL),
+        ("atlas_dequant.wgsl", ATLAS_DEQUANT_WGSL),
+    ] {
+        assert!(
+            SHADER_MODULES
+                .iter()
+                .any(|&(name, src)| name == expected_name && src == expected_src),
+            "SHADER_MODULES must include {expected_name}"
+        );
+    }
     let mut validator = Validator::new(ValidationFlags::all(), Capabilities::empty());
     for &(name, src) in SHADER_MODULES {
         let module = naga::front::wgsl::parse_str(src)

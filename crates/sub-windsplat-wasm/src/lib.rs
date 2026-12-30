@@ -5,7 +5,11 @@
 #![forbid(unsafe_code)]
 
 use sub_windsplat_core::atlas::{
-    decode_atlas_planes_ruzstd, inspect_atlas, AtlasHeader, DecodedAtlasPlanes,
+    decode_atlas_planes_ruzstd, decode_atlas_raw_planes_ruzstd, inspect_atlas, AtlasHeader,
+    DecodedAtlasPlanes, PlaneId, GPU_PLANE_OPACITY, GPU_PLANE_POS_X_HI, GPU_PLANE_POS_X_LO,
+    GPU_PLANE_POS_Y_HI, GPU_PLANE_POS_Y_LO, GPU_PLANE_POS_Z_HI, GPU_PLANE_POS_Z_LO,
+    GPU_PLANE_ROT_0, GPU_PLANE_ROT_1, GPU_PLANE_ROT_2, GPU_PLANE_ROT_3, GPU_PLANE_SCALE_X,
+    GPU_PLANE_SCALE_Y, GPU_PLANE_SCALE_Z, GPU_PLANE_SH_DC_B, GPU_PLANE_SH_DC_G, GPU_PLANE_SH_DC_R,
 };
 use sub_windsplat_core::{Decoder, Error, RuzstdDecoder};
 use wasm_bindgen::prelude::*;
@@ -159,14 +163,45 @@ impl WspDecoder {
 pub struct AtlasDecoder {
     bytes: Vec<u8>,
     header: AtlasHeader,
+    gpu_predictors: [u32; 17],
+}
+
+fn gpu_plane_slot(id: PlaneId) -> Option<usize> {
+    match id {
+        PlaneId::PosXHi => Some(GPU_PLANE_POS_X_HI),
+        PlaneId::PosXLo => Some(GPU_PLANE_POS_X_LO),
+        PlaneId::PosYHi => Some(GPU_PLANE_POS_Y_HI),
+        PlaneId::PosYLo => Some(GPU_PLANE_POS_Y_LO),
+        PlaneId::PosZHi => Some(GPU_PLANE_POS_Z_HI),
+        PlaneId::PosZLo => Some(GPU_PLANE_POS_Z_LO),
+        PlaneId::ScaleX => Some(GPU_PLANE_SCALE_X),
+        PlaneId::ScaleY => Some(GPU_PLANE_SCALE_Y),
+        PlaneId::ScaleZ => Some(GPU_PLANE_SCALE_Z),
+        PlaneId::Rot0 => Some(GPU_PLANE_ROT_0),
+        PlaneId::Rot1 => Some(GPU_PLANE_ROT_1),
+        PlaneId::Rot2 => Some(GPU_PLANE_ROT_2),
+        PlaneId::Opacity => Some(GPU_PLANE_OPACITY),
+        PlaneId::ShDcR => Some(GPU_PLANE_SH_DC_R),
+        PlaneId::ShDcG => Some(GPU_PLANE_SH_DC_G),
+        PlaneId::ShDcB => Some(GPU_PLANE_SH_DC_B),
+        PlaneId::Rot3 => Some(GPU_PLANE_ROT_3),
+        _ => None,
+    }
 }
 
 impl AtlasDecoder {
     fn from_bytes_inner(bytes: Vec<u8>) -> Result<Self, Error> {
         let info = inspect_atlas(&bytes)?;
+        let mut gpu_predictors = [0u32; 17];
+        for entry in &info.planes {
+            if let Some(slot) = gpu_plane_slot(entry.plane_id) {
+                gpu_predictors[slot] = u32::from(entry.predictor as u8);
+            }
+        }
         Ok(Self {
             bytes,
             header: info.header,
+            gpu_predictors,
         })
     }
 
@@ -181,6 +216,10 @@ impl AtlasDecoder {
 
     fn decode_gpu_plane_words_inner(&self) -> Result<Vec<u32>, Error> {
         Ok(self.decode_planes_inner()?.to_gpu_plane_words())
+    }
+
+    fn decode_raw_gpu_plane_words_inner(&self) -> Result<Vec<u32>, Error> {
+        Ok(decode_atlas_raw_planes_ruzstd(&self.bytes)?.to_gpu_raw_plane_words())
     }
 
     fn decode_positions_inner(&self) -> Result<Vec<f32>, Error> {
@@ -392,6 +431,21 @@ impl AtlasDecoder {
         self.decode_gpu_plane_words_inner().map_err(to_js_error)
     }
 
+    /// Decode raw post-entropy `W x H` attribute plane residuals into contiguous little-endian
+    /// `u32` words (`Uint32Array`) ready for direct GPU 2D inverse prediction via
+    /// `atlas_unpredict.wgsl` (zero CPU 2D unpredict).
+    #[wasm_bindgen]
+    pub fn decode_raw_gpu_plane_words(&self) -> Result<Vec<u32>, JsValue> {
+        self.decode_raw_gpu_plane_words_inner().map_err(to_js_error)
+    }
+
+    /// Per-plane 2D predictor IDs (`17` entries indexed by `GPU_PLANE_*`:
+    /// `0=RAW, 1=LEFT_DELTA, 2=MED_2D, 3=PAETH_2D`) for `atlas_unpredict.wgsl` (`Uint32Array`).
+    #[wasm_bindgen]
+    pub fn plane_predictors(&self) -> Vec<u32> {
+        self.gpu_predictors.to_vec()
+    }
+
     /// Decode Gaussian means into a flat `Float32Array` (`3 * splat_count` floats:
     /// `[x, y, z, ...]`, metres).
     #[wasm_bindgen]
@@ -538,8 +592,9 @@ mod tests {
     #[test]
     fn wasm_atlas_decoder_roundtrips_zstd_and_rans_containers() {
         use sub_windsplat_core::atlas::{
-            decode_atlas, decode_atlas_planes, encode_atlas, generate_synthetic_canopy_asset,
-            AtlasOptions, PlaneCodec, FLAG_COMPACT_ROT_8BIT, FLAG_RANS_PLANES, FLAG_ZSTD_PLANES,
+            decode_atlas, decode_atlas_planes, decode_atlas_raw_planes, encode_atlas,
+            generate_synthetic_canopy_asset, AtlasOptions, PlaneCodec, FLAG_COMPACT_ROT_8BIT,
+            FLAG_RANS_PLANES, FLAG_ZSTD_PLANES,
         };
 
         let splats = generate_synthetic_canopy_asset(256, 42, false);
@@ -557,6 +612,7 @@ mod tests {
             };
             let (encoded, info) = encode_atlas(&splats, &opts).unwrap();
             let ref_planes = decode_atlas_planes(&encoded).unwrap();
+            let ref_raw = decode_atlas_raw_planes(&encoded).unwrap();
             let ref_decoded = decode_atlas(&encoded).unwrap();
 
             let dec = AtlasDecoder::from_bytes_inner(encoded).unwrap();
@@ -593,6 +649,10 @@ mod tests {
 
             let plane_words = dec.decode_gpu_plane_words_inner().unwrap();
             assert_eq!(plane_words, ref_planes.to_gpu_plane_words());
+
+            let raw_words = dec.decode_raw_gpu_plane_words_inner().unwrap();
+            assert_eq!(raw_words, ref_raw.to_gpu_raw_plane_words());
+            assert_eq!(dec.plane_predictors(), ref_raw.gpu_plane_predictors().to_vec());
 
             let positions = dec.decode_positions_inner().unwrap();
             assert_eq!(positions.len(), dec.splat_count() as usize * 3);

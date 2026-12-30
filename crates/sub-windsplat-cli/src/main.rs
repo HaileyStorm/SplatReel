@@ -923,7 +923,8 @@ mod atlas_cli {
     use std::time::Instant;
 
     use sub_windsplat_core::atlas::{
-        decode_atlas, decode_atlas_no_zstd, decode_atlas_planes, decode_atlas_planes_ruzstd,
+        active_simd_backend, decode_atlas, decode_atlas_no_zstd, decode_atlas_planes,
+        decode_atlas_planes_ruzstd, decode_atlas_raw_planes, decode_atlas_raw_planes_ruzstd,
         decode_atlas_ruzstd, encode_atlas, encode_atlas_no_zstd, evaluate_boundary_retention,
         generate_synthetic_canopy_asset, inspect_atlas, pack_indexed_atlas,
         prune_global_top_k_opacity, prune_local_competition, quaternion_dot_abs,
@@ -1995,6 +1996,8 @@ mod atlas_cli {
             let (warm_wsa, _) = encode_atlas(&cloud, &opts)?;
             let _ = decode_atlas(&warm_wsa)?;
             let _ = decode_atlas_ruzstd(&warm_wsa)?;
+            let _ = decode_atlas_raw_planes(&warm_wsa)?;
+            let _ = decode_atlas_raw_planes_ruzstd(&warm_wsa)?;
             let (warm_rans, _) = encode_atlas_no_zstd(&cloud, &rans_opts)?;
             let _ = decode_atlas_no_zstd(&warm_rans)?;
         }
@@ -2122,8 +2125,42 @@ mod atlas_cli {
             return Err(err("Native vs ruzstd decode parity mismatch"));
         }
 
+        // Measure entropy-only raw plane decode (CPU cost when 2D unpredict + unpack + dequant
+        // run on GPU via sub-windsplat-wgpu).
+        let mut raw_native_samples = Vec::with_capacity(iters);
+        let mut raw_native_ref = None;
+        for run in 0..iters {
+            let t = Instant::now();
+            let raw = decode_atlas_raw_planes(&encoded)?;
+            raw_native_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+            if run == 0 {
+                raw_native_ref = Some(raw);
+            }
+        }
+        let decode_entropy_only_native_ms = median_ms(&mut raw_native_samples);
+        let raw_native = raw_native_ref.unwrap();
+
+        let mut raw_ruzstd_samples = Vec::with_capacity(iters);
+        let mut raw_ruzstd_ref = None;
+        for run in 0..iters {
+            let t = Instant::now();
+            let raw = decode_atlas_raw_planes_ruzstd(&encoded)?;
+            raw_ruzstd_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+            if run == 0 {
+                raw_ruzstd_ref = Some(raw);
+            }
+        }
+        let decode_entropy_only_ruzstd_ms = median_ms(&mut raw_ruzstd_samples);
+        let raw_ruzstd = raw_ruzstd_ref.unwrap();
+        if raw_native != raw_ruzstd {
+            return Err(err("Entropy-only raw plane decode native vs ruzstd parity mismatch"));
+        }
+
         // Measure CPU GPU-splat packing (`DecodedAtlasPlanes::pack_gpu_splats_flat`).
         let decoded_planes = decode_atlas_planes(&encoded)?;
+        if raw_native.unpredict_cpu()? != decoded_planes {
+            return Err(err("Raw plane unpredict_cpu() mismatch vs decode_atlas_planes()"));
+        }
         let mut gpu_pack_samples = Vec::with_capacity(iters);
         for _ in 0..iters {
             let t = Instant::now();
@@ -2181,13 +2218,14 @@ mod atlas_cli {
         let ratio_ply = (raw_ply_bytes as f64) / (encoded.len().max(1) as f64);
         let ratio_active = (raw_active_bytes as f64) / (encoded.len().max(1) as f64);
 
-        println!("AtlasLC WSA1 Benchmark ({count} input -> {kept_len} kept, atlas {}x{}, codec {}, pos {}b, rot {}b, sh1={})",
+        println!("AtlasLC WSA1 Benchmark ({count} input -> {kept_len} kept, atlas {}x{}, codec {}, pos {}b, rot {}b, sh1={}, simd_backend={})",
             info.header.atlas_width,
             info.header.atlas_height,
             codec_name(info.header.plane_codec()),
             opts.pos_bits,
             if opts.compact_rot { 24 } else { 32 },
-            opts.include_sh1
+            opts.include_sh1,
+            active_simd_backend()
         );
         println!(
             "  raw_bytes              {} ({:.3} MB PLY)  [active SH{}: {} B ({:.3} MB)]",
@@ -2212,6 +2250,10 @@ mod atlas_cli {
         println!(
             "  decode (median/{iters})      decode_native_ms {:.2} | decode_ruzstd_ms {:.2} | gpu_pack_ms {:.2}",
             native_decode_ms, ruzstd_decode_ms, gpu_pack_ms
+        );
+        println!(
+            "  entropy_only (GPU)     decode_entropy_only_native_ms {:.2} | decode_entropy_only_ruzstd_ms {:.2}",
+            decode_entropy_only_native_ms, decode_entropy_only_ruzstd_ms
         );
         println!(
             "  rans_codec             {} B ({:.3} MB, {:.2}x vs PLY) | encode_ms {:.2} | decode_no_zstd_ms {:.2}",
