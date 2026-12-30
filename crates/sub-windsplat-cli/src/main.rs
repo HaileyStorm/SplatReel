@@ -10,7 +10,7 @@ use sub_windsplat_core::{
 };
 
 const HELP: &str = "\
-SubWindSplat 0.6.2  |  lossless animated splat streams (WSP2-WSP6)
+SubWindSplat 0.6.2  |  lossless animated splats (WSP2-WSP6) & AtlasLC 3DGS atlases (WSA1)
 sub-windsplat pack OUT.wsp [options] FRAME...
 sub-windsplat pack OUT.wsp [options] --timeline SHOT.tsv
 sub-windsplat track IN.wsp OUT.wsp [--cut TICK ...] [--level N] [--tight] [--parallel]
@@ -22,6 +22,14 @@ sub-windsplat bench [--decoder zstd|ruzstd] IN.wsp
 sub-windsplat extract [--decoder zstd|ruzstd] IN.wsp TICK OUT
 sub-windsplat unpack [--decoder zstd|ruzstd] IN.wsp NEW_DIR
 sub-windsplat compare IN.wsp LEVEL [--whole] [--temporal]
+
+AtlasLC object-centric 3DGS commands (WSA1, arxiv:2607.26525):
+sub-windsplat atlas-pack IN.ply OUT.wsa [atlas options]
+sub-windsplat atlas-pack --synthetic N OUT.wsa [atlas options]
+sub-windsplat atlas-unpack [--decoder zstd|ruzstd] [--ascii] IN.wsa OUT.ply
+sub-windsplat atlas-info [--planes] IN.wsa
+sub-windsplat atlas-verify [--decoder zstd|ruzstd] IN.wsa
+sub-windsplat atlas-bench [--count N] [--seed S] [--retention R] [--codec zstd|rans|raw] [--level N] [--compact-rot] [--sh1] [--assert-gates]
 
 Options before the first frame (pack):
   --stride 32|16   bytes per record, default 32
@@ -37,6 +45,22 @@ Options before the first frame (pack):
   --               end of options
 Options for accelerate:
   --no-growth      reject an accelerated stream larger than its WSP5 input
+Options for atlas-pack / atlas-bench:
+  --synthetic N        generate N synthetic object-centric 3DGS Gaussians (atlas-pack)
+  --seed S             deterministic RNG seed for synthetic generation, default 1
+  --grid G             Stage 1 coarse voxel grid resolution 4..=64, default 32
+  --retention R        Stage 1 retention ratio in (0, 1], default 0.5
+  --target N           Stage 1 explicit target splat budget (overrides --retention)
+  --no-prune           disable Stage 1 pruning (--retention 1.0)
+  --silhouette-weight W  exterior boundary cell boost weight, default 2.0
+  --min-boundary N     minimum splats retained per occupied boundary cell, default 1
+  --pos-bits B         position quantization bit depth 12..=16, default 16
+  --compact-rot        use compact 24-bit smallest-three quaternion planes
+  --sh1                include degree-1 spherical harmonic planes
+  --predictor P        2D predictor: auto|raw|left|med|paeth, default auto
+  --codec C            plane codec: zstd|rans|raw, default zstd
+  --level N            Zstd compression level 1..=19, default 6
+  --assert-gates       fail if any AtlasLC quality/ratio/speed gate misses (atlas-bench)
 Timeline rows: tick hold cut lens0 lens1 lens2 lens3 path (relative to timeline).
 ";
 
@@ -793,6 +817,16 @@ fn run() -> Result<()> {
         print!("{HELP}");
         return Ok(());
     }
+
+    match raw_args[1].as_str() {
+        "atlas-pack" => return atlas_cli::cmd_atlas_pack(&raw_args),
+        "atlas-unpack" => return atlas_cli::cmd_atlas_unpack(&raw_args),
+        "atlas-info" => return atlas_cli::cmd_atlas_info(&raw_args),
+        "atlas-verify" => return atlas_cli::cmd_atlas_verify(&raw_args),
+        "atlas-bench" => return atlas_cli::cmd_atlas_bench(&raw_args),
+        _ => {}
+    }
+
     if raw_args.len() < 3 {
         return Err(err("Use sub-windsplat --help"));
     }
@@ -879,5 +913,1194 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("sub-windsplat: {e}");
         std::process::exit(1);
+    }
+}
+
+mod atlas_cli {
+    use std::fs::{self, File};
+    use std::io::{BufWriter, Write};
+    use std::path::{Path, PathBuf};
+    use std::time::Instant;
+
+    use sub_windsplat_core::atlas::{
+        decode_atlas, decode_atlas_planes, decode_atlas_planes_ruzstd, decode_atlas_ruzstd,
+        encode_atlas, evaluate_boundary_retention, generate_synthetic_canopy_asset, inspect_atlas,
+        prune_global_top_k_opacity, prune_local_competition, quaternion_dot_abs,
+        quaternion_to_rotation_matrix, rotation_matrix_det, spherical_sort_2d, AtlasOptions,
+        AtlasPredictor, Gaussian3D, PlaneCodec, RAW_3DGS_PLY_BYTES_PER_SPLAT,
+        RAW_SH0_BYTES_PER_SPLAT, RAW_SH1_BYTES_PER_SPLAT,
+    };
+    use sub_windsplat_core::{Result, MAX_RECORDS};
+
+    use super::{err, output_file, parse_u32};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PlyFormat {
+        BinaryLittleEndian,
+        Ascii,
+    }
+
+    #[derive(Clone, Copy)]
+    enum PlyScalar {
+        I8,
+        U8,
+        I16,
+        U16,
+        I32,
+        U32,
+        F32,
+        F64,
+    }
+
+    impl PlyScalar {
+        fn parse(s: &str) -> Result<Self> {
+            match s {
+                "char" | "int8" => Ok(Self::I8),
+                "uchar" | "uint8" => Ok(Self::U8),
+                "short" | "int16" => Ok(Self::I16),
+                "ushort" | "uint16" => Ok(Self::U16),
+                "int" | "int32" => Ok(Self::I32),
+                "uint" | "uint32" => Ok(Self::U32),
+                "float" | "float32" => Ok(Self::F32),
+                "double" | "float64" => Ok(Self::F64),
+                _ => Err(err(format!("Unsupported PLY property type: {s}"))),
+            }
+        }
+
+        fn byte_size(self) -> usize {
+            match self {
+                Self::I8 | Self::U8 => 1,
+                Self::I16 | Self::U16 => 2,
+                Self::I32 | Self::U32 | Self::F32 => 4,
+                Self::F64 => 8,
+            }
+        }
+
+        fn read_le_f32(self, bytes: &[u8]) -> f32 {
+            match self {
+                Self::I8 => (bytes[0] as i8) as f32,
+                Self::U8 => bytes[0] as f32,
+                Self::I16 => i16::from_le_bytes([bytes[0], bytes[1]]) as f32,
+                Self::U16 => u16::from_le_bytes([bytes[0], bytes[1]]) as f32,
+                Self::I32 => i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32,
+                Self::U32 => u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32,
+                Self::F32 => f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+                Self::F64 => f64::from_le_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                ]) as f32,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum PlyField {
+        Pos(usize),
+        Scale(usize),
+        Rot(usize),
+        Opacity,
+        ShDc(usize),
+        ShRest(usize),
+        Ignore,
+    }
+
+    fn classify_ply_property(name: &str) -> PlyField {
+        match name {
+            "x" => PlyField::Pos(0),
+            "y" => PlyField::Pos(1),
+            "z" => PlyField::Pos(2),
+            "scale_0" => PlyField::Scale(0),
+            "scale_1" => PlyField::Scale(1),
+            "scale_2" => PlyField::Scale(2),
+            "rot_0" => PlyField::Rot(0),
+            "rot_1" => PlyField::Rot(1),
+            "rot_2" => PlyField::Rot(2),
+            "rot_3" => PlyField::Rot(3),
+            "opacity" => PlyField::Opacity,
+            "f_dc_0" => PlyField::ShDc(0),
+            "f_dc_1" => PlyField::ShDc(1),
+            "f_dc_2" => PlyField::ShDc(2),
+            _ => {
+                if let Some(rest) = name.strip_prefix("f_rest_") {
+                    if let Ok(idx) = rest.parse::<usize>() {
+                        if idx < 9 {
+                            return PlyField::ShRest(idx);
+                        }
+                    }
+                }
+                PlyField::Ignore
+            }
+        }
+    }
+
+    fn read_ply_gaussians(path: &Path) -> Result<Vec<Gaussian3D>> {
+        let data = fs::read(path)
+            .map_err(|_| err(format!("Cannot read PLY file: {}", path.display())))?;
+
+        // Find `end_header\n` (or `\r\n`) cleanly in raw bytes so binary payload starts right after.
+        let mut pos = 0usize;
+        let mut format: Option<PlyFormat> = None;
+        let mut vertex_count: Option<usize> = None;
+        let mut in_vertex = false;
+        let mut props: Vec<(PlyScalar, PlyField)> = Vec::new();
+        let mut has_any_sh1 = false;
+        let mut saw_end = false;
+
+        let mut line_idx = 0usize;
+        while pos < data.len() {
+            let rel_nl = data[pos..].iter().position(|&b| b == b'\n');
+            let line_end = match rel_nl {
+                Some(off) => pos + off,
+                None => data.len(),
+            };
+            let line_bytes = &data[pos..line_end];
+            pos = if rel_nl.is_some() {
+                line_end + 1
+            } else {
+                data.len()
+            };
+            let line = std::str::from_utf8(line_bytes)
+                .map_err(|_| err("Invalid UTF-8 in PLY header"))?
+                .trim_end_matches('\r')
+                .trim();
+
+            if line_idx == 0 {
+                if line != "ply" {
+                    return Err(err("Not a PLY file (missing 'ply' magic line)"));
+                }
+                line_idx += 1;
+                continue;
+            }
+            line_idx += 1;
+
+            if line.is_empty() || line.starts_with("comment") || line.starts_with("obj_info") {
+                continue;
+            }
+            if line == "end_header" {
+                saw_end = true;
+                break;
+            }
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            match tokens.as_slice() {
+                ["format", "binary_little_endian", _] => {
+                    format = Some(PlyFormat::BinaryLittleEndian);
+                }
+                ["format", "ascii", _] => {
+                    format = Some(PlyFormat::Ascii);
+                }
+                ["format", other, ..] => {
+                    return Err(err(format!("Unsupported PLY format: {other}")));
+                }
+                ["element", "vertex", count_str] => {
+                    let n: usize = count_str
+                        .parse()
+                        .map_err(|_| err("Invalid PLY vertex count"))?;
+                    vertex_count = Some(n);
+                    in_vertex = true;
+                }
+                ["element", ..] => {
+                    in_vertex = false;
+                }
+                ["property", "list", ..] if in_vertex => {
+                    return Err(err("PLY list properties on vertex element are unsupported"));
+                }
+                ["property", ty, name] if in_vertex => {
+                    let scalar = PlyScalar::parse(ty)?;
+                    let field = classify_ply_property(name);
+                    if matches!(field, PlyField::ShRest(_)) {
+                        has_any_sh1 = true;
+                    }
+                    props.push((scalar, field));
+                }
+                _ => {}
+            }
+        }
+
+        if !saw_end {
+            return Err(err("Truncated PLY header (missing end_header)"));
+        }
+        let fmt = format.ok_or_else(|| err("Missing PLY format line"))?;
+        let n = vertex_count.ok_or_else(|| err("Missing PLY element vertex"))?;
+        if n == 0 {
+            return Err(err("PLY vertex count is 0"));
+        }
+        if n > MAX_RECORDS as usize {
+            return Err(err(format!(
+                "PLY vertex count {n} exceeds MAX_RECORDS ({MAX_RECORDS})"
+            )));
+        }
+        if props.is_empty() {
+            return Err(err("PLY vertex element declares no properties"));
+        }
+
+        let mut out = Vec::with_capacity(n);
+        match fmt {
+            PlyFormat::BinaryLittleEndian => {
+                let stride: usize = props.iter().map(|(s, _)| s.byte_size()).sum();
+                let needed = n
+                    .checked_mul(stride)
+                    .ok_or_else(|| err("PLY payload byte length overflow"))?;
+                let payload = &data[pos..];
+                if payload.len() < needed {
+                    return Err(err(format!(
+                        "Truncated binary PLY payload: expected {needed} bytes, got {}",
+                        payload.len()
+                    )));
+                }
+                for v in 0..n {
+                    let row = &payload[v * stride..(v + 1) * stride];
+                    let mut g = Gaussian3D::default();
+                    let mut sh_rest = [[0.0f32; 3]; 3];
+                    let mut off = 0usize;
+                    for &(scalar, field) in &props {
+                        let sz = scalar.byte_size();
+                        let val = scalar.read_le_f32(&row[off..off + sz]);
+                        off += sz;
+                        match field {
+                            PlyField::Pos(a) => g.pos[a] = val,
+                            PlyField::Scale(a) => g.scale[a] = val,
+                            PlyField::Rot(a) => g.rot[a] = val,
+                            PlyField::Opacity => g.opacity = val,
+                            PlyField::ShDc(a) => g.sh_dc[a] = val,
+                            PlyField::ShRest(idx) => sh_rest[idx / 3][idx % 3] = val,
+                            PlyField::Ignore => {}
+                        }
+                    }
+                    if has_any_sh1 {
+                        g.sh_rest = Some(sh_rest);
+                    }
+                    out.push(g);
+                }
+            }
+            PlyFormat::Ascii => {
+                let body = std::str::from_utf8(&data[pos..])
+                    .map_err(|_| err("Invalid UTF-8 in ASCII PLY body"))?;
+                for line in body.lines() {
+                    if out.len() >= n {
+                        break;
+                    }
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let mut tokens = line.split_whitespace();
+                    let mut g = Gaussian3D::default();
+                    let mut sh_rest = [[0.0f32; 3]; 3];
+                    for &(_, field) in &props {
+                        let tok = tokens
+                            .next()
+                            .ok_or_else(|| err("Truncated ASCII PLY vertex row"))?;
+                        let val = tok
+                            .parse::<f32>()
+                            .map_err(|_| err(format!("Invalid ASCII PLY float: {tok}")))?;
+                        match field {
+                            PlyField::Pos(a) => g.pos[a] = val,
+                            PlyField::Scale(a) => g.scale[a] = val,
+                            PlyField::Rot(a) => g.rot[a] = val,
+                            PlyField::Opacity => g.opacity = val,
+                            PlyField::ShDc(a) => g.sh_dc[a] = val,
+                            PlyField::ShRest(idx) => sh_rest[idx / 3][idx % 3] = val,
+                            PlyField::Ignore => {}
+                        }
+                    }
+                    if has_any_sh1 {
+                        g.sh_rest = Some(sh_rest);
+                    }
+                    out.push(g);
+                }
+                if out.len() != n {
+                    return Err(err(format!(
+                        "Truncated ASCII PLY: expected {n} vertices, parsed {}",
+                        out.len()
+                    )));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn write_ply_gaussians(
+        file: &mut File,
+        splats: &[Gaussian3D],
+        has_sh1: bool,
+        ascii: bool,
+    ) -> Result<()> {
+        let mut w = BufWriter::new(file);
+        writeln!(w, "ply")?;
+        if ascii {
+            writeln!(w, "format ascii 1.0")?;
+        } else {
+            writeln!(w, "format binary_little_endian 1.0")?;
+        }
+        writeln!(w, "element vertex {}", splats.len())?;
+        for name in [
+            "x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2",
+        ] {
+            writeln!(w, "property float {name}")?;
+        }
+        if has_sh1 {
+            for k in 0..9 {
+                writeln!(w, "property float f_rest_{k}")?;
+            }
+        }
+        for name in [
+            "opacity", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3",
+        ] {
+            writeln!(w, "property float {name}")?;
+        }
+        writeln!(w, "end_header")?;
+
+        if ascii {
+            for s in splats {
+                write!(
+                    w,
+                    "{} {} {} {} {} {}",
+                    s.pos[0], s.pos[1], s.pos[2], s.sh_dc[0], s.sh_dc[1], s.sh_dc[2]
+                )?;
+                if has_sh1 {
+                    let sh = s.sh_rest.unwrap_or([[0.0; 3]; 3]);
+                    for row in &sh {
+                        write!(w, " {} {} {}", row[0], row[1], row[2])?;
+                    }
+                }
+                writeln!(
+                    w,
+                    " {} {} {} {} {} {} {} {}",
+                    s.opacity,
+                    s.scale[0],
+                    s.scale[1],
+                    s.scale[2],
+                    s.rot[0],
+                    s.rot[1],
+                    s.rot[2],
+                    s.rot[3]
+                )?;
+            }
+        } else {
+            for s in splats {
+                for &v in &s.pos {
+                    w.write_all(&v.to_le_bytes())?;
+                }
+                for &v in &s.sh_dc {
+                    w.write_all(&v.to_le_bytes())?;
+                }
+                if has_sh1 {
+                    let sh = s.sh_rest.unwrap_or([[0.0; 3]; 3]);
+                    for row in &sh {
+                        for &v in row {
+                            w.write_all(&v.to_le_bytes())?;
+                        }
+                    }
+                }
+                w.write_all(&s.opacity.to_le_bytes())?;
+                for &v in &s.scale {
+                    w.write_all(&v.to_le_bytes())?;
+                }
+                for &v in &s.rot {
+                    w.write_all(&v.to_le_bytes())?;
+                }
+            }
+        }
+        w.flush()?;
+        Ok(())
+    }
+
+    fn parse_f32(s: &str, name: &str) -> Result<f32> {
+        let v = s
+            .parse::<f32>()
+            .map_err(|_| err(format!("Invalid float for {name}: {s}")))?;
+        if !v.is_finite() {
+            return Err(err(format!("Non-finite float for {name}: {s}")));
+        }
+        Ok(v)
+    }
+
+    fn parse_u64(s: &str, name: &str) -> Result<u64> {
+        s.parse::<u64>()
+            .map_err(|_| err(format!("Invalid unsigned integer for {name}: {s}")))
+    }
+
+    fn parse_codec(s: &str) -> Result<PlaneCodec> {
+        match s {
+            "zstd" => Ok(PlaneCodec::Zstd),
+            "rans" => Ok(PlaneCodec::Rans),
+            "raw" => Ok(PlaneCodec::Raw),
+            _ => Err(err(format!("Unknown atlas plane codec: {s} (use zstd|rans|raw)"))),
+        }
+    }
+
+    fn parse_predictor(s: &str) -> Result<Option<AtlasPredictor>> {
+        match s {
+            "auto" => Ok(None),
+            "raw" => Ok(Some(AtlasPredictor::Raw)),
+            "left" => Ok(Some(AtlasPredictor::LeftDelta)),
+            "med" => Ok(Some(AtlasPredictor::Med2d)),
+            "paeth" => Ok(Some(AtlasPredictor::Paeth2d)),
+            _ => Err(err(format!(
+                "Unknown atlas predictor: {s} (use auto|raw|left|med|paeth)"
+            ))),
+        }
+    }
+
+    fn codec_name(c: PlaneCodec) -> &'static str {
+        match c {
+            PlaneCodec::Raw => "raw",
+            PlaneCodec::Zstd => "zstd",
+            PlaneCodec::Rans => "rans",
+        }
+    }
+
+    pub fn cmd_atlas_pack(args: &[String]) -> Result<()> {
+        let mut opts = AtlasOptions::default();
+        let mut synthetic_count: Option<usize> = None;
+        let mut seed: u64 = 1;
+        let mut positional: Vec<String> = Vec::new();
+        let mut i = 2usize;
+
+        while i < args.len() {
+            match args[i].as_str() {
+                "--synthetic" if i + 1 < args.len() => {
+                    i += 1;
+                    synthetic_count = Some(parse_u32(&args[i])? as usize);
+                }
+                "--seed" if i + 1 < args.len() => {
+                    i += 1;
+                    seed = parse_u64(&args[i], "--seed")?;
+                }
+                "--grid" if i + 1 < args.len() => {
+                    i += 1;
+                    opts.grid_resolution = parse_u32(&args[i])?;
+                }
+                "--retention" | "--keep-ratio" if i + 1 < args.len() => {
+                    i += 1;
+                    opts.retention_ratio = parse_f32(&args[i], "--retention")?;
+                }
+                "--target" if i + 1 < args.len() => {
+                    i += 1;
+                    opts.target_splats = Some(parse_u32(&args[i])?);
+                }
+                "--no-prune" => {
+                    opts.retention_ratio = 1.0;
+                    opts.target_splats = None;
+                }
+                "--silhouette-weight" if i + 1 < args.len() => {
+                    i += 1;
+                    opts.silhouette_weight = parse_f32(&args[i], "--silhouette-weight")?;
+                }
+                "--min-boundary" if i + 1 < args.len() => {
+                    i += 1;
+                    opts.min_per_boundary_cell = parse_u32(&args[i])?;
+                }
+                "--pos-bits" if i + 1 < args.len() => {
+                    i += 1;
+                    let bits = parse_u32(&args[i])?;
+                    if !(12..=16).contains(&bits) {
+                        return Err(err("--pos-bits must be in 12..=16"));
+                    }
+                    opts.pos_bits = bits as u8;
+                }
+                "--compact-rot" => opts.compact_rot = true,
+                "--sh1" => opts.include_sh1 = true,
+                "--predictor" if i + 1 < args.len() => {
+                    i += 1;
+                    opts.predictor = parse_predictor(&args[i])?;
+                }
+                "--codec" if i + 1 < args.len() => {
+                    i += 1;
+                    opts.plane_codec = parse_codec(&args[i])?;
+                }
+                "--level" if i + 1 < args.len() => {
+                    i += 1;
+                    opts.zstd_level = parse_u32(&args[i])? as i32;
+                }
+                flag if flag.starts_with("--") => {
+                    return Err(err(format!("Unknown atlas-pack option: {flag}")));
+                }
+                val => positional.push(val.to_string()),
+            }
+            i += 1;
+        }
+
+        let (splats, out_path): (Vec<Gaussian3D>, PathBuf) = match synthetic_count {
+            Some(n) => {
+                if n == 0 || positional.len() != 1 {
+                    return Err(err(
+                        "Usage: sub-windsplat atlas-pack --synthetic N OUT.wsa [options]",
+                    ));
+                }
+                (
+                    generate_synthetic_canopy_asset(n, seed, opts.include_sh1),
+                    PathBuf::from(&positional[0]),
+                )
+            }
+            None => {
+                if positional.len() != 2 {
+                    return Err(err(
+                        "Usage: sub-windsplat atlas-pack IN.ply OUT.wsa [options]",
+                    ));
+                }
+                let loaded = read_ply_gaussians(Path::new(&positional[0]))?;
+                (loaded, PathBuf::from(&positional[1]))
+            }
+        };
+
+        let t0 = Instant::now();
+        let (encoded, info) = encode_atlas(&splats, &opts)?;
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        output_file(&out_path, |f| {
+            f.write_all(&encoded)?;
+            Ok(())
+        })?;
+
+        let raw_ply = splats.len() * RAW_3DGS_PLY_BYTES_PER_SPLAT;
+        let ratio_ply = (raw_ply as f64) / (encoded.len().max(1) as f64);
+        let b_pct = if info.boundary_cells_total > 0 {
+            100.0 * (info.boundary_cells_retained as f64) / (info.boundary_cells_total as f64)
+        } else {
+            100.0
+        };
+        println!(
+            "WSA1 | {} -> {} splats | atlas {}x{} | codec {} | pos {}b | boundary {:.2}% ({}/{})\nraw_ply {} bytes -> wsa1 {} bytes ({:.2}x) in {:.2} ms",
+            info.input_splat_count,
+            info.kept_splat_count,
+            info.header.atlas_width,
+            info.header.atlas_height,
+            codec_name(info.header.plane_codec()),
+            info.header.pos_bits,
+            b_pct,
+            info.boundary_cells_retained,
+            info.boundary_cells_total,
+            raw_ply,
+            encoded.len(),
+            ratio_ply,
+            elapsed_ms
+        );
+        Ok(())
+    }
+
+    pub fn cmd_atlas_unpack(args: &[String]) -> Result<()> {
+        let mut use_ruzstd = false;
+        let mut ascii = false;
+        let mut positional: Vec<String> = Vec::new();
+        let mut i = 2usize;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--decoder" if i + 1 < args.len() => {
+                    i += 1;
+                    match args[i].as_str() {
+                        "zstd" => use_ruzstd = false,
+                        "ruzstd" => use_ruzstd = true,
+                        other => return Err(err(format!("Unknown decoder: {other}"))),
+                    }
+                }
+                "--ascii" => ascii = true,
+                flag if flag.starts_with("--") => {
+                    return Err(err(format!("Unknown atlas-unpack option: {flag}")));
+                }
+                val => positional.push(val.to_string()),
+            }
+            i += 1;
+        }
+        if positional.len() != 2 {
+            return Err(err(
+                "Usage: sub-windsplat atlas-unpack [--decoder zstd|ruzstd] [--ascii] IN.wsa OUT.ply",
+            ));
+        }
+
+        let data = fs::read(&positional[0])
+            .map_err(|_| err(format!("Cannot read WSA1 file: {}", positional[0])))?;
+        let decoded = if use_ruzstd {
+            decode_atlas_ruzstd(&data)?
+        } else {
+            decode_atlas(&data)?
+        };
+        let has_sh1 = decoded.header.has_sh1();
+        output_file(Path::new(&positional[1]), |f| {
+            write_ply_gaussians(f, &decoded.splats, has_sh1, ascii)
+        })?;
+        println!(
+            "Unpacked {} splats ({}x{}, sh1={}) to {}",
+            decoded.splat_count(),
+            decoded.header.atlas_width,
+            decoded.header.atlas_height,
+            has_sh1,
+            positional[1]
+        );
+        Ok(())
+    }
+
+    pub fn cmd_atlas_info(args: &[String]) -> Result<()> {
+        let mut show_planes = false;
+        let mut positional: Vec<String> = Vec::new();
+        for arg in &args[2..] {
+            match arg.as_str() {
+                "--planes" => show_planes = true,
+                flag if flag.starts_with("--") => {
+                    return Err(err(format!("Unknown atlas-info option: {flag}")));
+                }
+                val => positional.push(val.to_string()),
+            }
+        }
+        if positional.len() != 1 {
+            return Err(err("Usage: sub-windsplat atlas-info [--planes] IN.wsa"));
+        }
+        let data = fs::read(&positional[0])
+            .map_err(|_| err(format!("Cannot read WSA1 file: {}", positional[0])))?;
+        let info = inspect_atlas(&data)?;
+        let h = info.header;
+        let extent = h.extent_xyz_m();
+        let raw_active = (h.splat_count as usize)
+            * if h.has_sh1() {
+                RAW_SH1_BYTES_PER_SPLAT
+            } else {
+                RAW_SH0_BYTES_PER_SPLAT
+            };
+        let raw_ply = (h.splat_count as usize) * RAW_3DGS_PLY_BYTES_PER_SPLAT;
+        println!(
+            "WSA{} | {} splats | atlas {}x{} ({} px) | codec {} | pos {}b | rot {}b | sh1={} | crc32c 0x{:08x}\n\
+             bbox min [{:.4}, {:.4}, {:.4}] m  max [{:.4}, {:.4}, {:.4}] m  extent [{:.4}, {:.4}, {:.4}] m\n\
+             bounds log_scale [{:.3}, {:.3}]  sh [{:.3}, {:.3}]  opacity [{:.3}, {:.3}]\n\
+             planes {} | uncompressed {} B | compressed {} B | file {} B ({:.2}x vs kept SH{}, {:.2}x vs kept PLY)",
+            h.version,
+            h.splat_count,
+            h.atlas_width,
+            h.atlas_height,
+            h.atlas_pixels(),
+            codec_name(h.plane_codec()),
+            h.pos_bits,
+            if h.compact_rot() { 24 } else { 32 },
+            h.has_sh1(),
+            h.header_crc32,
+            h.pos_min_m[0],
+            h.pos_min_m[1],
+            h.pos_min_m[2],
+            h.pos_max_m[0],
+            h.pos_max_m[1],
+            h.pos_max_m[2],
+            extent[0],
+            extent[1],
+            extent[2],
+            h.scale_log_min,
+            h.scale_log_max,
+            h.sh_min,
+            h.sh_max,
+            h.opacity_min,
+            h.opacity_max,
+            info.planes.len(),
+            info.total_uncompressed_plane_bytes,
+            info.total_compressed_plane_bytes,
+            info.encoded_bytes,
+            (raw_active as f64) / (info.encoded_bytes.max(1) as f64),
+            if h.has_sh1() { 1 } else { 0 },
+            (raw_ply as f64) / (info.encoded_bytes.max(1) as f64),
+        );
+        if show_planes {
+            for p in &info.planes {
+                println!(
+                    "  plane {:>2} ({:?})  pred={:?}  raw={} B  comp={} B",
+                    p.plane_id as u8, p.plane_id, p.predictor, p.uncompressed_len, p.compressed_len
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn cmd_atlas_verify(args: &[String]) -> Result<()> {
+        let mut decoder_choice: Option<bool> = None;
+        let mut positional: Vec<String> = Vec::new();
+        let mut i = 2usize;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--decoder" if i + 1 < args.len() => {
+                    i += 1;
+                    match args[i].as_str() {
+                        "zstd" => decoder_choice = Some(false),
+                        "ruzstd" => decoder_choice = Some(true),
+                        other => return Err(err(format!("Unknown decoder: {other}"))),
+                    }
+                }
+                flag if flag.starts_with("--") => {
+                    return Err(err(format!("Unknown atlas-verify option: {flag}")));
+                }
+                val => positional.push(val.to_string()),
+            }
+            i += 1;
+        }
+        if positional.len() != 1 {
+            return Err(err(
+                "Usage: sub-windsplat atlas-verify [--decoder zstd|ruzstd] IN.wsa",
+            ));
+        }
+
+        let data = fs::read(&positional[0])
+            .map_err(|_| err(format!("Cannot read WSA1 file: {}", positional[0])))?;
+        let info = inspect_atlas(&data)?;
+        let decoded = match decoder_choice {
+            Some(true) => {
+                let planes = decode_atlas_planes_ruzstd(&data)?;
+                let _ = planes.pack_gpu_splats();
+                decode_atlas_ruzstd(&data)?
+            }
+            Some(false) => {
+                let planes = decode_atlas_planes(&data)?;
+                let _ = planes.pack_gpu_splats();
+                decode_atlas(&data)?
+            }
+            None => {
+                let p_z = decode_atlas_planes(&data)?;
+                let p_r = decode_atlas_planes_ruzstd(&data)?;
+                if p_z != p_r || p_z.pack_gpu_splats_flat() != p_r.pack_gpu_splats_flat() {
+                    return Err(err("Decoded planes mismatch between zstd and ruzstd backends"));
+                }
+                let d_z = decode_atlas(&data)?;
+                let d_r = decode_atlas_ruzstd(&data)?;
+                if d_z != d_r {
+                    return Err(err("Decoded splats mismatch between zstd and ruzstd backends"));
+                }
+                d_z
+            }
+        };
+
+        if decoded.splats.len() != info.header.splat_count as usize {
+            return Err(err("Decoded splat count does not match header"));
+        }
+
+        let mut max_det_err = 0.0f32;
+        for (idx, g) in decoded.splats.iter().enumerate() {
+            if !g.pos.iter().all(|v| v.is_finite())
+                || !g.scale.iter().all(|v| v.is_finite())
+                || !g.rot.iter().all(|v| v.is_finite())
+                || !g.opacity.is_finite()
+                || !g.sh_dc.iter().all(|v| v.is_finite())
+            {
+                return Err(err(format!("Non-finite attribute at splat {idx}")));
+            }
+            let qnorm = (g.rot[0] * g.rot[0]
+                + g.rot[1] * g.rot[1]
+                + g.rot[2] * g.rot[2]
+                + g.rot[3] * g.rot[3])
+                .sqrt();
+            if (qnorm - 1.0).abs() > 1e-3 || g.rot[0] < -1e-6 {
+                return Err(err(format!(
+                    "Invalid canonical unit quaternion at splat {idx}: norm={qnorm}, w={}",
+                    g.rot[0]
+                )));
+            }
+            let det = rotation_matrix_det(&quaternion_to_rotation_matrix(g.rot));
+            let det_err = (det - 1.0).abs();
+            if det_err > max_det_err {
+                max_det_err = det_err;
+            }
+            if det_err > 1e-3 {
+                return Err(err(format!(
+                    "Orientation handedness violation at splat {idx}: det(R)={det}"
+                )));
+            }
+        }
+
+        println!(
+            "Verified WSA{} ({} splats, {}x{}, {} planes, crc32c 0x{:08x}, max |det(R)-1|={:.2e})",
+            info.header.version,
+            decoded.splat_count(),
+            info.header.atlas_width,
+            info.header.atlas_height,
+            info.planes.len(),
+            info.header.header_crc32,
+            max_det_err
+        );
+        Ok(())
+    }
+
+    fn median_ms(samples: &mut [f64]) -> f64 {
+        samples.sort_by(|a, b| a.total_cmp(b));
+        samples[samples.len() / 2]
+    }
+
+    fn axis_angle_quat(axis: [f32; 3], angle_rad: f32) -> [f32; 4] {
+        let len = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+        let half = 0.5 * angle_rad;
+        let s = half.sin() / len;
+        [half.cos(), axis[0] * s, axis[1] * s, axis[2] * s]
+    }
+
+    fn verify_orientation_landmarks(compact_rot: bool, pos_bits: u8) -> Result<(f32, f32, f32)> {
+        let landmarks = vec![
+            Gaussian3D {
+                pos: [2.5, 0.0, 0.0],
+                scale: [-3.2, -4.5, -2.8],
+                rot: axis_angle_quat([1.0, 0.2, -0.3], 0.65),
+                opacity: 2.2,
+                sh_dc: [0.9, 0.1, 0.1],
+                sh_rest: None,
+            },
+            Gaussian3D {
+                pos: [0.0, 3.1, 0.0],
+                scale: [-2.1, -3.9, -4.2],
+                rot: axis_angle_quat([0.0, 1.0, 0.0], 2.15),
+                opacity: 1.5,
+                sh_dc: [0.1, 0.85, 0.2],
+                sh_rest: None,
+            },
+            Gaussian3D {
+                pos: [0.0, 0.0, 4.4],
+                scale: [-4.0, -2.5, -3.1],
+                rot: axis_angle_quat([0.0, 0.0, 1.0], 2.40),
+                opacity: -0.4,
+                sh_dc: [0.15, 0.25, 0.92],
+                sh_rest: None,
+            },
+            Gaussian3D {
+                pos: [-1.7, 2.2, -0.9],
+                scale: [-3.0, -3.0, -3.5],
+                rot: axis_angle_quat([1.0, 0.0, 0.0], 2.55),
+                opacity: 0.75,
+                sh_dc: [0.7, 0.6, 0.2],
+                sh_rest: None,
+            },
+        ];
+
+        let opts = AtlasOptions {
+            retention_ratio: 1.0,
+            pos_bits,
+            compact_rot,
+            ..AtlasOptions::default()
+        };
+        let (encoded, _) = encode_atlas(&landmarks, &opts)?;
+        let decoded = decode_atlas(&encoded)?;
+        let extent = decoded.header.extent_xyz_m();
+        let max_extent = extent[0].max(extent[1]).max(extent[2]);
+        let q_steps = ((1u32 << pos_bits) - 1) as f32;
+        let pos_bound = max_extent / (q_steps - 1.0).max(1.0);
+        let min_dot_req = if compact_rot { 0.99 } else { 0.999 };
+
+        let mut max_pos_err = 0.0f32;
+        let mut min_qdot = 1.0f32;
+        let mut max_det_err = 0.0f32;
+
+        for orig in &landmarks {
+            let matched = decoded
+                .splats
+                .iter()
+                .min_by(|a, b| {
+                    let da = (a.pos[0] - orig.pos[0]).powi(2)
+                        + (a.pos[1] - orig.pos[1]).powi(2)
+                        + (a.pos[2] - orig.pos[2]).powi(2);
+                    let db = (b.pos[0] - orig.pos[0]).powi(2)
+                        + (b.pos[1] - orig.pos[1]).powi(2)
+                        + (b.pos[2] - orig.pos[2]).powi(2);
+                    da.total_cmp(&db)
+                })
+                .ok_or_else(|| err("Empty decoded landmark atlas"))?;
+
+            for a in 0..3 {
+                max_pos_err = max_pos_err.max((orig.pos[a] - matched.pos[a]).abs());
+            }
+            let qdot = quaternion_dot_abs(orig.rot, matched.rot);
+            min_qdot = min_qdot.min(qdot);
+            let det = rotation_matrix_det(&quaternion_to_rotation_matrix(matched.rot));
+            max_det_err = max_det_err.max((det - 1.0).abs());
+        }
+
+        if max_pos_err > pos_bound {
+            return Err(err(format!(
+                "Landmark position error {max_pos_err:.6} m exceeds bound {pos_bound:.6} m"
+            )));
+        }
+        if min_qdot < min_dot_req {
+            return Err(err(format!(
+                "Landmark quaternion |dot| {min_qdot:.6} below {min_dot_req}"
+            )));
+        }
+        if max_det_err > 1e-3 {
+            return Err(err(format!(
+                "Landmark rotation det(R) deviation {max_det_err:.6} exceeds 1e-3"
+            )));
+        }
+        Ok((max_pos_err, min_qdot, max_det_err))
+    }
+
+    pub fn cmd_atlas_bench(args: &[String]) -> Result<()> {
+        let mut count: usize = 100_000;
+        let mut seed: u64 = 1;
+        let mut iters: usize = 3;
+        let mut assert_gates = false;
+        let mut opts = AtlasOptions::default();
+
+        let mut i = 2usize;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--count" if i + 1 < args.len() => {
+                    i += 1;
+                    count = parse_u32(&args[i])? as usize;
+                }
+                "--seed" if i + 1 < args.len() => {
+                    i += 1;
+                    seed = parse_u64(&args[i], "--seed")?;
+                }
+                "--iters" if i + 1 < args.len() => {
+                    i += 1;
+                    iters = (parse_u32(&args[i])? as usize).max(1);
+                }
+                "--grid" if i + 1 < args.len() => {
+                    i += 1;
+                    opts.grid_resolution = parse_u32(&args[i])?;
+                }
+                "--retention" | "--keep-ratio" if i + 1 < args.len() => {
+                    i += 1;
+                    opts.retention_ratio = parse_f32(&args[i], "--retention")?;
+                }
+                "--target" if i + 1 < args.len() => {
+                    i += 1;
+                    opts.target_splats = Some(parse_u32(&args[i])?);
+                }
+                "--pos-bits" if i + 1 < args.len() => {
+                    i += 1;
+                    let bits = parse_u32(&args[i])?;
+                    if !(12..=16).contains(&bits) {
+                        return Err(err("--pos-bits must be in 12..=16"));
+                    }
+                    opts.pos_bits = bits as u8;
+                }
+                "--compact-rot" => opts.compact_rot = true,
+                "--sh1" => opts.include_sh1 = true,
+                "--predictor" if i + 1 < args.len() => {
+                    i += 1;
+                    opts.predictor = parse_predictor(&args[i])?;
+                }
+                "--codec" if i + 1 < args.len() => {
+                    i += 1;
+                    opts.plane_codec = parse_codec(&args[i])?;
+                }
+                "--level" if i + 1 < args.len() => {
+                    i += 1;
+                    opts.zstd_level = parse_u32(&args[i])? as i32;
+                }
+                "--assert-gates" => assert_gates = true,
+                flag => return Err(err(format!("Unknown atlas-bench option: {flag}"))),
+            }
+            i += 1;
+        }
+        if count == 0 {
+            return Err(err("--count must be > 0"));
+        }
+
+        let cloud = generate_synthetic_canopy_asset(count, seed, opts.include_sh1);
+        let raw_ply_bytes = count * RAW_3DGS_PLY_BYTES_PER_SPLAT;
+        let raw_active_bytes = count
+            * if opts.include_sh1 {
+                RAW_SH1_BYTES_PER_SPLAT
+            } else {
+                RAW_SH0_BYTES_PER_SPLAT
+            };
+
+        // Measure Stage 1 + Stage 2 map prep and verify collision-free 1-to-1 bijection.
+        let mut map_prep_samples = Vec::with_capacity(iters);
+        let mut kept_len = 0usize;
+        let mut boundary_retained = 0u32;
+        let mut boundary_total = 0u32;
+        let mut ordered_ref: Vec<Gaussian3D> = Vec::new();
+        for run in 0..iters {
+            let t = Instant::now();
+            let pruned = prune_local_competition(&cloud, &opts);
+            let kept: Vec<Gaussian3D> = pruned.kept_indices.iter().map(|&idx| cloud[idx]).collect();
+            let layout = spherical_sort_2d(&kept);
+            map_prep_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+
+            if run == 0 {
+                kept_len = kept.len();
+                boundary_retained = pruned.boundary_cells_retained;
+                boundary_total = pruned.boundary_cells_total;
+
+                let mut seen = vec![false; kept.len()];
+                for &idx in &layout.order {
+                    if idx >= kept.len() || seen[idx] {
+                        return Err(err("Spherical sort bijection collision detected"));
+                    }
+                    seen[idx] = true;
+                }
+                if !seen.into_iter().all(|v| v) {
+                    return Err(err("Spherical sort bijection missing index"));
+                }
+                ordered_ref = layout.order.iter().map(|&idx| kept[idx]).collect();
+            }
+        }
+        let map_prep_ms = median_ms(&mut map_prep_samples);
+
+        // Compare boundary retention against global top-k opacity baseline.
+        let global_kept = prune_global_top_k_opacity(&cloud, kept_len);
+        let (gk_retained, gk_total) =
+            evaluate_boundary_retention(&cloud, &global_kept, opts.grid_resolution);
+        let lc_boundary_pct = if boundary_total > 0 {
+            100.0 * (boundary_retained as f64) / (boundary_total as f64)
+        } else {
+            100.0
+        };
+        let gk_boundary_pct = if gk_total > 0 {
+            100.0 * (gk_retained as f64) / (gk_total as f64)
+        } else {
+            100.0
+        };
+
+        // Measure full encode.
+        let mut encode_samples = Vec::with_capacity(iters);
+        let mut encoded = Vec::new();
+        let mut enc_info = None;
+        for run in 0..iters {
+            let t = Instant::now();
+            let (bytes, info) = encode_atlas(&cloud, &opts)?;
+            encode_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+            if run == 0 {
+                encoded = bytes;
+                enc_info = Some(info);
+            }
+        }
+        let encode_ms = median_ms(&mut encode_samples);
+        let info = enc_info.unwrap();
+
+        // Measure native decode.
+        let mut native_samples = Vec::with_capacity(iters);
+        let mut decoded_native = None;
+        for run in 0..iters {
+            let t = Instant::now();
+            let dec = decode_atlas(&encoded)?;
+            native_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+            if run == 0 {
+                decoded_native = Some(dec);
+            }
+        }
+        let native_decode_ms = median_ms(&mut native_samples);
+        let decoded_native = decoded_native.unwrap();
+
+        // Measure pure-Rust ruzstd decode and assert bit-exact parity.
+        let mut ruzstd_samples = Vec::with_capacity(iters);
+        let mut decoded_ruzstd = None;
+        for run in 0..iters {
+            let t = Instant::now();
+            let dec = decode_atlas_ruzstd(&encoded)?;
+            ruzstd_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+            if run == 0 {
+                decoded_ruzstd = Some(dec);
+            }
+        }
+        let ruzstd_decode_ms = median_ms(&mut ruzstd_samples);
+        let decoded_ruzstd = decoded_ruzstd.unwrap();
+        if decoded_native != decoded_ruzstd {
+            return Err(err("Native vs ruzstd decode parity mismatch"));
+        }
+
+        // Quantization bounds on the full asset + 4-landmark asymmetric orientation check.
+        let extent = decoded_native.header.extent_xyz_m();
+        let max_extent = extent[0].max(extent[1]).max(extent[2]);
+        let q_steps = ((1u32 << opts.pos_bits) - 1) as f32;
+        let pos_bound = max_extent / (q_steps - 1.0).max(1.0);
+        let mut asset_max_pos_err = 0.0f32;
+        let mut asset_min_qdot = 1.0f32;
+        let mut asset_max_det_err = 0.0f32;
+        for (orig, dec) in ordered_ref.iter().zip(decoded_native.splats.iter()) {
+            for a in 0..3 {
+                asset_max_pos_err = asset_max_pos_err.max((orig.pos[a] - dec.pos[a]).abs());
+            }
+            asset_min_qdot = asset_min_qdot.min(quaternion_dot_abs(orig.rot, dec.rot));
+            let det = rotation_matrix_det(&quaternion_to_rotation_matrix(dec.rot));
+            asset_max_det_err = asset_max_det_err.max((det - 1.0).abs());
+        }
+
+        let (lm_pos_err, lm_qdot, lm_det_err) =
+            verify_orientation_landmarks(opts.compact_rot, opts.pos_bits)?;
+
+        let ratio_ply = (raw_ply_bytes as f64) / (encoded.len().max(1) as f64);
+        let ratio_active = (raw_active_bytes as f64) / (encoded.len().max(1) as f64);
+
+        println!("AtlasLC WSA1 Benchmark ({count} input -> {kept_len} kept, atlas {}x{}, codec {}, pos {}b, rot {}b, sh1={})",
+            info.header.atlas_width,
+            info.header.atlas_height,
+            codec_name(info.header.plane_codec()),
+            opts.pos_bits,
+            if opts.compact_rot { 24 } else { 32 },
+            opts.include_sh1
+        );
+        println!(
+            "  raw_ply_bytes          {} ({:.3} MB)  [active SH{}: {} B ({:.3} MB)]",
+            raw_ply_bytes,
+            (raw_ply_bytes as f64) / 1e6,
+            if opts.include_sh1 { 1 } else { 0 },
+            raw_active_bytes,
+            (raw_active_bytes as f64) / 1e6
+        );
+        println!(
+            "  wsa1_bytes             {} ({:.3} MB)  ratio {:.2}x vs PLY ({:.2}x vs active SH{})",
+            encoded.len(),
+            (encoded.len() as f64) / 1e6,
+            ratio_ply,
+            ratio_active,
+            if opts.include_sh1 { 1 } else { 0 }
+        );
+        println!(
+            "  timing (median/{iters})      map_prep {:.2} ms | encode {:.2} ms | decode_native {:.2} ms | decode_ruzstd {:.2} ms",
+            map_prep_ms, encode_ms, native_decode_ms, ruzstd_decode_ms
+        );
+        println!(
+            "  silhouette_retention   {:.2}% ({}/{}) vs global_top_k {:.2}% ({}/{})",
+            lc_boundary_pct, boundary_retained, boundary_total, gk_boundary_pct, gk_retained, gk_total
+        );
+        println!(
+            "  quant_orientation      max_pos_err {:.6} m (bound {:.6} m) | min_|qdot| {:.6} | max_|det(R)-1| {:.2e}",
+            asset_max_pos_err, pos_bound, asset_min_qdot, asset_max_det_err
+        );
+        println!(
+            "  landmarks_4x_check     PASS (max_pos_err {:.6} m, min_|qdot| {:.6}, max_|det(R)-1| {:.2e}, zstd==ruzstd)",
+            lm_pos_err, lm_qdot, lm_det_err
+        );
+
+        if assert_gates {
+            let mut failures: Vec<String> = Vec::new();
+            if ratio_ply < 25.0 {
+                failures.push(format!("compression ratio {ratio_ply:.2}x < 25.0x"));
+            }
+            if count == 100_000 && !opts.include_sh1 && opts.retention_ratio <= 0.51 && encoded.len() > 750_000 {
+                failures.push(format!("wsa1_bytes {} > 750000 B", encoded.len()));
+            }
+            if map_prep_ms > 80.0 {
+                failures.push(format!("map_prep {map_prep_ms:.2} ms > 80.0 ms"));
+            }
+            if native_decode_ms > 60.0 {
+                failures.push(format!("decode_native {native_decode_ms:.2} ms > 60.0 ms"));
+            }
+            if ruzstd_decode_ms > 120.0 {
+                failures.push(format!("decode_ruzstd {ruzstd_decode_ms:.2} ms > 120.0 ms"));
+            }
+            if lc_boundary_pct < 95.0 {
+                failures.push(format!("silhouette_retention {lc_boundary_pct:.2}% < 95.0%"));
+            }
+            if lc_boundary_pct <= gk_boundary_pct {
+                failures.push(format!(
+                    "silhouette_retention {lc_boundary_pct:.2}% did not exceed global_top_k {gk_boundary_pct:.2}%"
+                ));
+            }
+            if asset_max_pos_err > pos_bound {
+                failures.push(format!(
+                    "asset max_pos_err {asset_max_pos_err:.6} m > bound {pos_bound:.6} m"
+                ));
+            }
+            let min_dot_req = if opts.compact_rot { 0.99 } else { 0.999 };
+            if asset_min_qdot < min_dot_req {
+                failures.push(format!(
+                    "asset min_|qdot| {asset_min_qdot:.6} < {min_dot_req}"
+                ));
+            }
+            if asset_max_det_err > 1e-3 {
+                failures.push(format!(
+                    "asset max_|det(R)-1| {asset_max_det_err:.6} > 1e-3"
+                ));
+            }
+            if !failures.is_empty() {
+                return Err(err(format!(
+                    "AtlasLC benchmark gate failure: {}",
+                    failures.join("; ")
+                )));
+            }
+            println!("  gates                  PASS");
+        }
+        Ok(())
     }
 }

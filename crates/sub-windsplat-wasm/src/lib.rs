@@ -4,6 +4,9 @@
 
 #![forbid(unsafe_code)]
 
+use sub_windsplat_core::atlas::{
+    decode_atlas_planes_ruzstd, decode_atlas_ruzstd, inspect_atlas, AtlasHeader, DecodedAtlasPlanes,
+};
 use sub_windsplat_core::{Decoder, Error, RuzstdDecoder};
 use wasm_bindgen::prelude::*;
 
@@ -148,6 +151,189 @@ impl WspDecoder {
     }
 }
 
+/// WebAssembly decoder for AtlasLC (`WSA1`) object-centric 3D Gaussian Splatting containers.
+///
+/// Backed by the `#![no_std]` pure-Rust `ruzstd` and `rANS` plane decoders in
+/// `sub-windsplat-core::atlas` (zero `unsafe` code, zero C dependencies).
+#[wasm_bindgen]
+pub struct AtlasDecoder {
+    bytes: Vec<u8>,
+    header: AtlasHeader,
+}
+
+impl AtlasDecoder {
+    fn from_bytes_inner(bytes: Vec<u8>) -> Result<Self, Error> {
+        let info = inspect_atlas(&bytes)?;
+        Ok(Self {
+            bytes,
+            header: info.header,
+        })
+    }
+
+    fn decode_planes_inner(&self) -> Result<DecodedAtlasPlanes, Error> {
+        decode_atlas_planes_ruzstd(&self.bytes)
+    }
+
+    fn decode_packed_splats_inner(&self) -> Result<Vec<u32>, Error> {
+        Ok(self.decode_planes_inner()?.pack_gpu_splats_flat())
+    }
+
+    fn decode_gpu_plane_words_inner(&self) -> Result<Vec<u32>, Error> {
+        Ok(self.decode_planes_inner()?.to_gpu_plane_words())
+    }
+
+    fn decode_positions_inner(&self) -> Result<Vec<f32>, Error> {
+        let decoded = decode_atlas_ruzstd(&self.bytes)?;
+        let mut out = Vec::with_capacity(decoded.splats.len() * 3);
+        for s in &decoded.splats {
+            out.extend_from_slice(&s.pos);
+        }
+        Ok(out)
+    }
+
+    fn decode_attributes_inner(&self) -> Result<Vec<f32>, Error> {
+        let decoded = decode_atlas_ruzstd(&self.bytes)?;
+        Ok(decoded.to_flat_f32())
+    }
+
+    fn verify_inner(&self) -> Result<(), Error> {
+        let _ = self.decode_planes_inner()?;
+        Ok(())
+    }
+}
+
+#[wasm_bindgen]
+impl AtlasDecoder {
+    /// Parse and validate a `WSA1` atlas container from raw bytes (header, CRC32C, and plane table).
+    ///
+    /// Takes ownership of the transferred `Uint8Array` buffer directly.
+    #[wasm_bindgen(constructor)]
+    pub fn new(bytes: Vec<u8>) -> Result<AtlasDecoder, JsValue> {
+        Self::from_bytes_inner(bytes).map_err(to_js_error)
+    }
+
+    /// Number of 3D Gaussians stored in the atlas.
+    #[wasm_bindgen]
+    pub fn splat_count(&self) -> u32 {
+        self.header.splat_count
+    }
+
+    /// 2D attribute atlas width in texels.
+    #[wasm_bindgen]
+    pub fn atlas_width(&self) -> u32 {
+        self.header.atlas_width
+    }
+
+    /// 2D attribute atlas height in texels.
+    #[wasm_bindgen]
+    pub fn atlas_height(&self) -> u32 {
+        self.header.atlas_height
+    }
+
+    /// `WSA1` container format version (`1`).
+    #[wasm_bindgen]
+    pub fn format_version(&self) -> u8 {
+        self.header.version
+    }
+
+    /// Container feature/codec flags bitmask (`FLAG_HAS_SH1`, `FLAG_COMPACT_ROT_8BIT`,
+    /// `FLAG_ZSTD_PLANES`, `FLAG_RANS_PLANES`).
+    #[wasm_bindgen]
+    pub fn flags(&self) -> u8 {
+        self.header.flags
+    }
+
+    /// Position quantization bit depth (`12..=16`).
+    #[wasm_bindgen]
+    pub fn pos_bits(&self) -> u8 {
+        self.header.pos_bits
+    }
+
+    /// Whether degree-1 spherical harmonics planes are present (`FLAG_HAS_SH1`).
+    #[wasm_bindgen]
+    pub fn has_sh1(&self) -> bool {
+        self.header.has_sh1()
+    }
+
+    /// Whether compact 24-bit rotation planes are used (`FLAG_COMPACT_ROT_8BIT`).
+    #[wasm_bindgen]
+    pub fn compact_rot(&self) -> bool {
+        self.header.compact_rot()
+    }
+
+    /// Metric position bounding box `[min_x, min_y, min_z, max_x, max_y, max_z]` (`Float32Array`).
+    #[wasm_bindgen]
+    pub fn pos_bounds(&self) -> Vec<f32> {
+        vec![
+            self.header.pos_min_m[0],
+            self.header.pos_min_m[1],
+            self.header.pos_min_m[2],
+            self.header.pos_max_m[0],
+            self.header.pos_max_m[1],
+            self.header.pos_max_m[2],
+        ]
+    }
+
+    /// Attribute dequantization bounds `[scale_log_min, scale_log_max, sh_min, sh_max, opacity_min, opacity_max]` (`Float32Array`).
+    #[wasm_bindgen]
+    pub fn scale_sh_bounds(&self) -> Vec<f32> {
+        vec![
+            self.header.scale_log_min,
+            self.header.scale_log_max,
+            self.header.sh_min,
+            self.header.sh_max,
+            self.header.opacity_min,
+            self.header.opacity_max,
+        ]
+    }
+
+    /// Bounding-box center `[cx, cy, cz]` in metres (`Float32Array`).
+    #[wasm_bindgen]
+    pub fn center_xyz_m(&self) -> Vec<f32> {
+        self.header.center_xyz_m().to_vec()
+    }
+
+    /// Bounding sphere radius from the bounding-box center in metres.
+    #[wasm_bindgen]
+    pub fn radius_m(&self) -> f32 {
+        self.header.radius_m()
+    }
+
+    /// Decode and pack all splats into a flat `Uint32Array` (`4 * splat_count` `u32` words)
+    /// bit-identical to `sub-windsplat-wgpu`'s `atlas_unpack.wgsl` `array<vec4<u32>>` layout.
+    #[wasm_bindgen]
+    pub fn decode_packed_splats(&self) -> Result<Vec<u32>, JsValue> {
+        self.decode_packed_splats_inner().map_err(to_js_error)
+    }
+
+    /// Decode quantized 2D attribute planes into contiguous little-endian `u32` words
+    /// (`Uint32Array`) ready for direct upload into `atlas_unpack.wgsl`.
+    #[wasm_bindgen]
+    pub fn decode_gpu_plane_words(&self) -> Result<Vec<u32>, JsValue> {
+        self.decode_gpu_plane_words_inner().map_err(to_js_error)
+    }
+
+    /// Decode Gaussian means into a flat `Float32Array` (`3 * splat_count` floats:
+    /// `[x, y, z, ...]`, metres).
+    #[wasm_bindgen]
+    pub fn decode_positions(&self) -> Result<Vec<f32>, JsValue> {
+        self.decode_positions_inner().map_err(to_js_error)
+    }
+
+    /// Decode full SH0 Gaussian attributes into a flat `Float32Array` (`14 * splat_count` floats:
+    /// `[px, py, pz, sx, sy, sz, rw, rx, ry, rz, opacity, dc_r, dc_g, dc_b]` per splat).
+    #[wasm_bindgen]
+    pub fn decode_attributes(&self) -> Result<Vec<f32>, JsValue> {
+        self.decode_attributes_inner().map_err(to_js_error)
+    }
+
+    /// Decompress and verify all planes in the `WSA1` container.
+    #[wasm_bindgen]
+    pub fn verify(&self) -> Result<(), JsValue> {
+        self.verify_inner().map_err(to_js_error)
+    }
+}
+
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
@@ -268,5 +454,77 @@ mod tests {
         for (i, frame) in frames.iter().enumerate() {
             assert_eq!(dec.decode_inner(i).unwrap(), frame.records);
         }
+    }
+
+    #[test]
+    fn wasm_atlas_decoder_roundtrips_zstd_and_rans_containers() {
+        use sub_windsplat_core::atlas::{
+            decode_atlas, decode_atlas_planes, encode_atlas, generate_synthetic_canopy_asset,
+            AtlasOptions, PlaneCodec, FLAG_COMPACT_ROT_8BIT, FLAG_RANS_PLANES, FLAG_ZSTD_PLANES,
+        };
+
+        let splats = generate_synthetic_canopy_asset(256, 42, false);
+
+        for (codec, compact_rot, expected_flag) in [
+            (PlaneCodec::Zstd, false, FLAG_ZSTD_PLANES),
+            (PlaneCodec::Rans, true, FLAG_RANS_PLANES | FLAG_COMPACT_ROT_8BIT),
+        ] {
+            let opts = AtlasOptions {
+                plane_codec: codec,
+                compact_rot,
+                retention_ratio: 1.0,
+                ..AtlasOptions::default()
+            };
+            let (encoded, info) = encode_atlas(&splats, &opts).unwrap();
+            let ref_planes = decode_atlas_planes(&encoded).unwrap();
+            let ref_decoded = decode_atlas(&encoded).unwrap();
+
+            let dec = AtlasDecoder::from_bytes_inner(encoded).unwrap();
+            assert_eq!(dec.splat_count(), info.header.splat_count);
+            assert_eq!(dec.atlas_width(), info.header.atlas_width);
+            assert_eq!(dec.atlas_height(), info.header.atlas_height);
+            assert_eq!(dec.format_version(), 1);
+            assert_eq!(dec.flags(), expected_flag);
+            assert_eq!(dec.pos_bits(), 16);
+            assert!(!dec.has_sh1());
+            assert_eq!(dec.compact_rot(), compact_rot);
+
+            let pos_bounds = dec.pos_bounds();
+            assert_eq!(pos_bounds.len(), 6);
+            assert_eq!(&pos_bounds[..3], &info.header.pos_min_m);
+            assert_eq!(&pos_bounds[3..], &info.header.pos_max_m);
+
+            let scale_sh = dec.scale_sh_bounds();
+            assert_eq!(scale_sh.len(), 6);
+            assert_eq!(scale_sh[0], info.header.scale_log_min);
+            assert_eq!(scale_sh[1], info.header.scale_log_max);
+            assert_eq!(scale_sh[2], info.header.sh_min);
+            assert_eq!(scale_sh[3], info.header.sh_max);
+            assert_eq!(scale_sh[4], info.header.opacity_min);
+            assert_eq!(scale_sh[5], info.header.opacity_max);
+            assert_eq!(dec.center_xyz_m(), info.header.center_xyz_m().to_vec());
+            assert!((dec.radius_m() - info.header.radius_m()).abs() <= 1e-6);
+
+            dec.verify_inner().unwrap();
+
+            let packed = dec.decode_packed_splats_inner().unwrap();
+            assert_eq!(packed.len(), dec.splat_count() as usize * 4);
+            assert_eq!(packed, ref_planes.pack_gpu_splats_flat());
+
+            let plane_words = dec.decode_gpu_plane_words_inner().unwrap();
+            assert_eq!(plane_words, ref_planes.to_gpu_plane_words());
+
+            let positions = dec.decode_positions_inner().unwrap();
+            assert_eq!(positions.len(), dec.splat_count() as usize * 3);
+            for (i, s) in ref_decoded.splats.iter().enumerate() {
+                assert_eq!(&positions[i * 3..i * 3 + 3], &s.pos);
+            }
+
+            let attrs = dec.decode_attributes_inner().unwrap();
+            assert_eq!(attrs, ref_decoded.to_flat_f32());
+        }
+
+        // Reject corrupt header/magic cleanly.
+        assert!(AtlasDecoder::from_bytes_inner(b"BAD!1234".to_vec()).is_err());
     }
 }

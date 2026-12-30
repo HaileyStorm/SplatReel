@@ -36,6 +36,7 @@ jobs:
           fi
           if printf '%s\n' "$targets" | grep -Fx 'wasm32-unknown-unknown' >/dev/null; then
             cargo check --locked --no-default-features --features ruzstd -p sub-windsplat-core --target wasm32-unknown-unknown
+            cargo check --locked -p sub-windsplat-wgpu --target wasm32-unknown-unknown
             cargo check --locked -p sub-windsplat-wasm --target wasm32-unknown-unknown
             cargo clippy --locked -p sub-windsplat-wasm --target wasm32-unknown-unknown -- -D warnings
           fi
@@ -101,3 +102,40 @@ jobs:
             -o "${smoke_dir}/smoke_c_ffi"
           "${smoke_dir}/smoke_c_ffi" "${smoke_dir}/sample.wsp" "${smoke_dir}/frame0.splat"
           rm -rf "${smoke_dir}"
+      - name: AtlasLC (WSA1) CLI smoke test (pack / info / unpack / verify)
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+          bin="${target_dir}/debug/sub-windsplat"
+          atlas_dir="${RUNNER_TEMP:-/tmp}/subwindsplat-ci-atlas-smoke"
+          rm -rf "${atlas_dir}"
+          mkdir -p "${atlas_dir}"
+          "${bin}" atlas-pack --synthetic 2048 "${atlas_dir}/sample.wsa" --sh1
+          "${bin}" atlas-info --planes "${atlas_dir}/sample.wsa"
+          "${bin}" atlas-verify "${atlas_dir}/sample.wsa"
+          "${bin}" atlas-verify --decoder ruzstd "${atlas_dir}/sample.wsa"
+          "${bin}" atlas-unpack "${atlas_dir}/sample.wsa" "${atlas_dir}/sample.ply"
+          "${bin}" atlas-unpack --ascii "${atlas_dir}/sample.wsa" "${atlas_dir}/sample_ascii.ply"
+          "${bin}" atlas-pack "${atlas_dir}/sample.ply" "${atlas_dir}/repacked_rans.wsa" --no-prune --codec rans
+          "${bin}" atlas-verify "${atlas_dir}/repacked_rans.wsa"
+          "${bin}" atlas-pack "${atlas_dir}/sample_ascii.ply" "${atlas_dir}/repacked_compact.wsa" --no-prune --compact-rot
+          "${bin}" atlas-verify "${atlas_dir}/repacked_compact.wsa"
+          rm -rf "${atlas_dir}"
+      - name: AtlasLC (WSA1) release benchmark gate (100k Gaussians)
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+          cargo build --locked --release -p sub-windsplat-cli --bin sub-windsplat
+          "${target_dir}/release/sub-windsplat" atlas-bench --assert-gates
+      - name: Debian packaging & SONAME smoke test
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+          cargo build --locked --release -p sub-windsplat-ffi
+          deb_dir="${RUNNER_TEMP:-/tmp}/subwindsplat-ci-debs"
+          rm -rf "${deb_dir}"
+          packaging/build-debs.sh --out-dir "${deb_dir}" --bin-dir "${target_dir}/release"
+          rm -rf "${deb_dir}"

@@ -180,6 +180,174 @@ int32_t sub_wsp_verify(SubWspDecoder *decoder);
  */
 void sub_wsp_close(SubWspDecoder *decoder);
 
+/* =========================================================================
+ * Additive AtlasLC (WSA1) object-centric 3DGS compression API
+ * ========================================================================= */
+
+/* WSA1 header flags bitmask. */
+#define SUB_WSP_ATLAS_FLAG_HAS_SH1 1u
+#define SUB_WSP_ATLAS_FLAG_COMPACT_ROT_8BIT 2u
+#define SUB_WSP_ATLAS_FLAG_ZSTD_PLANES 4u
+#define SUB_WSP_ATLAS_FLAG_RANS_PLANES 8u
+
+/* WSA1 plane entropy codec values for SubWspAtlasOptions.plane_codec. */
+#define SUB_WSP_ATLAS_CODEC_RAW 0u
+#define SUB_WSP_ATLAS_CODEC_ZSTD 1u
+#define SUB_WSP_ATLAS_CODEC_RANS 2u
+
+/* WSA1 2D spatial predictor values for SubWspAtlasOptions.predictor. */
+#define SUB_WSP_ATLAS_PREDICTOR_RAW 0u
+#define SUB_WSP_ATLAS_PREDICTOR_LEFT_DELTA 1u
+#define SUB_WSP_ATLAS_PREDICTOR_MED_2D 2u
+#define SUB_WSP_ATLAS_PREDICTOR_PAETH_2D 3u
+#define SUB_WSP_ATLAS_PREDICTOR_AUTO 255u
+
+/*
+ * Standard 3D Gaussian Splatting record in right-handed metric object space.
+ * Matches sub_windsplat_core::atlas::Gaussian3D.
+ */
+typedef struct SubWspAtlasGaussian {
+    float   pos[3];       /* Gaussian mean (x, y, z) in metres */
+    float   scale[3];     /* Log-scale (ln(sx), ln(sy), ln(sz)) */
+    float   rot[4];       /* Orientation quaternion (w, x, y, z) */
+    float   opacity;      /* Logit opacity */
+    float   sh_dc[3];     /* Degree-0 spherical harmonics base RGB */
+    float   sh_rest[9];   /* Optional degree-1 SH (3 basis coefficients x RGB) */
+    uint8_t has_sh1;      /* Non-zero if sh_rest is populated */
+    uint8_t _reserved[3]; /* Reserved zero bytes for 4-byte alignment */
+} SubWspAtlasGaussian;
+
+/* Configuration for AtlasLC (WSA1) encoding. Initialize via sub_wsp_atlas_options_default(). */
+typedef struct SubWspAtlasOptions {
+    uint32_t grid_resolution;       /* Coarse grid resolution G in [4, 64] (default 32) */
+    float    retention_ratio;       /* Target retention ratio in (0.0, 1.0] (default 0.5) */
+    uint32_t target_splats;         /* Explicit target splat count (0 = use retention_ratio) */
+    float    silhouette_weight;     /* Exterior boundary cell importance boost (default 2.0) */
+    uint32_t min_per_boundary_cell; /* Min splats per occupied boundary cell (default 1) */
+    int32_t  zstd_level;            /* Zstd compression level in [1, 19] (default 6) */
+    uint8_t  pos_bits;              /* Position quantization bits in [12, 16] (default 16) */
+    uint8_t  compact_rot;           /* Non-zero for compact 24-bit smallest-three rotations */
+    uint8_t  include_sh1;           /* Non-zero to emit degree-1 SH planes */
+    uint8_t  predictor;             /* SUB_WSP_ATLAS_PREDICTOR_* (default AUTO=255) */
+    uint8_t  plane_codec;           /* SUB_WSP_ATLAS_CODEC_* (default ZSTD=1) */
+    uint8_t  _reserved[3];          /* Reserved zero bytes for 4-byte alignment */
+} SubWspAtlasOptions;
+
+/* Parsed WSA1 container metadata returned by sub_wsp_atlas_info(). */
+typedef struct SubWspAtlasInfo {
+    uint8_t  version;                  /* Container version (1) */
+    uint8_t  flags;                    /* SUB_WSP_ATLAS_FLAG_* bitmask */
+    uint8_t  pos_bits;                 /* Position quantization bits (12..=16) */
+    uint8_t  plane_count;              /* Number of attribute planes in the table */
+    uint32_t splat_count;              /* Number of Gaussians stored in the atlas */
+    uint32_t atlas_width;              /* 2D atlas width W */
+    uint32_t atlas_height;             /* 2D atlas height H */
+    float    pos_min_m[3];             /* Bounding-box min (x, y, z) in metres */
+    float    pos_max_m[3];             /* Bounding-box max (x, y, z) in metres */
+    float    scale_log_min;            /* Minimum log-scale bound */
+    float    scale_log_max;            /* Maximum log-scale bound */
+    float    sh_min;                   /* Minimum SH coefficient bound */
+    float    sh_max;                   /* Maximum SH coefficient bound */
+    float    opacity_min;              /* Minimum logit opacity bound */
+    float    opacity_max;              /* Maximum logit opacity bound */
+    uint32_t header_crc32;             /* CRC-32C checksum over header bytes [0..68] */
+    uint32_t _reserved;                /* Reserved zero bytes for 8-byte alignment */
+    uint64_t uncompressed_plane_bytes; /* Sum of uncompressed plane byte lengths */
+    uint64_t compressed_plane_bytes;   /* Sum of compressed plane byte lengths */
+    uint64_t encoded_bytes;            /* Total WSA1 container byte length */
+} SubWspAtlasInfo;
+
+/*
+ * Library-owned WSA1 byte buffer populated by sub_wsp_atlas_encode().
+ * Must be released exactly once via sub_wsp_atlas_free().
+ */
+typedef struct SubWspAtlasBuffer {
+    uint8_t *data;      /* Pointer to WSA1 container bytes (or NULL) */
+    size_t   len;       /* Byte length of valid WSA1 payload */
+    size_t   _capacity; /* Internal allocator capacity; do not modify */
+} SubWspAtlasBuffer;
+
+/*
+ * Populate `*out_options` with default AtlasLC encoding options.
+ * Passing NULL is a safe no-op. Does not modify sub_wsp_last_error().
+ */
+void sub_wsp_atlas_options_default(SubWspAtlasOptions *out_options);
+
+/*
+ * Parse and validate a WSA1 container header and plane table without
+ * decompressing payloads.
+ *
+ * Preconditions: `data` must be readable for `len` bytes; `out_info` must be
+ * a valid writable pointer to SubWspAtlasInfo.
+ * Returns SUB_WSP_OK on success or a negative SUB_WSP_ERR_* code on error.
+ */
+int32_t sub_wsp_atlas_info(
+    const uint8_t *data,
+    size_t len,
+    SubWspAtlasInfo *out_info
+);
+
+/*
+ * Encode `count` 3DGS Gaussians into a WSA1 container stored in `*out_buf`.
+ *
+ * Preconditions:
+ * - `splats` must point to `count` (> 0) readable SubWspAtlasGaussian records.
+ * - `options` may be NULL to use default AtlasLC options.
+ * - `out_buf` must be a valid writable pointer to SubWspAtlasBuffer and must
+ *   not already hold an unfreed buffer.
+ *
+ * On success, `*out_buf` owns heap memory that must be freed via
+ * sub_wsp_atlas_free(out_buf). On error, `*out_buf` is zeroed.
+ * Returns SUB_WSP_OK on success or a negative SUB_WSP_ERR_* code on error.
+ */
+int32_t sub_wsp_atlas_encode(
+    const SubWspAtlasGaussian *splats,
+    size_t count,
+    const SubWspAtlasOptions *options,
+    SubWspAtlasBuffer *out_buf
+);
+
+/*
+ * Decode a WSA1 container into caller-provided `out_splats` (capacity
+ * `out_cap_count` Gaussians) using the default backend (libzstd when enabled,
+ * otherwise pure-Rust ruzstd / built-in rANS).
+ *
+ * If `out_count` is non-NULL, `*out_count` receives the exact splat count
+ * (even when SUB_WSP_ERR_BUFFER_TOO_SMALL is returned, allowing a size query
+ * via `out_splats = NULL, out_cap_count = 0, out_count = &needed`).
+ *
+ * Returns SUB_WSP_OK on success or a negative SUB_WSP_ERR_* code on error.
+ */
+int32_t sub_wsp_atlas_decode(
+    const uint8_t *data,
+    size_t len,
+    SubWspAtlasGaussian *out_splats,
+    size_t out_cap_count,
+    size_t *out_count
+);
+
+/*
+ * Decode a WSA1 container into caller-provided `out_splats` using the
+ * pure-Rust ruzstd backend (and built-in rANS for RANS_PLANES).
+ *
+ * Follows the same size-query and buffer rules as sub_wsp_atlas_decode().
+ * Returns SUB_WSP_ERR_UNSUPPORTED if built without ruzstd support.
+ */
+int32_t sub_wsp_atlas_decode_ruzstd(
+    const uint8_t *data,
+    size_t len,
+    SubWspAtlasGaussian *out_splats,
+    size_t out_cap_count,
+    size_t *out_count
+);
+
+/*
+ * Release a SubWspAtlasBuffer populated by sub_wsp_atlas_encode() and zero its
+ * fields. Passing NULL or a zeroed buffer is a safe no-op.
+ * Preserves sub_wsp_last_error().
+ */
+void sub_wsp_atlas_free(SubWspAtlasBuffer *buf);
+
 #ifdef __cplusplus
 }
 #endif

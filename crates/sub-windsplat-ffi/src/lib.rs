@@ -6,6 +6,15 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 
 #[cfg(feature = "ruzstd")]
+use sub_windsplat_core::atlas::decode_atlas_ruzstd;
+#[cfg(feature = "zstd")]
+use sub_windsplat_core::atlas::{decode_atlas, encode_atlas};
+use sub_windsplat_core::atlas::{
+    decode_atlas_no_zstd, encode_atlas_no_zstd, inspect_atlas, AtlasOptions, AtlasPredictor,
+    Gaussian3D, PlaneCodec, FLAG_COMPACT_ROT_8BIT, FLAG_HAS_SH1, FLAG_RANS_PLANES,
+    FLAG_ZSTD_PLANES,
+};
+#[cfg(feature = "ruzstd")]
 use sub_windsplat_core::RuzstdDecoder;
 #[cfg(feature = "zstd")]
 use sub_windsplat_core::ZstdCodec;
@@ -689,6 +698,670 @@ pub unsafe extern "C" fn sub_wsp_close(decoder: *mut SubWspDecoder) {
             unsafe {
                 drop(Box::from_raw(decoder));
             }
+        }
+    }));
+}
+
+// =========================================================================
+// Additive AtlasLC (WSA1) object-centric 3DGS FFI exports
+// =========================================================================
+
+/// `WSA1` header flag bit 0: degree-1 SH planes present.
+pub const SUB_WSP_ATLAS_FLAG_HAS_SH1: u8 = FLAG_HAS_SH1;
+/// `WSA1` header flag bit 1: compact 24-bit smallest-three rotation planes.
+pub const SUB_WSP_ATLAS_FLAG_COMPACT_ROT_8BIT: u8 = FLAG_COMPACT_ROT_8BIT;
+/// `WSA1` header flag bit 2: Zstandard plane payloads.
+pub const SUB_WSP_ATLAS_FLAG_ZSTD_PLANES: u8 = FLAG_ZSTD_PLANES;
+/// `WSA1` header flag bit 3: 4-state 12-bit rANS plane payloads.
+pub const SUB_WSP_ATLAS_FLAG_RANS_PLANES: u8 = FLAG_RANS_PLANES;
+
+/// Uncompressed 2D-predicted planes (`PlaneCodec::Raw`).
+pub const SUB_WSP_ATLAS_CODEC_RAW: u8 = 0;
+/// Single-frame Zstandard per plane (`PlaneCodec::Zstd`).
+pub const SUB_WSP_ATLAS_CODEC_ZSTD: u8 = 1;
+/// Pure-Rust 4-state 12-bit rANS per plane (`PlaneCodec::Rans`).
+pub const SUB_WSP_ATLAS_CODEC_RANS: u8 = 2;
+
+/// No spatial prediction (`AtlasPredictor::Raw`).
+pub const SUB_WSP_ATLAS_PREDICTOR_RAW: u8 = 0;
+/// Left-neighbor delta prediction (`AtlasPredictor::LeftDelta`).
+pub const SUB_WSP_ATLAS_PREDICTOR_LEFT_DELTA: u8 = 1;
+/// JPEG-LS median edge detector (`AtlasPredictor::Med2d`).
+pub const SUB_WSP_ATLAS_PREDICTOR_MED_2D: u8 = 2;
+/// PNG Paeth 2D predictor (`AtlasPredictor::Paeth2d`).
+pub const SUB_WSP_ATLAS_PREDICTOR_PAETH_2D: u8 = 3;
+/// Automatic predictor selection (`AtlasOptions.predictor = None`).
+pub const SUB_WSP_ATLAS_PREDICTOR_AUTO: u8 = 255;
+
+/// C99-compatible 3DGS record matching `SubWspAtlasGaussian` in `sub_windsplat.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SubWspAtlasGaussian {
+    pub pos: [f32; 3],
+    pub scale: [f32; 3],
+    pub rot: [f32; 4],
+    pub opacity: f32,
+    pub sh_dc: [f32; 3],
+    pub sh_rest: [f32; 9],
+    pub has_sh1: u8,
+    pub _reserved: [u8; 3],
+}
+
+impl From<&Gaussian3D> for SubWspAtlasGaussian {
+    fn from(g: &Gaussian3D) -> Self {
+        let (sh_rest, has_sh1) = match g.sh_rest {
+            Some(r) => (
+                [
+                    r[0][0], r[0][1], r[0][2], r[1][0], r[1][1], r[1][2], r[2][0], r[2][1],
+                    r[2][2],
+                ],
+                1u8,
+            ),
+            None => ([0.0; 9], 0u8),
+        };
+        Self {
+            pos: g.pos,
+            scale: g.scale,
+            rot: g.rot,
+            opacity: g.opacity,
+            sh_dc: g.sh_dc,
+            sh_rest,
+            has_sh1,
+            _reserved: [0; 3],
+        }
+    }
+}
+
+impl From<&SubWspAtlasGaussian> for Gaussian3D {
+    fn from(c: &SubWspAtlasGaussian) -> Self {
+        let sh_rest = if c.has_sh1 != 0 {
+            Some([
+                [c.sh_rest[0], c.sh_rest[1], c.sh_rest[2]],
+                [c.sh_rest[3], c.sh_rest[4], c.sh_rest[5]],
+                [c.sh_rest[6], c.sh_rest[7], c.sh_rest[8]],
+            ])
+        } else {
+            None
+        };
+        Self {
+            pos: c.pos,
+            scale: c.scale,
+            rot: c.rot,
+            opacity: c.opacity,
+            sh_dc: c.sh_dc,
+            sh_rest,
+        }
+    }
+}
+
+/// C99-compatible AtlasLC encode options matching `SubWspAtlasOptions` in `sub_windsplat.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SubWspAtlasOptions {
+    pub grid_resolution: u32,
+    pub retention_ratio: f32,
+    pub target_splats: u32,
+    pub silhouette_weight: f32,
+    pub min_per_boundary_cell: u32,
+    pub zstd_level: i32,
+    pub pos_bits: u8,
+    pub compact_rot: u8,
+    pub include_sh1: u8,
+    pub predictor: u8,
+    pub plane_codec: u8,
+    pub _reserved: [u8; 3],
+}
+
+impl Default for SubWspAtlasOptions {
+    fn default() -> Self {
+        let d = AtlasOptions::default();
+        Self {
+            grid_resolution: d.grid_resolution,
+            retention_ratio: d.retention_ratio,
+            target_splats: d.target_splats.unwrap_or(0),
+            silhouette_weight: d.silhouette_weight,
+            min_per_boundary_cell: d.min_per_boundary_cell,
+            zstd_level: d.zstd_level,
+            pos_bits: d.pos_bits,
+            compact_rot: u8::from(d.compact_rot),
+            include_sh1: u8::from(d.include_sh1),
+            predictor: SUB_WSP_ATLAS_PREDICTOR_AUTO,
+            plane_codec: SUB_WSP_ATLAS_CODEC_ZSTD,
+            _reserved: [0; 3],
+        }
+    }
+}
+
+impl TryFrom<&SubWspAtlasOptions> for AtlasOptions {
+    type Error = &'static str;
+
+    fn try_from(c: &SubWspAtlasOptions) -> Result<Self, Self::Error> {
+        let predictor = match c.predictor {
+            SUB_WSP_ATLAS_PREDICTOR_AUTO => None,
+            SUB_WSP_ATLAS_PREDICTOR_RAW => Some(AtlasPredictor::Raw),
+            SUB_WSP_ATLAS_PREDICTOR_LEFT_DELTA => Some(AtlasPredictor::LeftDelta),
+            SUB_WSP_ATLAS_PREDICTOR_MED_2D => Some(AtlasPredictor::Med2d),
+            SUB_WSP_ATLAS_PREDICTOR_PAETH_2D => Some(AtlasPredictor::Paeth2d),
+            _ => return Err("invalid atlas predictor value"),
+        };
+        let plane_codec = match c.plane_codec {
+            SUB_WSP_ATLAS_CODEC_RAW => PlaneCodec::Raw,
+            SUB_WSP_ATLAS_CODEC_ZSTD => PlaneCodec::Zstd,
+            SUB_WSP_ATLAS_CODEC_RANS => PlaneCodec::Rans,
+            _ => return Err("invalid atlas plane_codec value"),
+        };
+        Ok(Self {
+            grid_resolution: c.grid_resolution,
+            retention_ratio: c.retention_ratio,
+            target_splats: if c.target_splats == 0 {
+                None
+            } else {
+                Some(c.target_splats)
+            },
+            silhouette_weight: c.silhouette_weight,
+            min_per_boundary_cell: c.min_per_boundary_cell,
+            pos_bits: c.pos_bits,
+            compact_rot: c.compact_rot != 0,
+            include_sh1: c.include_sh1 != 0,
+            predictor,
+            plane_codec,
+            zstd_level: c.zstd_level,
+        })
+    }
+}
+
+/// Parsed `WSA1` container metadata matching `SubWspAtlasInfo` in `sub_windsplat.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SubWspAtlasInfo {
+    pub version: u8,
+    pub flags: u8,
+    pub pos_bits: u8,
+    pub plane_count: u8,
+    pub splat_count: u32,
+    pub atlas_width: u32,
+    pub atlas_height: u32,
+    pub pos_min_m: [f32; 3],
+    pub pos_max_m: [f32; 3],
+    pub scale_log_min: f32,
+    pub scale_log_max: f32,
+    pub sh_min: f32,
+    pub sh_max: f32,
+    pub opacity_min: f32,
+    pub opacity_max: f32,
+    pub header_crc32: u32,
+    pub _reserved: u32,
+    pub uncompressed_plane_bytes: u64,
+    pub compressed_plane_bytes: u64,
+    pub encoded_bytes: u64,
+}
+
+/// Library-owned `WSA1` byte buffer matching `SubWspAtlasBuffer` in `sub_windsplat.h`.
+#[repr(C)]
+#[derive(Debug)]
+pub struct SubWspAtlasBuffer {
+    pub data: *mut u8,
+    pub len: usize,
+    pub _capacity: usize,
+}
+
+impl Default for SubWspAtlasBuffer {
+    fn default() -> Self {
+        Self {
+            data: ptr::null_mut(),
+            len: 0,
+            _capacity: 0,
+        }
+    }
+}
+
+/// Populate `*out_options` with default AtlasLC encoding options.
+/// Passing NULL is a safe no-op. Preserves `sub_wsp_last_error()`.
+///
+/// # Safety
+/// If `out_options` is non-null, it must be properly aligned and writable for `SubWspAtlasOptions`.
+#[no_mangle]
+pub unsafe extern "C" fn sub_wsp_atlas_options_default(out_options: *mut SubWspAtlasOptions) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !out_options.is_null() {
+            // SAFETY: Caller guarantees `out_options` is aligned and writable.
+            unsafe {
+                out_options.write(SubWspAtlasOptions::default());
+            }
+        }
+    }));
+}
+
+/// Parse and validate a `WSA1` container header and plane table without decompressing payloads.
+///
+/// # Safety
+/// - If `data` is non-null, it must point to at least `len` readable bytes.
+/// - If `out_info` is non-null, it must be properly aligned and writable for `SubWspAtlasInfo`.
+#[no_mangle]
+pub unsafe extern "C" fn sub_wsp_atlas_info(
+    data: *const u8,
+    len: usize,
+    out_info: *mut SubWspAtlasInfo,
+) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
+        if data.is_null() || out_info.is_null() {
+            set_last_error("null pointer passed to sub_wsp_atlas_info");
+            return SUB_WSP_ERR_NULL_POINTER;
+        }
+        if len == 0 || len > isize::MAX as usize {
+            set_last_error("invalid WSA1 buffer length");
+            return SUB_WSP_ERR_INVALID_ARG;
+        }
+        // SAFETY: `data` is non-null and readable for `len` bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+        match inspect_atlas(bytes) {
+            Ok(info) => {
+                let h = info.header;
+                let c_info = SubWspAtlasInfo {
+                    version: h.version,
+                    flags: h.flags,
+                    pos_bits: h.pos_bits,
+                    plane_count: info.planes.len() as u8,
+                    splat_count: h.splat_count,
+                    atlas_width: h.atlas_width,
+                    atlas_height: h.atlas_height,
+                    pos_min_m: h.pos_min_m,
+                    pos_max_m: h.pos_max_m,
+                    scale_log_min: h.scale_log_min,
+                    scale_log_max: h.scale_log_max,
+                    sh_min: h.sh_min,
+                    sh_max: h.sh_max,
+                    opacity_min: h.opacity_min,
+                    opacity_max: h.opacity_max,
+                    header_crc32: h.header_crc32,
+                    _reserved: 0,
+                    uncompressed_plane_bytes: info.total_uncompressed_plane_bytes as u64,
+                    compressed_plane_bytes: info.total_compressed_plane_bytes as u64,
+                    encoded_bytes: info.encoded_bytes as u64,
+                };
+                // SAFETY: `out_info` is non-null, aligned, and writable.
+                unsafe {
+                    out_info.write(c_info);
+                }
+                SUB_WSP_OK
+            }
+            Err(e) => {
+                set_last_error(e.to_string());
+                SUB_WSP_ERR_CODEC
+            }
+        }
+    }));
+
+    match res {
+        Ok(code) => code,
+        Err(payload) => {
+            record_panic(payload);
+            SUB_WSP_ERR_PANIC
+        }
+    }
+}
+
+/// Encode `count` 3DGS Gaussians into a `WSA1` container stored in `*out_buf`.
+///
+/// # Safety
+/// - `splats` must point to `count` readable `SubWspAtlasGaussian` elements.
+/// - `options` may be NULL or point to a valid `SubWspAtlasOptions`.
+/// - `out_buf` must be aligned and writable for `SubWspAtlasBuffer`.
+#[no_mangle]
+pub unsafe extern "C" fn sub_wsp_atlas_encode(
+    splats: *const SubWspAtlasGaussian,
+    count: usize,
+    options: *const SubWspAtlasOptions,
+    out_buf: *mut SubWspAtlasBuffer,
+) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        clear_last_error();
+        if splats.is_null() || out_buf.is_null() {
+            set_last_error("null pointer passed to sub_wsp_atlas_encode");
+            return SUB_WSP_ERR_NULL_POINTER;
+        }
+        if count == 0 {
+            set_last_error("empty splat array passed to sub_wsp_atlas_encode");
+            return SUB_WSP_ERR_INVALID_ARG;
+        }
+        let Some(input_bytes) = count.checked_mul(std::mem::size_of::<SubWspAtlasGaussian>())
+        else {
+            set_last_error("splat count overflows byte length");
+            return SUB_WSP_ERR_INVALID_ARG;
+        };
+        if input_bytes > isize::MAX as usize {
+            set_last_error("splat array exceeds addressable range");
+            return SUB_WSP_ERR_INVALID_ARG;
+        }
+        if (splats as usize).checked_add(input_bytes).is_none()
+            || (out_buf as usize)
+                .checked_add(std::mem::size_of::<SubWspAtlasBuffer>())
+                .is_none()
+        {
+            set_last_error("buffer range overflows address space");
+            return SUB_WSP_ERR_INVALID_ARG;
+        }
+        if ranges_overlap(
+            splats as usize,
+            input_bytes,
+            out_buf as usize,
+            std::mem::size_of::<SubWspAtlasBuffer>(),
+        ) {
+            set_last_error("splats and out_buf must not overlap");
+            return SUB_WSP_ERR_INVALID_ARG;
+        }
+        if !options.is_null()
+            && ranges_overlap(
+                options as usize,
+                std::mem::size_of::<SubWspAtlasOptions>(),
+                out_buf as usize,
+                std::mem::size_of::<SubWspAtlasBuffer>(),
+            )
+        {
+            set_last_error("options and out_buf must not overlap");
+            return SUB_WSP_ERR_INVALID_ARG;
+        }
+
+        // SAFETY: `out_buf` is non-null, aligned, writable, and disjoint from `splats` and `options`.
+        unsafe {
+            out_buf.write(SubWspAtlasBuffer::default());
+        }
+
+        let opts = if options.is_null() {
+            AtlasOptions::default()
+        } else {
+            // SAFETY: `options` is non-null and readable for `SubWspAtlasOptions`.
+            let c_opts = unsafe { &*options };
+            match AtlasOptions::try_from(c_opts) {
+                Ok(o) => o,
+                Err(msg) => {
+                    set_last_error(msg);
+                    return SUB_WSP_ERR_INVALID_ARG;
+                }
+            }
+        };
+
+        // SAFETY: `splats` is non-null and readable for `count` elements.
+        let c_slice = unsafe { std::slice::from_raw_parts(splats, count) };
+        let rust_splats: Vec<Gaussian3D> = c_slice.iter().map(Gaussian3D::from).collect();
+
+        let encoded_res = match opts.plane_codec {
+            PlaneCodec::Zstd => {
+                #[cfg(feature = "zstd")]
+                {
+                    encode_atlas(&rust_splats, &opts)
+                }
+                #[cfg(not(feature = "zstd"))]
+                {
+                    set_last_error("zstd encoder backend not enabled at compile time");
+                    return SUB_WSP_ERR_UNSUPPORTED;
+                }
+            }
+            PlaneCodec::Rans | PlaneCodec::Raw => encode_atlas_no_zstd(&rust_splats, &opts),
+        };
+
+        match encoded_res {
+            Ok((mut bytes, _info)) => {
+                bytes.shrink_to_fit();
+                let ptr = bytes.as_mut_ptr();
+                let len = bytes.len();
+                let cap = bytes.capacity();
+                std::mem::forget(bytes);
+                // SAFETY: `out_buf` is non-null, aligned, and disjoint from `splats`.
+                unsafe {
+                    out_buf.write(SubWspAtlasBuffer {
+                        data: ptr,
+                        len,
+                        _capacity: cap,
+                    });
+                }
+                SUB_WSP_OK
+            }
+            Err(e) => {
+                set_last_error(e.to_string());
+                SUB_WSP_ERR_CODEC
+            }
+        }
+    }));
+
+    match res {
+        Ok(code) => code,
+        Err(payload) => {
+            record_panic(payload);
+            SUB_WSP_ERR_PANIC
+        }
+    }
+}
+
+unsafe fn atlas_decode_impl(
+    data: *const u8,
+    len: usize,
+    out_splats: *mut SubWspAtlasGaussian,
+    out_cap_count: usize,
+    out_count: *mut usize,
+    force_ruzstd: bool,
+) -> i32 {
+    clear_last_error();
+    if data.is_null() {
+        set_last_error("null data pointer passed to sub_wsp_atlas_decode");
+        return SUB_WSP_ERR_NULL_POINTER;
+    }
+    if len == 0 || len > isize::MAX as usize {
+        set_last_error("invalid WSA1 buffer length");
+        return SUB_WSP_ERR_INVALID_ARG;
+    }
+    if out_splats.is_null() && out_cap_count > 0 {
+        set_last_error("null output buffer with non-zero capacity");
+        return SUB_WSP_ERR_NULL_POINTER;
+    }
+    let Some(out_cap_bytes) =
+        out_cap_count.checked_mul(std::mem::size_of::<SubWspAtlasGaussian>())
+    else {
+        set_last_error("output buffer capacity overflows byte length");
+        return SUB_WSP_ERR_INVALID_ARG;
+    };
+    if out_cap_bytes > isize::MAX as usize {
+        set_last_error("output buffer capacity exceeds addressable range");
+        return SUB_WSP_ERR_INVALID_ARG;
+    }
+    if !out_splats.is_null() && (out_splats as usize).checked_add(out_cap_bytes).is_none() {
+        set_last_error("output buffer range overflows address space");
+        return SUB_WSP_ERR_INVALID_ARG;
+    }
+    if !out_splats.is_null()
+        && !out_count.is_null()
+        && ranges_overlap(
+            out_splats as usize,
+            out_cap_bytes,
+            out_count as usize,
+            std::mem::size_of::<usize>(),
+        )
+    {
+        set_last_error("out_splats and out_count must not overlap");
+        return SUB_WSP_ERR_INVALID_ARG;
+    }
+    if !out_splats.is_null()
+        && ranges_overlap(data as usize, len, out_splats as usize, out_cap_bytes)
+    {
+        set_last_error("input data and out_splats must not overlap");
+        return SUB_WSP_ERR_INVALID_ARG;
+    }
+    if !out_count.is_null()
+        && ranges_overlap(
+            data as usize,
+            len,
+            out_count as usize,
+            std::mem::size_of::<usize>(),
+        )
+    {
+        set_last_error("input data and out_count must not overlap");
+        return SUB_WSP_ERR_INVALID_ARG;
+    }
+
+    if force_ruzstd {
+        #[cfg(not(feature = "ruzstd"))]
+        {
+            set_last_error("ruzstd backend not enabled at compile time");
+            return SUB_WSP_ERR_UNSUPPORTED;
+        }
+    }
+
+    // SAFETY: `data` is non-null and readable for `len` bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+
+    let info = match inspect_atlas(bytes) {
+        Ok(i) => i,
+        Err(e) => {
+            set_last_error(e.to_string());
+            return SUB_WSP_ERR_CODEC;
+        }
+    };
+    let expected = info.header.splat_count as usize;
+    if !out_count.is_null() {
+        // SAFETY: `out_count` is non-null, aligned, and disjoint from `data` and `out_splats`.
+        unsafe {
+            out_count.write(expected);
+        }
+    }
+    if out_splats.is_null() || out_cap_count < expected {
+        set_last_error(format!(
+            "output buffer too small: need {expected} splats, got {out_cap_count}"
+        ));
+        return SUB_WSP_ERR_BUFFER_TOO_SMALL;
+    }
+
+    let decoded_res = if force_ruzstd {
+        #[cfg(feature = "ruzstd")]
+        {
+            decode_atlas_ruzstd(bytes)
+        }
+        #[cfg(not(feature = "ruzstd"))]
+        {
+            unreachable!()
+        }
+    } else {
+        match info.header.plane_codec() {
+            PlaneCodec::Zstd => {
+                #[cfg(feature = "zstd")]
+                {
+                    decode_atlas(bytes)
+                }
+                #[cfg(all(not(feature = "zstd"), feature = "ruzstd"))]
+                {
+                    decode_atlas_ruzstd(bytes)
+                }
+                #[cfg(all(not(feature = "zstd"), not(feature = "ruzstd")))]
+                {
+                    set_last_error("no Zstd decoder backend enabled at compile time");
+                    return SUB_WSP_ERR_UNSUPPORTED;
+                }
+            }
+            PlaneCodec::Rans | PlaneCodec::Raw => decode_atlas_no_zstd(bytes),
+        }
+    };
+
+    match decoded_res {
+        Ok(decoded) => {
+            if !out_count.is_null() {
+                // SAFETY: `out_count` is non-null, aligned, and disjoint.
+                unsafe {
+                    out_count.write(decoded.splats.len());
+                }
+            }
+            if out_cap_count < decoded.splats.len() {
+                set_last_error(format!(
+                    "output buffer too small: need {} splats, got {out_cap_count}",
+                    decoded.splats.len()
+                ));
+                return SUB_WSP_ERR_BUFFER_TOO_SMALL;
+            }
+            for (i, g) in decoded.splats.iter().enumerate() {
+                // SAFETY: `out_splats` has capacity for at least `decoded.splats.len()` elements.
+                unsafe {
+                    out_splats.add(i).write(SubWspAtlasGaussian::from(g));
+                }
+            }
+            SUB_WSP_OK
+        }
+        Err(e) => {
+            set_last_error(e.to_string());
+            SUB_WSP_ERR_CODEC
+        }
+    }
+}
+
+/// Decode a `WSA1` container into caller-supplied `out_splats` using the default backend.
+///
+/// # Safety
+/// - `data` must point to `len` readable bytes.
+/// - If `out_splats` is non-null, it must be aligned and writable for `out_cap_count` elements.
+/// - If `out_count` is non-null, it must be aligned and writable for `usize` and disjoint from `data` and `out_splats`.
+#[no_mangle]
+pub unsafe extern "C" fn sub_wsp_atlas_decode(
+    data: *const u8,
+    len: usize,
+    out_splats: *mut SubWspAtlasGaussian,
+    out_cap_count: usize,
+    out_count: *mut usize,
+) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| unsafe {
+        atlas_decode_impl(data, len, out_splats, out_cap_count, out_count, false)
+    }));
+    match res {
+        Ok(code) => code,
+        Err(payload) => {
+            record_panic(payload);
+            SUB_WSP_ERR_PANIC
+        }
+    }
+}
+
+/// Decode a `WSA1` container into caller-supplied `out_splats` using pure-Rust `ruzstd`.
+///
+/// # Safety
+/// Same preconditions as [`sub_wsp_atlas_decode`].
+#[no_mangle]
+pub unsafe extern "C" fn sub_wsp_atlas_decode_ruzstd(
+    data: *const u8,
+    len: usize,
+    out_splats: *mut SubWspAtlasGaussian,
+    out_cap_count: usize,
+    out_count: *mut usize,
+) -> i32 {
+    let res = catch_unwind(AssertUnwindSafe(|| unsafe {
+        atlas_decode_impl(data, len, out_splats, out_cap_count, out_count, true)
+    }));
+    match res {
+        Ok(code) => code,
+        Err(payload) => {
+            record_panic(payload);
+            SUB_WSP_ERR_PANIC
+        }
+    }
+}
+
+/// Release a `SubWspAtlasBuffer` returned by `sub_wsp_atlas_encode()` and zero its fields.
+/// Passing NULL or a zeroed buffer is a safe no-op. Preserves `sub_wsp_last_error()`.
+///
+/// # Safety
+/// If `buf` is non-null and `buf.data` is non-null, `buf` must have been populated by
+/// `sub_wsp_atlas_encode()` and not already freed.
+#[no_mangle]
+pub unsafe extern "C" fn sub_wsp_atlas_free(buf: *mut SubWspAtlasBuffer) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if !buf.is_null() {
+            // SAFETY: `buf` is non-null and owned by caller.
+            let b = unsafe { &mut *buf };
+            if !b.data.is_null() {
+                // SAFETY: `data`/`len`/`_capacity` came from `Vec` via `sub_wsp_atlas_encode`.
+                unsafe {
+                    drop(Vec::from_raw_parts(b.data, b.len, b._capacity));
+                }
+            }
+            b.data = ptr::null_mut();
+            b.len = 0;
+            b._capacity = 0;
         }
     }));
 }

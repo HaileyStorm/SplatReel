@@ -45,6 +45,109 @@ static uint8_t *read_file(const char *path, size_t *out_len) {
     return buf;
 }
 
+static int smoke_atlas_ffi(void) {
+    /* Null safety checks. */
+    sub_wsp_atlas_free(NULL);
+    sub_wsp_atlas_options_default(NULL);
+
+    SubWspAtlasInfo ainfo;
+    if (sub_wsp_atlas_info(NULL, 72, &ainfo) != SUB_WSP_ERR_NULL_POINTER) {
+        fprintf(stderr, "expected SUB_WSP_ERR_NULL_POINTER from sub_wsp_atlas_info(NULL, ...)\n");
+        return 1;
+    }
+    const uint8_t bad_wsa[72] = {0};
+    if (sub_wsp_atlas_info(bad_wsa, sizeof(bad_wsa), &ainfo) != SUB_WSP_ERR_CODEC) {
+        fprintf(stderr, "expected SUB_WSP_ERR_CODEC for invalid WSA1 buffer\n");
+        return 1;
+    }
+
+    /* Build 64 deterministic asymmetric 3DGS records and round-trip via C99 FFI. */
+    SubWspAtlasGaussian input[64];
+    memset(input, 0, sizeof(input));
+    for (size_t i = 0; i < 64; ++i) {
+        float t = (float)i / 63.0f;
+        input[i].pos[0] = (t - 0.5f) * 3.0f + (float)((i % 3) == 0 ? 0.4f : -0.2f);
+        input[i].pos[1] = (float)((int)(i % 8) - 4) * 0.35f;
+        input[i].pos[2] = (float)((int)(i / 8) - 4) * 0.45f;
+        input[i].scale[0] = -3.4f + 0.3f * t;
+        input[i].scale[1] = -3.8f + 0.2f * t;
+        input[i].scale[2] = -2.9f - 0.2f * t;
+        input[i].rot[0] = 0.9238795f;
+        input[i].rot[1] = (i % 3 == 0) ? 0.3826834f : 0.0f;
+        input[i].rot[2] = (i % 3 == 1) ? 0.3826834f : 0.0f;
+        input[i].rot[3] = (i % 3 == 2) ? 0.3826834f : 0.0f;
+        input[i].opacity = 0.5f + 2.0f * t;
+        input[i].sh_dc[0] = 0.2f + 0.6f * t;
+        input[i].sh_dc[1] = 0.6f - 0.2f * t;
+        input[i].sh_dc[2] = 0.3f + 0.3f * t;
+        input[i].has_sh1 = 0;
+    }
+
+    SubWspAtlasOptions opts;
+    sub_wsp_atlas_options_default(&opts);
+    opts.retention_ratio = 1.0f;
+    opts.plane_codec = SUB_WSP_ATLAS_CODEC_ZSTD;
+
+    SubWspAtlasBuffer buf;
+    memset(&buf, 0, sizeof(buf));
+    if (sub_wsp_atlas_encode(input, 64, &opts, &buf) != SUB_WSP_OK || !buf.data || buf.len <= 72) {
+        fprintf(stderr, "sub_wsp_atlas_encode failed: %s\n", sub_wsp_last_error());
+        sub_wsp_atlas_free(&buf);
+        return 1;
+    }
+
+    if (sub_wsp_atlas_info(buf.data, buf.len, &ainfo) != SUB_WSP_OK) {
+        fprintf(stderr, "sub_wsp_atlas_info failed: %s\n", sub_wsp_last_error());
+        sub_wsp_atlas_free(&buf);
+        return 1;
+    }
+    if (ainfo.version != 1 || ainfo.splat_count != 64 || ainfo.pos_bits != 16 ||
+        (ainfo.flags & SUB_WSP_ATLAS_FLAG_ZSTD_PLANES) == 0) {
+        fprintf(stderr, "unexpected WSA1 info: ver=%u splats=%u bits=%u flags=%u\n",
+                ainfo.version, ainfo.splat_count, ainfo.pos_bits, ainfo.flags);
+        sub_wsp_atlas_free(&buf);
+        return 1;
+    }
+
+    size_t needed = 0;
+    if (sub_wsp_atlas_decode(buf.data, buf.len, NULL, 0, &needed) != SUB_WSP_ERR_BUFFER_TOO_SMALL ||
+        needed != 64) {
+        fprintf(stderr, "sub_wsp_atlas_decode size query failed (needed=%zu)\n", needed);
+        sub_wsp_atlas_free(&buf);
+        return 1;
+    }
+
+    SubWspAtlasGaussian out_z[64];
+    SubWspAtlasGaussian out_r[64];
+    size_t got_z = 0;
+    size_t got_r = 0;
+    if (sub_wsp_atlas_decode(buf.data, buf.len, out_z, 64, &got_z) != SUB_WSP_OK || got_z != 64) {
+        fprintf(stderr, "sub_wsp_atlas_decode failed: %s\n", sub_wsp_last_error());
+        sub_wsp_atlas_free(&buf);
+        return 1;
+    }
+    if (sub_wsp_atlas_decode_ruzstd(buf.data, buf.len, out_r, 64, &got_r) != SUB_WSP_OK ||
+        got_r != 64) {
+        fprintf(stderr, "sub_wsp_atlas_decode_ruzstd failed: %s\n", sub_wsp_last_error());
+        sub_wsp_atlas_free(&buf);
+        return 1;
+    }
+    if (memcmp(out_z, out_r, sizeof(out_z)) != 0) {
+        fprintf(stderr, "atlas zstd vs ruzstd decode mismatch\n");
+        sub_wsp_atlas_free(&buf);
+        return 1;
+    }
+
+    printf("atlas: WSA1 splats=%u grid=%ux%u encoded=%zu B (zstd+ruzstd parity OK)\n",
+           ainfo.splat_count, ainfo.atlas_width, ainfo.atlas_height, buf.len);
+    sub_wsp_atlas_free(&buf);
+    if (buf.data != NULL || buf.len != 0) {
+        fprintf(stderr, "sub_wsp_atlas_free did not zero buffer\n");
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *ver = sub_wsp_version();
     if (!ver || strcmp(ver, SUB_WSP_VERSION_STRING) != 0) {
@@ -76,6 +179,10 @@ int main(int argc, char **argv) {
     SubWspStreamInfo info;
     if (sub_wsp_info(NULL, &info) != SUB_WSP_ERR_NULL_POINTER) {
         fprintf(stderr, "expected SUB_WSP_ERR_NULL_POINTER from sub_wsp_info(NULL, ...)\n");
+        return 1;
+    }
+
+    if (smoke_atlas_ffi() != 0) {
         return 1;
     }
 

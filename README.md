@@ -17,6 +17,7 @@
 
 - **5×–8× lossless compression:** shrinks animated Gaussian splat sequences (`39.04 MB → 7.81 MB` on `showa.wsp`, `77.56 MB → 9.70 MB` on `koi.wsp`, `30.22 MB → 6.12 MB` on `registered.wsp`) and guarantees byte-for-byte reconstruction in painter order.
 - **2-read random seek:** jumps directly to any frame by reading at most one keyframe and one delta. Held poses cost one packet regardless of duration.
+- **Training-free AtlasLC 3DGS compression (`WSA1`):** additive object-centric 3D Gaussian Splatting mode based on AtlasLC (`arxiv:2607.26525`, 2026) that shrinks static 3DGS object assets by `~25×–35×` (`~23.6 MB → <= 0.75 MB` on 100k-Gaussian assets) using silhouette-preserving coarse-cell local-competition pruning, deterministic `O(N log N)` spherical 2D rank ordering, and collision-free 2D attribute atlas packing.
 - **Complete workspace:** includes the `#![no_std]` + `alloc` core (`sub-windsplat-core`, runs on bare-metal `x86_64-unknown-none` and `wasm32-unknown-unknown` with zero C code via `ruzstd`). It also ships a fast CLI (`sub-windsplat` / `wsp`), panic-safe C99 FFI (`libsub_windsplat.so` + `pkg-config`), portable baseline WGSL GPU compute (`sub-windsplat-wgpu`), WebAssembly (`sub-windsplat-wasm`), and Debian `.deb` packages.
 
 **Scope:** lossless compression starts at fitted 16-byte or 32-byte splat records. Fitting raw RGB video to splats is an upstream pre-step.
@@ -97,11 +98,11 @@ Every gain keeps 100% SHA-256 bit-exactness with zero format changes:
 
 | Crate | Purpose |
 |---|---|
-| **`sub-windsplat-core`** | `#![no_std]` + `alloc` `WSP2`–`WSP6` codec (`ZstdCodec`, pure-Rust `RuzstdDecoder`, `ComputeInput`, deterministic `parallel::*`). |
-| **`sub-windsplat-cli`** (`wsp` / `sub-windsplat`) | CLI (`pack`, `track`, `tree`, `accelerate`, `info`, `verify`, `bench`, `extract`, `unpack`, `compare`). |
-| **`sub-windsplat-ffi`** (`libsub_windsplat`) | Panic-safe C99 FFI (`cdylib`/`staticlib`/`rlib`), `include/sub_windsplat.h`, `SONAME` `.so.0`, `sub-windsplat.pc`. |
-| **`sub-windsplat-wgpu`** | Portable baseline WGSL GPU compute reconstructor (`WgpuRingReconstructor`, `WgpuReconstructor`, `AnchorToken`, `SlotOutput`). |
-| **`sub-windsplat-wasm`** | Pure-Rust WebAssembly (`wasm-bindgen`) decoder (`#![forbid(unsafe_code)]`, zero C dependencies). |
+| **`sub-windsplat-core`** | `#![no_std]` + `alloc` `WSP2`–`WSP6` codec and `atlas` (`WSA1`) module (`ZstdCodec`, pure-Rust `RuzstdDecoder`, `ComputeInput`, deterministic `parallel::*`). |
+| **`sub-windsplat-cli`** (`wsp` / `sub-windsplat`) | CLI (`pack`, `track`, `tree`, `accelerate`, `info`, `verify`, `bench`, `extract`, `unpack`, `compare`, plus `atlas-pack`, `atlas-unpack`, `atlas-info`, `atlas-verify`, `atlas-bench`). |
+| **`sub-windsplat-ffi`** (`libsub_windsplat`) | Panic-safe C99 FFI (`cdylib`/`staticlib`/`rlib`) for `WSP` and `WSA1`, `include/sub_windsplat.h`, `SONAME` `.so.0`, `sub-windsplat.pc`. |
+| **`sub-windsplat-wgpu`** | Portable baseline WGSL GPU compute reconstructor (`WgpuRingReconstructor`, `WgpuReconstructor`, `AtlasReconstructor`, `AnchorToken`, `SlotOutput`). |
+| **`sub-windsplat-wasm`** | Pure-Rust WebAssembly (`wasm-bindgen`) decoder (`WspDecoder`, `AtlasDecoder`, `#![forbid(unsafe_code)]`, zero C dependencies). |
 
 | `sub-windsplat-core` profile | Cargo flags | Verified targets / notes |
 |---|---|---|
@@ -175,6 +176,30 @@ await init();
 const dec = new WspDecoder(new Uint8Array(await (await fetch("showa.wsp")).arrayBuffer()));
 const frame0 = dec.decode(0); // Uint8Array of packed 16-byte splats
 ```
+
+### AtlasLC Object-Centric 3DGS Mode (`WSA1`)
+
+SubWindSplat includes a strictly **training-free, source-free** object-centric 3D Gaussian Splatting (3DGS) atlas mode (`sub_windsplat_core::atlas`, container magic `WSA1`) based on **AtlasLC** (`arxiv:2607.26525`, 2026). All existing lossless `WSP2`–`WSP6` streams, APIs, and bit-exact SHA-256 parity remain untouched.
+
+1. **Stage 1 — Coarse-cell local-competition pruning:** voxelizes metric object space into a `G × G × G` grid (default `G = 32`), boosts exterior silhouette cells (`< 6` occupied 6-neighbors), retains at least `min_per_boundary_cell` splats per occupied boundary cell, and allocates remaining budget deterministically via water-filling (`>= 95%` exterior silhouette retention at `50%` splat budget).
+2. **Stage 2 — Spherical conditional 2D rank ordering:** maps centered Gaussian means `(x, y, z)` to `(phi, theta, r)` and sorts latitudinal bands by azimuth into a collision-free `W × H` 1-to-1 bijection in `O(N log N)` time (`<= 80 ms` map prep on 100k splats).
+3. **Stage 3 — 2D attribute atlas packing (`WSA1`):** packs quantized positions (`12..=16` bits, `~0.1 mm` precision on a `5 m` asset), 8-bit log-scales, smallest-three canonical (`w >= 0`, `det(R) = +1`) quaternions (32-bit or compact 24-bit), 8-bit opacity, SH DC, and optional SH1 planes with 2D spatial prediction (`RAW`, `LEFT_DELTA`, `MED_2D`, `PAETH_2D`) and Zstd (`zstd`/`ruzstd`) or `#![no_std]` 4-state rANS compression inside a 72-byte little-endian CRC-32C container.
+
+```bash
+# Pack a 3DGS .ply asset (or a deterministic synthetic object cloud) to WSA1
+./target/release/sub-windsplat atlas-pack asset.ply asset.wsa --retention 0.5 --level 6
+./target/release/sub-windsplat atlas-pack --synthetic 100000 canopy.wsa
+./target/release/sub-windsplat atlas-info --planes canopy.wsa
+./target/release/sub-windsplat atlas-verify canopy.wsa
+./target/release/sub-windsplat atlas-unpack canopy.wsa restored.ply
+
+# Run the 100,000-Gaussian AtlasLC benchmark & gate check
+./target/release/sub-windsplat atlas-bench --assert-gates
+```
+
+- **C99 FFI (`sub_windsplat.h`, unchanged `SONAME libsub_windsplat.so.0`):** `sub_wsp_atlas_options_default()`, `sub_wsp_atlas_encode()`, `sub_wsp_atlas_info()`, `sub_wsp_atlas_decode()`, `sub_wsp_atlas_decode_ruzstd()`, and `sub_wsp_atlas_free()`.
+- **WebAssembly (`sub-windsplat-wasm`):** `AtlasDecoder` (pure-Rust `ruzstd`/`rANS`, zero `unsafe`) returning packed `Uint32Array` (`4 × splat_count` words) or flat `Float32Array` attributes.
+- **WGPU (`sub-windsplat-wgpu`):** `AtlasReconstructor` + `atlas_unpack.wgsl` (`naga::Capabilities::empty()`) unpacking decoded quantized 2D atlas planes directly into GPU `array<vec4<u32>>` storage buffers.
 
 ### Debian Packages
 
