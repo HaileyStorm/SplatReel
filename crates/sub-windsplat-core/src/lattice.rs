@@ -894,13 +894,13 @@ pub(crate) struct SiteIntra {
 
 /// Block motion search and quarter-bit residual gain scorer using flat CSR tile bins.
 pub struct Search<'a> {
-    pub f: &'a [Site],
-    pub ref_frame: &'a [Site],
-    pub ref_lookup: &'a Lookup,
-    pub l: &'a Layout,
-    pub field: Field,
-    pub offsets: Vec<u32>,
-    pub indices: Vec<u32>,
+    pub(crate) f: &'a [Site],
+    pub(crate) ref_frame: &'a [Site],
+    pub(crate) ref_lookup: &'a Lookup,
+    pub(crate) l: &'a Layout,
+    pub(crate) field: Field,
+    pub(crate) offsets: Vec<u32>,
+    pub(crate) indices: Vec<u32>,
     pub(crate) intra: Vec<SiteIntra>,
 }
 
@@ -959,6 +959,46 @@ impl<'a> Search<'a> {
             indices,
             intra,
         }
+    }
+
+    #[inline(always)]
+    pub fn sites(&self) -> &'a [Site] {
+        self.f
+    }
+
+    #[inline(always)]
+    pub fn ref_frame(&self) -> &'a [Site] {
+        self.ref_frame
+    }
+
+    #[inline(always)]
+    pub fn ref_lookup(&self) -> &'a Lookup {
+        self.ref_lookup
+    }
+
+    #[inline(always)]
+    pub fn layout(&self) -> &'a Layout {
+        self.l
+    }
+
+    #[inline(always)]
+    pub fn field(&self) -> &Field {
+        &self.field
+    }
+
+    #[inline(always)]
+    pub fn into_field(self) -> Field {
+        self.field
+    }
+
+    #[inline(always)]
+    pub fn offsets(&self) -> &[u32] {
+        &self.offsets
+    }
+
+    #[inline(always)]
+    pub fn indices(&self) -> &[u32] {
+        &self.indices
     }
 
     #[inline(always)]

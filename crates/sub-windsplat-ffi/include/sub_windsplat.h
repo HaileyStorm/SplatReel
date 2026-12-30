@@ -16,8 +16,8 @@ extern "C" {
 
 #define SUB_WSP_VERSION_MAJOR 0
 #define SUB_WSP_VERSION_MINOR 6
-#define SUB_WSP_VERSION_PATCH 1
-#define SUB_WSP_VERSION_STRING "0.6.1"
+#define SUB_WSP_VERSION_PATCH 2
+#define SUB_WSP_VERSION_STRING "0.6.2"
 
 /* Return codes for functions returning int32_t. */
 #define SUB_WSP_OK 0
@@ -73,7 +73,7 @@ typedef struct SubWspEntryInfo {
 } SubWspEntryInfo;
 
 /*
- * Return the static NUL-terminated library version string (e.g. "0.6.1").
+ * Return the static NUL-terminated library version string (e.g. "0.6.2").
  * Does not modify sub_wsp_last_error().
  */
 const char *sub_wsp_version(void);

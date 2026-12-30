@@ -5,9 +5,9 @@ use sub_windsplat_core::{
     ComputeSite, Decoder, Drawing, Options, Point, RuzstdDecoder, Timing, TrackOptions,
     TreeOptions, ZstdCodec,
 };
-use sub_windsplat_wgpu::{ComputeFrameRef, WgpuReconstructor, WgpuRingReconstructor};
+use sub_windsplat_wgpu::{ComputeFrameRef, WgpuError, WgpuReconstructor, WgpuRingReconstructor};
 
-fn request_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+fn request_headless_adapter() -> Option<wgpu::Adapter> {
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::DX12,
         ..Default::default()
@@ -22,17 +22,25 @@ fn request_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
         "Using headless wgpu adapter: {} ({:?}, {:?})",
         info.name, info.device_type, info.backend
     );
-    let (device, queue) = pollster::block_on(adapter.request_device(
+    Some(adapter)
+}
+
+fn request_device_from(adapter: &wgpu::Adapter, label: &str) -> Option<(wgpu::Device, wgpu::Queue)> {
+    pollster::block_on(adapter.request_device(
         &wgpu::DeviceDescriptor {
-            label: Some("subwsp-headless-test"),
+            label: Some(label),
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::default(),
             memory_hints: wgpu::MemoryHints::Performance,
         },
         None,
     ))
-    .ok()?;
-    Some((device, queue))
+    .ok()
+}
+
+fn request_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    let adapter = request_headless_adapter()?;
+    request_device_from(&adapter, "subwsp-headless-test")
 }
 
 fn make_registered_frame(w: u32, h: u32, shift_x: i32, shift_y: i32, seed: u32) -> Vec<u8> {
@@ -783,4 +791,125 @@ fn gpu_ring_rejects_stale_non_readback_foreign_handles_and_clamps_capacity() {
         (1usize << (usize::BITS - 3)) + 1,
     );
     assert_eq!(clamped.slots(), 1);
+}
+
+#[test]
+fn gpu_ring_rejects_foreign_device_and_handles_map_async_failure_without_panic() {
+    let Some(adapter) = request_headless_adapter() else {
+        eprintln!("No headless GPU adapter available; skipping foreign-device test.");
+        return;
+    };
+    let Some((device_a, queue_a)) = request_device_from(&adapter, "subwsp-device-a") else {
+        eprintln!("Could not create primary wgpu::Device; skipping foreign-device test.");
+        return;
+    };
+    let Some((device_b, queue_b)) = request_device_from(&adapter, "subwsp-device-b") else {
+        eprintln!("Adapter did not provide a second wgpu::Device; skipping foreign-device test.");
+        return;
+    };
+    assert_ne!(device_a, device_b);
+
+    let key_sites = vec![ComputeSite {
+        xy: 16 | (32 << 16),
+        shape: (16 << 8) | (10 << 16) | (4 << 24),
+        pigment: 10 | (20 << 8) | (30 << 16) | (40 << 24),
+        surface: 1234 | (130 << 16) | (132 << 24),
+        link: 255 << 24,
+        reference: 0,
+    }];
+    let key_ref = ComputeFrameRef {
+        sites: &key_sites,
+        patches: &[],
+        frame: ComputeFrame {
+            count: 1,
+            split: 1,
+            patches: 0,
+            key: true,
+        },
+        device_depth: false,
+    };
+
+    let mut ring = WgpuRingReconstructor::with_slots(&device_a, 2);
+    let mut single = WgpuReconstructor::new(&device_a);
+
+    // Submit a live readback slot on owning `device_a`.
+    let out_a = ring
+        .submit_slot_for_readback(&device_a, &queue_a, &key_ref)
+        .unwrap();
+
+    // Passing foreign `device_b` must return `Err(WgpuError::InvalidInput(_))` everywhere
+    // without hanging or clearing `readback_ready`.
+    assert!(matches!(
+        ring.submit_slot(&device_b, &queue_b, &key_ref),
+        Err(WgpuError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        ring.submit_slot_trusted(&device_b, &queue_b, &key_ref),
+        Err(WgpuError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        ring.submit_slot_for_readback(&device_b, &queue_b, &key_ref),
+        Err(WgpuError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        ring.wait_slot(&device_b, &out_a),
+        Err(WgpuError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        ring.readback_slot(&device_b, &out_a),
+        Err(WgpuError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        single.reconstruct(&device_b, &queue_b, &key_ref),
+        Err(WgpuError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        single.reconstruct_to_vec(&device_b, &queue_b, &key_ref),
+        Err(WgpuError::InvalidInput(_))
+    ));
+
+    // Passing owning `device_a` with foreign `queue_b` must also return `Err(InvalidInput)`
+    // without mutating ring state.
+    assert!(matches!(
+        ring.submit_slot(&device_a, &queue_b, &key_ref),
+        Err(WgpuError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        ring.submit_slot_for_readback(&device_a, &queue_b, &key_ref),
+        Err(WgpuError::InvalidInput(_))
+    ));
+
+    // Original slot handle on `device_a` must still be intact and readable!
+    ring.wait_slot(&device_a, &out_a).unwrap();
+    let bytes = ring.readback_slot(&device_a, &out_a).unwrap();
+    assert_eq!(bytes.len(), 16);
+    let p = Point::from_le_bytes(bytes[0..16].try_into().unwrap());
+    assert_eq!((p.x, p.y, p.z, p.dx, p.dy), (16, 32, 1234, 130, 132));
+
+    // Exercise `map_async` failure on a destroyed device: must return `Err(ReadbackFailed(_))`
+    // cleanly WITHOUT calling `unmap()` on an Idle buffer (`BufferAccessError::NotMapped`).
+    if let Some((device_c, queue_c)) = request_device_from(&adapter, "subwsp-device-c") {
+        let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let errors_cb = std::sync::Arc::clone(&errors);
+        device_c.on_uncaptured_error(Box::new(move |err| {
+            errors_cb.lock().unwrap().push(err.to_string());
+        }));
+        let mut ring_c = WgpuRingReconstructor::with_slots(&device_c, 1);
+        let out_c = ring_c
+            .submit_slot_for_readback(&device_c, &queue_c, &key_ref)
+            .unwrap();
+        device_c.destroy();
+        let res = ring_c.readback_slot(&device_c, &out_c);
+        assert!(
+            matches!(res, Err(WgpuError::ReadbackFailed(_))),
+            "expected Err(ReadbackFailed) after device.destroy(), got {res:?}"
+        );
+        let recorded = errors.lock().unwrap();
+        assert!(
+            !recorded
+                .iter()
+                .any(|msg| msg.contains("unmap") || msg.contains("NotMapped")),
+            "readback_slot must NOT call unmap() on failed map_async; errors: {recorded:?}"
+        );
+    }
 }

@@ -1272,6 +1272,8 @@ impl RingSlot {
 /// [`Self::submit_delta_against`] to bind explicitly and reject stale anchors.
 pub struct WgpuRingReconstructor {
     ring_id: u64,
+    device: wgpu::Device,
+    owning_queue: Option<wgpu::Queue>,
     pipelines: Pipelines,
     param_stride: u32,
     param_staging: Vec<u8>,
@@ -1335,6 +1337,8 @@ impl WgpuRingReconstructor {
 
         Self {
             ring_id: next_ring_id(),
+            device: device.clone(),
+            owning_queue: None,
             pipelines,
             param_stride,
             param_staging: Vec::with_capacity(MAX_PARAM_SLOTS * param_stride as usize),
@@ -1351,6 +1355,28 @@ impl WgpuRingReconstructor {
     #[inline]
     pub fn slots(&self) -> usize {
         self.slots.len()
+    }
+
+    #[inline]
+    fn validate_device(&self, device: &wgpu::Device) -> Result<(), WgpuError> {
+        if device != &self.device {
+            return Err(WgpuError::InvalidInput(
+                "wgpu::Device does not match the device that created this reconstructor",
+            ));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn validate_queue(&self, queue: &wgpu::Queue) -> Result<(), WgpuError> {
+        if let Some(expected) = &self.owning_queue {
+            if queue != expected {
+                return Err(WgpuError::InvalidInput(
+                    "wgpu::Queue does not match the queue bound to this reconstructor",
+                ));
+            }
+        }
+        Ok(())
     }
 
     #[inline]
@@ -1448,7 +1474,6 @@ impl WgpuRingReconstructor {
 
     fn ensure_slot_and_anchor_capacity(
         &mut self,
-        device: &wgpu::Device,
         slot_idx: usize,
         anchor_idx: usize,
         sites_need: usize,
@@ -1459,11 +1484,11 @@ impl WgpuRingReconstructor {
         // that might still be read by an overlapping in-flight delta frame.
         if is_key && sites_need > self.anchors[anchor_idx].cap {
             let new_anchor_cap = next_clamped_capacity(sites_need);
-            self.anchors[anchor_idx] = create_anchor_slot(device, new_anchor_cap);
+            self.anchors[anchor_idx] = create_anchor_slot(&self.device, new_anchor_cap);
             let anchor_buf = &self.anchors[anchor_idx].buffer;
             for slot in &mut self.slots {
                 slot.rebuild_site_scan_bg_for_anchor(
-                    device,
+                    &self.device,
                     &self.pipelines,
                     anchor_idx,
                     anchor_buf,
@@ -1493,7 +1518,7 @@ impl WgpuRingReconstructor {
         let prev_last_count = self.slots[slot_idx].last_count;
         let prev_generation = self.slots[slot_idx].generation;
         let mut rebuilt = RingSlot::allocate(
-            device,
+            &self.device,
             &self.pipelines,
             self.param_stride,
             &self.anchors,
@@ -1621,6 +1646,9 @@ impl WgpuRingReconstructor {
         validate_elements: bool,
         #[cfg(not(target_arch = "wasm32"))] copy_readback: bool,
     ) -> Result<SlotOutput, WgpuError> {
+        self.validate_device(device)?;
+        self.validate_queue(queue)?;
+
         let (anchor_slot, resolved_anchor_count, resolved_anchor_gen) =
             if let Some(token) = explicit_anchor {
                 if input.frame.key {
@@ -1644,6 +1672,10 @@ impl WgpuRingReconstructor {
             validate_frame_input(input, resolved_anchor_count)?;
         } else {
             validate_metadata(input, resolved_anchor_count)?;
+        }
+
+        if self.owning_queue.is_none() {
+            self.owning_queue = Some(queue.clone());
         }
 
         let count = input.frame.count;
@@ -1688,7 +1720,6 @@ impl WgpuRingReconstructor {
         }
 
         self.ensure_slot_and_anchor_capacity(
-            device,
             slot_idx,
             anchor_slot,
             count as usize,
@@ -1698,7 +1729,7 @@ impl WgpuRingReconstructor {
 
         #[cfg(not(target_arch = "wasm32"))]
         if copy_readback {
-            self.slots[slot_idx].ensure_readback(device);
+            self.slots[slot_idx].ensure_readback(&self.device);
         }
 
         let scan_anchor_limit = if input.frame.key {
@@ -1718,9 +1749,11 @@ impl WgpuRingReconstructor {
         self.param_staging.clear();
         let num_tiles = count.div_ceil(WG_SIZE);
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-            label: Some("subwsp-reconstruct"),
-        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("subwsp-reconstruct"),
+            });
 
         // Clear patch winner scratch before the single fused compute pass so Stages 1–3
         // execute without splitting into multiple compute passes.
@@ -2091,13 +2124,16 @@ impl WgpuRingReconstructor {
 
     /// Wait for the GPU submission associated with a live `out` handle on native backends.
     ///
-    /// Returns [`WgpuError::InvalidInput`] if `out` belongs to another reconstructor or
-    /// its slot has already been reused by a newer submission.
+    /// Returns [`WgpuError::InvalidInput`] if `device` does not match the reconstructor's
+    /// owning device, or if `out` belongs to another reconstructor or its slot has already
+    /// been reused by a newer submission.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn wait_slot(&self, device: &wgpu::Device, out: &SlotOutput) -> Result<(), WgpuError> {
+        self.validate_device(device)?;
         let _ = self.validate_slot_handle(out)?;
         if let Some(sub) = &out.submission {
-            device.poll(wgpu::Maintain::WaitForSubmissionIndex(sub.clone()));
+            self.device
+                .poll(wgpu::Maintain::WaitForSubmissionIndex(sub.clone()));
         }
         Ok(())
     }
@@ -2107,15 +2143,17 @@ impl WgpuRingReconstructor {
     /// `_trusted` / `_against` variants).
     ///
     /// Takes `&mut self` to prevent concurrent `map_async` calls on the same slot,
-    /// validates ring identity, slot generation, and readback readiness (consuming the
-    /// readback handle once read), and guarantees the staging buffer is unmapped/reset
-    /// on every error or early-exit path.
+    /// validates owning device, ring identity, slot generation, and readback readiness
+    /// before consuming the readback handle, and only calls `unmap()` when `map_async`
+    /// actually succeeded (dropping failed/aborted staging buffers without unmapping an
+    /// `Idle` buffer).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn readback_slot(
         &mut self,
         device: &wgpu::Device,
         out: &SlotOutput,
     ) -> Result<Vec<u8>, WgpuError> {
+        self.validate_device(device)?;
         if out.ring_id != self.ring_id {
             return Err(WgpuError::InvalidInput(
                 "slot handle belongs to a different WgpuRingReconstructor",
@@ -2141,60 +2179,66 @@ impl WgpuRingReconstructor {
             return Ok(Vec::new());
         }
         let byte_len = checked_buf_bytes(count, 16);
-        let read_result = {
-            let readback = slot.readback.as_ref().ok_or(WgpuError::ReadbackFailed(
-                "slot readback staging buffer missing",
-            ))?;
+        let readback = slot.readback.take().ok_or(WgpuError::ReadbackFailed(
+            "slot readback staging buffer missing",
+        ))?;
 
-            struct UnmapGuard<'a> {
-                buf: &'a wgpu::Buffer,
-            }
-            impl Drop for UnmapGuard<'_> {
-                fn drop(&mut self) {
-                    self.buf.unmap();
-                }
-            }
+        let slice = readback.slice(..byte_len);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
 
-            let slice = readback.slice(..byte_len);
-            let (tx, rx) = std::sync::mpsc::channel();
-            slice.map_async(wgpu::MapMode::Read, move |res| {
-                let _ = tx.send(res);
-            });
-            let _unmap_guard = UnmapGuard { buf: readback };
-
-            if let Some(sub) = &out.submission {
-                device.poll(wgpu::Maintain::WaitForSubmissionIndex(sub.clone()));
-            } else {
-                device.poll(wgpu::Maintain::Wait);
+        if let Some(sub) = &out.submission {
+            self.device
+                .poll(wgpu::Maintain::WaitForSubmissionIndex(sub.clone()));
+        } else {
+            self.device.poll(wgpu::Maintain::Wait);
+        }
+        let map_res = match rx.try_recv() {
+            Ok(res) => Ok(res),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.device.poll(wgpu::Maintain::Wait);
+                rx.recv()
+                    .map_err(|_| WgpuError::ReadbackFailed("buffer map callback dropped"))
             }
-            let map_res = match rx.try_recv() {
-                Ok(res) => Ok(res),
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    device.poll(wgpu::Maintain::Wait);
-                    rx.recv()
-                        .map_err(|_| WgpuError::ReadbackFailed("buffer map callback dropped"))
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err(WgpuError::ReadbackFailed("buffer map callback dropped"))
+            }
+        };
+
+        match map_res {
+            Ok(Ok(())) => {
+                struct UnmapGuard<'a> {
+                    buf: &'a wgpu::Buffer,
                 }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    Err(WgpuError::ReadbackFailed("buffer map callback dropped"))
+                impl Drop for UnmapGuard<'_> {
+                    fn drop(&mut self) {
+                        self.buf.unmap();
+                    }
                 }
-            };
-            match map_res {
-                Ok(Ok(())) => {
+
+                let bytes = {
+                    let _unmap_guard = UnmapGuard { buf: &readback };
                     let data = slice.get_mapped_range();
                     let bytes = data.to_vec();
                     drop(data);
-                    Ok(bytes)
-                }
-                Ok(Err(_)) => Err(WgpuError::ReadbackFailed("buffer map_async failed")),
-                Err(e) => Err(e),
+                    bytes
+                };
+                slot.readback = Some(readback);
+                Ok(bytes)
             }
-        };
-        if read_result.is_err() {
-            // Reset the staging buffer after any map error/disconnect so no leaked
-            // mapped or pending-map state can affect future submissions to this slot.
-            slot.readback = None;
+            Ok(Err(_)) => {
+                // `map_async` failed: buffer remains Idle in wgpu-core, so drop it without
+                // calling `unmap()` and leave `slot.readback = None` to allocate cleanly next time.
+                drop(readback);
+                Err(WgpuError::ReadbackFailed("buffer map_async failed"))
+            }
+            Err(e) => {
+                drop(readback);
+                Err(e)
+            }
         }
-        read_result
     }
 
     /// Reconstruct a prepared `WSP6` frame in the next ring slot and synchronously read

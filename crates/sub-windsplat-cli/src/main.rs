@@ -10,7 +10,7 @@ use sub_windsplat_core::{
 };
 
 const HELP: &str = "\
-SubWindSplat 0.6.1  |  lossless animated splat streams (WSP2-WSP6)
+SubWindSplat 0.6.2  |  lossless animated splat streams (WSP2-WSP6)
 sub-windsplat pack OUT.wsp [options] FRAME...
 sub-windsplat pack OUT.wsp [options] --timeline SHOT.tsv
 sub-windsplat track IN.wsp OUT.wsp [--cut TICK ...] [--level N] [--tight] [--parallel]
