@@ -1,4 +1,4 @@
-//! FLX1: experimental, lossless, slice-backed animation codec.
+//! FLX2: experimental, lossless, slice-backed animation codec.
 //! The directory has the WSP row layout but a distinct magic and packet grammar.
 //! All coordinates, attributes and IEEE-754 payload bits survive unchanged.
 use crate::error::{check, Error, Result};
@@ -20,6 +20,7 @@ mod planes;
 mod relief;
 mod reuse;
 mod scan;
+mod vertex;
 mod wide;
 
 const RAW: u32 = 0;
@@ -32,6 +33,7 @@ const REPEAT: u32 = 5;
 const RUNS: u32 = 6;
 const MOTION: u32 = 7;
 const PATCH: u32 = 8;
+const VERTEX: u32 = 9;
 
 /// Pack fitted drawings without changing the bytes or order. Every source cut
 /// begins an independent group; individual packets may also be independent.
@@ -122,7 +124,7 @@ fn encode_impl(o: &Options, drawings: &[Drawing], parallel: bool) -> Result<Vec<
         }
     }
     let mut header = build_directory(o, &toc, false, false, false);
-    header[..4].copy_from_slice(b"FLX1");
+    header[..4].copy_from_slice(b"FLX2");
     set_u32(&mut header, 36, 0);
     set_u32(&mut header, 32, extra as u32);
     let mut c = crc32fast::Hasher::new();
@@ -159,6 +161,11 @@ fn compress(
         (WIDE, wide::encode(src, base, z)?)
     };
     let mut depends = coding == WIDE && !base.is_empty();
+    if packet.is_empty() && w == 32 {
+        coding = VERTEX;
+        packet = vertex::encode(src, base, z)?;
+        depends = !base.is_empty();
+    }
     if packet.is_empty() && w == 32 {
         coding = PATCH;
         (packet, depends) = patch::encode(src, base, z)?;
@@ -204,7 +211,7 @@ impl<'a> Decoder<'a> {
     /// Validate the complete directory before allocating any drawing buffers.
     pub fn new(data: &'a [u8]) -> Result<Self> {
         check(
-            data.len() >= HEADER_SIZE && &data[..4] == b"FLX1",
+            data.len() >= HEADER_SIZE && matches!(&data[..4], b"FLX1" | b"FLX2"),
             "Flux header",
         )?;
         let n = read_u32(data, 4);
@@ -269,7 +276,7 @@ impl<'a> Decoder<'a> {
                         RAW => e.bytes == e.raw,
                         ORDERED => true,
                         RELIEF => options.stride == 16,
-                        WIDE | PATCH => options.stride == 32,
+                        WIDE | PATCH | VERTEX => options.stride == 32,
                         MOTION => options.stride == 32 && e.key < i,
                         SCAN => options.stride == 32 && i == e.key,
                         REPEAT => e.key < i && e.bytes == 1 && toc[e.key as usize].count == e.count,
@@ -373,6 +380,7 @@ impl<'a> Decoder<'a> {
                 .surface
                 .decode(p, n, &self.options, z, out, &self.prior)?,
             MOTION => motion::decode(p, base, n, z, out)?,
+            VERTEX => vertex::decode(p, base, n, z, out)?,
             PATCH => patch::decode(p, base, n, z, out)?,
             _ => return Err(Error::Invalid("Flux coding")),
         }

@@ -118,9 +118,9 @@ pub(super) fn encode<const N: usize>(
 }
 
 #[inline(always)]
-fn step(x: u32, table: &[u32], model: usize) -> (u32, u8) {
+fn step(x: u32, table: &[u32], model: u16) -> (u32, u8) {
     let slot = x & MASK;
-    let e = table[(model << BITS) + slot as usize];
+    let e = table[usize::from(model) | slot as usize];
     (
         ((x >> BITS) * (1 + (e >> 20))) + (slot - ((e >> 8) & MASK)),
         e as u8,
@@ -143,6 +143,7 @@ pub(super) fn decode<const N: usize>(
     models: &mut &[u8],
     body: &mut &[u8],
     scratch: &mut Vec<u32>,
+    selectors: &mut Vec<u16>,
 ) -> Result<()> {
     let (prefix, rest) = models.split_first_chunk::<4>().ok_or(BAD)?;
     *models = rest;
@@ -172,14 +173,23 @@ pub(super) fn decode<const N: usize>(
         check(*x >= LOWER, "Invalid Flux initial state")?;
     }
     let mut pos = len;
+    // Materialize the offsets separately: the context pass can run ahead
+    // of all four dependent rANS state chains. One 16-bit index covers
+    // up to 16 models, each with 4096 slots.
+    const { assert!(N <= 16) };
+    selectors.resize(symbols.len(), 0);
+    for (i, dst) in selectors.iter_mut().enumerate() {
+        *dst = (context(i, symbols) << BITS) as u16;
+    }
     let mut i = 0;
     let [mut a, mut b, mut c, mut d] = state;
-    while i + 4 <= symbols.len() {
-        let (x, u) = step(a, table, context(i, symbols));
-        let (y, v) = step(b, table, context(i + 1, symbols));
-        let (z, w) = step(c, table, context(i + 2, symbols));
-        let (t, r) = step(d, table, context(i + 3, symbols));
-        symbols[i..i + 4].copy_from_slice(&[u, v, w, r]);
+    for (dst, offsets) in symbols.chunks_exact_mut(4).zip(selectors.chunks_exact(4)) {
+        let [m0, m1, m2, m3]: [u16; 4] = offsets.try_into().unwrap();
+        let (x, u) = step(a, table, m0);
+        let (y, v) = step(b, table, m1);
+        let (z, w) = step(c, table, m2);
+        let (t, r) = step(d, table, m3);
+        dst.copy_from_slice(&[u, v, w, r]);
         // The state prefix provides safe look-behind even for zero words.
         // No refill is allowed to actually consume any of those 16 bytes.
         let words = u64::from_le_bytes(data[pos - 8..pos].try_into().unwrap());
@@ -199,7 +209,7 @@ pub(super) fn decode<const N: usize>(
     state = [a, b, c, d];
     while i < symbols.len() {
         let s = &mut state[i & 3];
-        let (x, u) = step(*s, table, context(i, symbols));
+        let (x, u) = step(*s, table, selectors[i]);
         symbols[i] = u;
         *s = x;
         if x < LOWER {

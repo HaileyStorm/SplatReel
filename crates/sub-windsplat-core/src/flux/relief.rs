@@ -8,6 +8,8 @@ use crate::{FrameDecoder, FrameEncoder, Options, Point, ZstdCodec};
 use alloc::{vec, vec::Vec};
 
 const BAD: Error = Error::Invalid("Invalid Flux surface");
+const SHORT: usize = 8192;
+const EXTENDED: u8 = 0x80;
 const SIDE: [usize; 4] = [1, 2, 4, 8];
 const SPREAD: [usize; 8] = [0, 1, 4, 5, 16, 17, 20, 21];
 
@@ -253,6 +255,25 @@ fn expand(meta: &mut &[u8], o: &Options, n: usize, points: &mut Vec<Point>) -> R
     let width = o.width.div_ceil(8);
     let height = o.height.div_ceil(8);
     let shapes = &meta[5..21];
+    // Build local prototypes once. Each leaf needs just a tile translation
+    // instead of a Morton deinterleave and a shape lookup per point.
+    let mut proto = [[Point::default(); 64]; 4];
+    for (k, row) in proto.iter_mut().enumerate() {
+        let s = &shapes[4 * k..];
+        let ext = 8u16 << k;
+        let coord = |v: usize| ((v & 1) + ((v >> 1) & 2) + ((v >> 2) & 4)) as u16 * 16 + ext;
+        for (m, p) in row.iter_mut().enumerate().step_by(1 << (2 * k)) {
+            *p = Point {
+                x: coord(m),
+                y: coord(m >> 1),
+                major: s[0],
+                minor: s[1],
+                angle: s[3],
+                thickness: s[2],
+                ..Default::default()
+            };
+        }
+    }
     let mut rest = &meta[21..];
     for y in 0..height {
         for x in 0..width {
@@ -262,19 +283,10 @@ fn expand(meta: &mut &[u8], o: &Options, n: usize, points: &mut Vec<Point>) -> R
                 continue;
             }
             let mut push = |m: usize, k: usize| {
-                let ext = 8u16 << k;
-                let coord =
-                    |v: usize| ((v & 1) + ((v >> 1) & 2) + ((v >> 2) & 4)) as u16 * 16 + ext;
-                let s = &shapes[4 * k..];
-                points.push(Point {
-                    x: x as u16 * 128 + coord(m),
-                    y: y as u16 * 128 + coord(m >> 1),
-                    major: s[0],
-                    minor: s[1],
-                    thickness: s[2],
-                    angle: s[3],
-                    ..Default::default()
-                });
+                let mut p = proto[k][m];
+                p.x += x as u16 * 128;
+                p.y += y as u16 * 128;
+                points.push(p);
             };
             if tag == 255 {
                 push(0, 3)
@@ -290,6 +302,11 @@ fn expand(meta: &mut &[u8], o: &Options, n: usize, points: &mut Vec<Point>) -> R
                                 let m = 16 * g + 4 * q;
                                 if v == 16 {
                                     push(m, 1)
+                                } else if v == 15 {
+                                    push(m, 0);
+                                    push(m + 1, 0);
+                                    push(m + 2, 0);
+                                    push(m + 3, 0);
                                 } else if v < 16 {
                                     let mut bits = v;
                                     while bits != 0 {
@@ -579,6 +596,64 @@ fn recover_colors(points: &mut [Point], meta: &mut &[u8]) -> Result<()> {
     Ok(())
 }
 
+// Coverage and depth are already known. A dyadic frontier only needs
+// three channels of history; carry no position or distance in this mode.
+fn paint<const DEC: bool>(points: &mut [Point], planes: &mut Planes, top: &mut [u32]) {
+    let [_, _, _, green, red, blue, alpha, _, _] = planes;
+    let mut left = [0u32; 8];
+    top.fill(0);
+    for ((((p, g), r), b), a) in points.iter_mut().zip(green).zip(red).zip(blue).zip(alpha) {
+        let k = level(*p);
+        let size = SIDE[k];
+        let x = usize::from(p.x >> 4);
+        let y = usize::from((p.y >> 4) & 7);
+        let u = left[y];
+        let v = top[x];
+        let rgb = if u == 0 || v == 0 {
+            u | v
+        } else {
+            (u | v) - (((u ^ v) & 0x00fe_fefe) >> 1)
+        };
+        let phase = p.x & 24 == 24 && u != 0;
+        step::<DEC>(&mut p.g, g, rgb as u8);
+        let chroma = if phase { u } else { rgb };
+        let d = p.g.wrapping_sub(chroma as u8);
+        step::<DEC>(&mut p.a, a, 255);
+        step::<DEC>(&mut p.r, r, ((chroma >> 8) as u8).wrapping_add(d));
+        let adjust = if phase && *a == 0 {
+            0
+        } else {
+            (*r as i8 / 2) as u8
+        };
+        step::<DEC>(
+            &mut p.b,
+            b,
+            ((chroma >> 16) as u8).wrapping_add(d).wrapping_sub(adjust),
+        );
+        let value = u32::from_le_bytes([p.g, p.r, p.b, 0]);
+        let i = x - size / 2;
+        let j = y - size / 2;
+        match k {
+            0 => {
+                top[i] = value;
+                left[j] = value;
+            }
+            1 => {
+                top[i..i + 2].fill(value);
+                left[j..j + 2].fill(value);
+            }
+            2 => {
+                top[i..i + 4].fill(value);
+                left[j..j + 4].fill(value);
+            }
+            _ => {
+                top[i..i + 8].fill(value);
+                left.fill(value);
+            }
+        }
+    }
+}
+
 fn predict<const DEC: bool, const FORWARD: bool>(
     points: &mut [Point],
     planes: &mut Planes,
@@ -793,6 +868,27 @@ macro_rules! lanes {
         );
     }};
 }
+macro_rules! colors {
+    ($op:ident,$planes:ident,$points:ident,$meta:ident,$body:ident) => {{
+        let [_, _, _, g, r, b, a, _, _] = $planes;
+        $op!(4, g, |i, _| level($points[i]), $meta, $body);
+        let class = |i: usize| {
+            if $points[i].x & 24 == 24 {
+                2
+            } else {
+                usize::from(a[i] != 0)
+            }
+        };
+        $op!(12, r, |i, _| 4 * class(i) + band(mag(g[i])), $meta, $body);
+        $op!(
+            12,
+            b,
+            |i, _| 4 * class(i) + band(mag(r[i]).max(mag(g[i]) >> 1)),
+            $meta,
+            $body
+        );
+    }};
+}
 macro_rules! put {
     ($n:literal,$v:ident,$ctx:expr,$meta:ident,$body:ident) => {
         entropy::encode::<$n>($v, $ctx, &mut $meta, &mut $body)
@@ -809,36 +905,58 @@ pub(super) fn encode(src: &[u8], o: &Options, z: &mut ZstdCodec, prior: &[u32]) 
     let palette = indexed(&points, &mut meta);
     meta[0] |= u8::from(flat) << 3 | u8::from(palette) << 4;
     let mut planes: Planes = core::array::from_fn(|_| vec![0; n]);
-    let mut top = vec![Point::default(); o.width.next_multiple_of(8) as usize];
-    if fwd {
-        let gain = depth_gain(&points);
-        meta.push(gain);
-        predict::<false, true>(
-            &mut points,
-            &mut planes,
-            i32::from(gain),
-            flat,
-            palette,
-            &mut top,
-        )
+    let width = o.width.next_multiple_of(8) as usize;
+    let dense = flat && !palette && n >= SHORT;
+    let separate = !flat && n < SHORT;
+    // With a complete geometry field the extension codes only paint.
+    // Otherwise it keeps the two short slope planes separate.
+    if dense || separate {
+        meta[0] |= EXTENDED;
+    }
+    if dense {
+        paint::<false>(&mut points, &mut planes, &mut vec![0; width]);
     } else {
-        predict::<false, false>(&mut points, &mut planes, 0, flat, palette, &mut top)
+        let mut top = vec![Point::default(); width];
+        if fwd {
+            let gain = depth_gain(&points);
+            meta.push(gain);
+            predict::<false, true>(
+                &mut points,
+                &mut planes,
+                i32::from(gain),
+                flat,
+                palette,
+                &mut top,
+            )
+        } else {
+            predict::<false, false>(&mut points, &mut planes, 0, flat, palette, &mut top)
+        }
     }
     let [x, y, _, _, _, _, _, _, high] = &mut planes;
-    meta.extend_from_slice(high);
+    if !dense {
+        meta.extend_from_slice(high);
+    }
     // Pack two small signed slopes into a joint alphabet, escaping
     // larger corrections into the compressed metadata.
     let mut tail = Vec::new();
-    for (p, &q) in x.iter_mut().zip(y.iter()) {
-        if mag(*p) >= 8 || mag(q) >= 8 {
-            tail.extend_from_slice(&[*p, q]);
-            *p = 0x88
-        } else {
-            *p = (*p & 15) | (q << 4)
+    if separate {
+        meta.extend_from_slice(y);
+    } else if !flat {
+        for (p, &q) in x.iter_mut().zip(y.iter()) {
+            if mag(*p) >= 8 || mag(q) >= 8 {
+                tail.extend_from_slice(&[*p, q]);
+                *p = 0x88
+            } else {
+                *p = (*p & 15) | (q << 4)
+            }
         }
     }
     let mut body = Vec::with_capacity(n * 3);
-    if n < 8192 {
+    if dense {
+        meta.extend_from_slice(&planes[6]);
+        let slabs = &mut planes;
+        colors!(put, slabs, points, meta, body);
+    } else if n < SHORT {
         // Avoid building dozens of tables for a short drawing.
         meta[0] |= 4;
         for j in [0, 2, 3, 4, 5, 6, 7] {
@@ -855,7 +973,7 @@ pub(super) fn encode(src: &[u8], o: &Options, z: &mut ZstdCodec, prior: &[u32]) 
         &meta,
         if n < 4096 {
             2
-        } else if n < 8192 {
+        } else if n < SHORT {
             5
         } else {
             3
@@ -912,8 +1030,10 @@ pub(super) struct Scratch {
     points: Vec<Point>,
     planes: Planes,
     top: Vec<Point>,
+    colors: Vec<u32>,
     histogram: Vec<u32>,
     tables: Vec<u32>,
+    selectors: Vec<u16>,
 }
 
 impl Scratch {
@@ -943,16 +1063,21 @@ impl Scratch {
             points,
             planes,
             top,
+            colors,
             histogram,
             tables,
+            selectors,
         } = self;
 
         raw.resize(len as usize, 0);
         z.decompress_exact(header, raw)?;
         let mut meta = &raw[..];
         let n = read_u32(meta, 1) as usize;
-        check(meta[0] < 128 && n > 0 && n <= count, "Flux surface type")?;
+        let extended = meta[0] & EXTENDED != 0;
+        check(n > 0 && n <= count, "Flux surface type")?;
         let flat = meta[0] & 8 != 0;
+        let dense = extended && flat;
+        let separate = extended && !flat;
         let shared = meta[0] & 32 != 0;
         let exact = meta[0] & 64 != 0;
         check(
@@ -1002,12 +1127,23 @@ impl Scratch {
         } else {
             (0, rest)
         };
-        let (hi, rest) = rest.split_at_checked(n).ok_or(BAD)?;
+        let (aux, rest) = rest.split_at_checked(n).ok_or(BAD)?;
+        check(
+            !dense || (!palette && !fwd && !compact),
+            "Invalid paint mode",
+        )?;
         meta = rest;
         for plane in planes.iter_mut() {
             plane.resize(n, 0)
         }
-        planes[8].copy_from_slice(hi);
+        // The auxiliary plane is alpha for paint, depth high byte otherwise.
+        planes[if dense { 6 } else { 8 }].copy_from_slice(aux);
+        if separate {
+            check(compact, "Invalid slope mode")?;
+            let (lane, rest) = meta.split_at_checked(n).ok_or(BAD)?;
+            planes[1].copy_from_slice(lane);
+            meta = rest;
+        }
         if compact {
             for j in [0, 2, 3, 4, 5, 6, 7] {
                 let (lane, rest) = meta.split_at_checked(n).ok_or(BAD)?;
@@ -1017,13 +1153,17 @@ impl Scratch {
         } else {
             macro_rules! get {
                 ($n:literal, $v:ident, $ctx:expr, $m:ident, $b:ident) => {
-                    entropy::decode::<$n>($v, $ctx, &mut $m, &mut $b, tables)?
+                    entropy::decode::<$n>($v, $ctx, &mut $m, &mut $b, tables, selectors)?
                 };
             }
-            lanes!(get, planes, points, meta, body, fwd);
+            if dense {
+                colors!(get, planes, points, meta, body);
+            } else {
+                lanes!(get, planes, points, meta, body, fwd);
+            }
         }
         let [x, y, _, _, _, _, _, _, _] = planes;
-        if !flat || x.contains(&0x88) {
+        if !dense && !separate && (!flat || x.contains(&0x88)) {
             for (p, q) in x.iter_mut().zip(y.iter_mut()) {
                 if *p == 0x88 {
                     let (&[u, v], rest) = meta.split_first_chunk::<2>().ok_or(BAD)?;
@@ -1040,11 +1180,17 @@ impl Scratch {
             meta.is_empty() && body.is_empty(),
             "Trailing Flux surface data",
         )?;
-        top.resize(o.width.next_multiple_of(8) as usize, Point::default());
-        if fwd {
-            predict::<true, true>(points, planes, gain, flat, palette, top)
+        let width = o.width.next_multiple_of(8) as usize;
+        if dense {
+            colors.resize(width, 0);
+            paint::<true>(points, planes, colors);
         } else {
-            predict::<true, false>(points, planes, 0, flat, palette, top)
+            top.resize(width, Point::default());
+            if fwd {
+                predict::<true, true>(points, planes, gain, flat, palette, top)
+            } else {
+                predict::<true, false>(points, planes, 0, flat, palette, top)
+            }
         }
         let ink = if edges {
             get_ink(points, overlay, count - n)?

@@ -1,4 +1,4 @@
-//! In-memory FLX1 packer, reader and CPU comparison with Rust SubWindSplat.
+//! In-memory FLX2 packer, FLX1/2 reader and CPU comparison with Rust SubWindSplat.
 use std::{
     env, fs,
     hint::black_box,
@@ -235,8 +235,35 @@ fn bench_decode(
             }
         }
         let [wsp, flux] = times.map(median);
-        println!("{name}_ms wsp={wsp:.3} flux={flux:.3}");
+        println!("{name}_ms wsp={wsp:.6} flux={flux:.6}");
+        let raw: usize = draws.iter().map(|d| d.records.len()).sum();
+        println!(
+            "Flux {name}: {:.1} MB/s, {:.3} ms/drawing",
+            raw as f64 / (flux * 1000.0),
+            flux / count as f64
+        );
     }
+    // Draw-level timestamps are kept off the full-pass benchmark clock.
+    let mut latency = Vec::with_capacity(count);
+    let mut tails = Vec::with_capacity(repeats);
+    for _ in 0..repeats {
+        let mut d = flux::Decoder::new(packed)?;
+        latency.clear();
+        for i in 0..count {
+            let start = Instant::now();
+            black_box(d.decode(i)?);
+            latency.push(start.elapsed());
+        }
+        tails.push(
+            *latency
+                .select_nth_unstable((count * 95).div_ceil(100) - 1)
+                .1,
+        );
+    }
+    println!(
+        "Flux sequential p95_ms={:.6} (open excluded)",
+        median(tails)
+    );
     if parallel {
         let mut times = [Vec::new(), Vec::new()];
         let pass = |slot: usize, check: bool| -> wsp::Result<()> {
@@ -359,7 +386,7 @@ fn bench(cmd: &str, data: &[u8], repeats: usize, level: Option<i32>, parallel: b
                 return Err(format!("WSP round-trip mismatch at drawing {i}").into());
             }
         }
-        println!("WSP{version} {mode} level={} group={} motion={} passes={repeats} bytes={} identical_stream={} encode_ms={:.3}",
+        println!("WSP{version} {mode} level={} group={} motion={} passes={repeats} bytes={} identical_stream={} encode_ms={:.6}",
                  baseline.level, baseline.group, baseline.motion, wsp_bytes.len(), wsp_bytes == data, median(wsp_times));
     }
     if !flux_times.is_empty() {
@@ -367,11 +394,17 @@ fn bench(cmd: &str, data: &[u8], repeats: usize, level: Option<i32>, parallel: b
             return Err("Parallel Flux stream differs from serial output".into());
         }
         let raw: usize = draws.iter().map(|d| d.records.len()).sum();
+        let ms = median(flux_times);
         println!(
-            "bytes raw={raw} wsp={} flux={}  flux_encode_ms={:.3}  passes={repeats} mode={mode}",
+            "bytes raw={raw} wsp={} flux={}  flux_encode_ms={ms:.6}  passes={repeats} mode={mode}",
             data.len(),
-            flux_bytes.len(),
-            median(flux_times)
+            flux_bytes.len()
+        );
+        println!(
+            "Flux: {:.2}:1, {:.1} MB/s encode, {} drawings",
+            raw as f64 / flux_bytes.len() as f64,
+            raw as f64 / (ms * 1000.0),
+            draws.len()
         );
         bench_decode(data, &flux_bytes, &draws, repeats, parallel)?;
     }
