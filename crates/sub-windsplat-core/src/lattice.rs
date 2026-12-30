@@ -452,8 +452,8 @@ impl DecodeLookup {
                     };
                 }
             } else {
-                for p in 0..64 {
-                    dst.raster[base + p].leaf = lf[p];
+                for (dst, &leaf) in dst.raster[base..base + 64].iter_mut().zip(lf) {
+                    dst.leaf = leaf;
                 }
             }
         }

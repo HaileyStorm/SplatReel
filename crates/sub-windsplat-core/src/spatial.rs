@@ -369,7 +369,7 @@ pub fn undo_spatial_with_scratch(
     check(data.len() >= min_len, "Spatial size")?;
     let mode = read_u32(data, 0);
     check(
-        (mode & !0x1fffd) == 0 && ((mode & 0xffd) != 0) == !previous.is_empty(),
+        (mode & !0x1fffd) == 0 && ((mode & 0xffd) == 0) == previous.is_empty(),
         "Invalid spatial mode",
     )?;
     let mut end = data.len();

@@ -14,6 +14,9 @@ pub mod compute;
 pub mod decoder;
 pub mod encoder;
 pub mod error;
+#[cfg(feature = "zstd")]
+#[deny(unsafe_code)]
+pub mod flux;
 pub mod forest;
 pub mod grid;
 pub mod lattice;

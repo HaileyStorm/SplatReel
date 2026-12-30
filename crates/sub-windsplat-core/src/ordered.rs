@@ -1427,7 +1427,7 @@ pub fn undo_ordered(data: &[u8], base: &[u8], out: &mut Vec<u8>, w: usize) -> Re
     let predict = read_u32(data, 0);
     let temporal = read_u32(data, 4);
     check(
-        (temporal != 0) == (!base.is_empty()) && (w == 32 || ((predict | temporal) >> 16) == 0),
+        (temporal == 0) == base.is_empty() && (w == 32 || ((predict | temporal) >> 16) == 0),
         "Invalid ordered mode",
     )?;
 
