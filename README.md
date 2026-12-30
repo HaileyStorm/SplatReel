@@ -1,6 +1,6 @@
 # SubWindSplat
 
-**SubWindSplat** is a pure-Rust (`#![no_std]` + `alloc`), MIT-licensed, **100% SHA-256 bit-exact** re-implementation of [WindSplat](https://github.com/waltwildwest/wind-splat) (`WSP2`–`WSP6`), a lossless random-seek codec for animated Gaussian splat sequences.
+**SubWindSplat** is a pure-Rust (`#![no_std]` + `alloc`), MIT-NC-licensed, **100% SHA-256 bit-exact** re-implementation of [WindSplat](https://github.com/waltwildwest/wind-splat) (`WSP2`–`WSP6`), a lossless random-seek codec for animated Gaussian splat sequences.
 
 | Metric | Upstream C++17 `v0.6.0` | **SubWindSplat `v0.8.0`** | Speedup |
 |---|---:|---:|---:|
@@ -245,6 +245,6 @@ sha256sum showa.wsp out6.wsp && ./target/release/wsp verify out6.wsp
 
 ## Thanks & License
 
-Huge thanks to [`@afterthewinddev`](https://x.com/afterthewinddev) and the [`waltwildwest/wind-splat`](https://github.com/waltwildwest/wind-splat) contributors for designing and open-sourcing WindSplat (`WSP2`–`WSP6`, reference codec, and sample streams) under MIT.
+Huge thanks to [`@afterthewinddev`](https://x.com/afterthewinddev) and the [`waltwildwest/wind-splat`](https://github.com/waltwildwest/wind-splat) contributors for designing and open-sourcing WindSplat (`WSP2`–`WSP6`, reference codec, and sample streams) under MIT-NC.
 
-Licensed under MIT — see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).
+Licensed under MIT-NC — see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).

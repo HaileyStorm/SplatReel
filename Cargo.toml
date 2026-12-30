@@ -12,7 +12,7 @@ members = [
 version = "0.8.0"
 edition = "2021"
 rust-version = "1.87"
-license = "MIT"
+license-file = "LICENSE"
 repository = "https://git.exil.es/algo/SubWindSplat"
 authors = ["Sub-Net e.U. <info@sub-net.at>", "SubWindSplat contributors"]
 
