@@ -147,7 +147,7 @@ Source: https://git.exil.es/algo/SubWindSplat
 
 Files: *
 Copyright: 2026 Sub-Net e.U. and SubWindSplat contributors
-License: MIT
+License: MIT-NC
 
 Files: upstream/wind-splat
 Copyright: 2026 WindSplat contributors
@@ -176,6 +176,11 @@ License: MIT
 Comment:
  Statically linked IEEE CRC-32 implementation (dual-licensed MIT OR Apache-2.0;
  redistributed under MIT).
+
+License: MIT-NC
+EOF
+    sed 's/^$/./; s/^/ /' "${LICENSE_SRC}" >> "${dst}"
+    cat >> "${dst}" <<'EOF'
 
 License: MIT
  Permission is hereby granted, free of charge, to any person obtaining a copy

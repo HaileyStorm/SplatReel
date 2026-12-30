@@ -1,7 +1,8 @@
 /*
  * SubWindSplat C99 FFI header
  * Copyright (c) 2026 Sub-Net e.U. and SubWindSplat contributors
- * SPDX-License-Identifier: MIT
+ * SPDX-License-Identifier: LicenseRef-MIT-NC
+ * See LICENSE for full MIT-NC terms.
  */
 
 #ifndef SUB_WINDSPLAT_H
@@ -16,8 +17,8 @@ extern "C" {
 
 #define SUB_WSP_VERSION_MAJOR 0
 #define SUB_WSP_VERSION_MINOR 9
-#define SUB_WSP_VERSION_PATCH 0
-#define SUB_WSP_VERSION_STRING "0.9.0"
+#define SUB_WSP_VERSION_PATCH 1
+#define SUB_WSP_VERSION_STRING "0.9.1"
 
 /* Return codes for functions returning int32_t. */
 #define SUB_WSP_OK 0
@@ -73,7 +74,7 @@ typedef struct SubWspEntryInfo {
 } SubWspEntryInfo;
 
 /*
- * Return the static NUL-terminated library version string (e.g. "0.9.0").
+ * Return the static NUL-terminated library version string (e.g. "0.9.1").
  * Does not modify sub_wsp_last_error().
  */
 const char *sub_wsp_version(void);

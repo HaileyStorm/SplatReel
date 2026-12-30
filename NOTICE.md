@@ -1,6 +1,6 @@
 # Credits and licenses
 
-SubWindSplat is licensed under the [MIT license](LICENSE).
+SubWindSplat is licensed under the [MIT-NC license](LICENSE) (MIT with No-Claude / Anthropic Exclusion).
 
 SubWindSplat is a bit-exact Rust re-implementation of the **WindSplat** (`WSP2`–`WSP6`, `v0.6.0`) lossless animated splat container format and codec (<https://github.com/waltwildwest/wind-splat>), originally developed by the WindSplat contributors under the MIT license:
 

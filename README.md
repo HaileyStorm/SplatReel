@@ -2,7 +2,7 @@
 
 **SubWindSplat** is a pure-Rust (`#![no_std]` + `alloc`), MIT-NC-licensed, **100% SHA-256 bit-exact** re-implementation of [WindSplat](https://github.com/waltwildwest/wind-splat) (`WSP2`–`WSP6`), a lossless random-seek codec for animated Gaussian splat sequences.
 
-| Metric | Upstream C++17 `v0.6.0` | **SubWindSplat `v0.9.0`** | Speedup |
+| Metric | Upstream C++17 `v0.6.0` | **SubWindSplat `v0.9.1`** | Speedup |
 |---|---:|---:|---:|
 | `koi.wsp` decode (`WSP2`, `zstd`) | `2.20 ms` (`210.8 ms` pass) | **`0.20 ms`** (`20.4 ms` pass, `195.7× RT`) | **`10.31×`** |
 | `showa.wsp` decode (`WSP6`, `zstd`) | `6.30 ms` (`298.2 ms` pass) | **`2.81 ms`** (`132.8 ms` pass, `45.2× RT`) | **`2.25×`** |
@@ -73,6 +73,7 @@ Parallel encode (`parallel::*`, `rayon` feature) streams in bounded GOP windows 
 | **SubWindSplat `v0.7.1`** *(zero-copy `WSA1` stages, radix sort, `40.30×` / `5.15 ms` dec, coalesced WGSL)* | **`2.81 ms` / `132.8 ms` (`2.25×`)** | **`0.20 ms` / `20.4 ms` (`10.31×`)** | **`2.23 ms` / `107.0 ms` (`2.07×`)** | **`3.62 s` / `0.58 s` (`8.66×`)** |
 | **SubWindSplat `v0.8.0`** *(runtime SIMD `AVX2`/`SSE2`/`NEON`/`wasm32+simd128`, `8.91 ms` map prep, `0.73 ms` GPU-feed dec, full WGSL unpredict→dequant)* | **`2.81 ms` / `132.8 ms` (`2.25×`)** | **`0.20 ms` / `20.4 ms` (`10.31×`)** | **`2.23 ms` / `107.0 ms` (`2.07×`)** | **`3.62 s` / `0.58 s` (`8.66×`)** |
 | **SubWindSplat `v0.9.0`** *(progressive `WSAP` `41.18×` / `88 KB` 100%-silhouette Layer 0, `AtlasDepthSorter` WGSL radix sort, `AtlasGpuEncoder`, `ProgressiveAtlasDecoder`)* | **`2.81 ms` / `132.8 ms` (`2.25×`)** | **`0.20 ms` / `20.4 ms` (`10.31×`)** | **`2.23 ms` / `107.0 ms` (`2.07×`)** | **`3.62 s` / `0.58 s` (`8.66×`)** |
+| **SubWindSplat `v0.9.1`** *(audit hardening: full-`usize` sort keys, `64 MiB` `WSAP` DoS cap, WebGPU §14.1 non-aliasing depth sort, channel-major PLY SH1, `1.63 ms` L0 / `6.78 ms` stream dec, `MIT-NC` packaging)* | **`2.81 ms` / `132.8 ms` (`2.25×`)** | **`0.20 ms` / `20.4 ms` (`10.31×`)** | **`2.23 ms` / `107.0 ms` (`2.07×`)** | **`3.62 s` / `0.58 s` (`8.66×`)** |
 
 ### Portable WGSL GPU Compute (`sub-windsplat-wgpu`, RTX 4080 SUPER Vulkan)
 
@@ -205,9 +206,9 @@ Verified `linux-amd64` release benchmark (`sub-windsplat atlas-bench --assert-ga
 | Exterior silhouette retention (`50%` budget) | `100.00%` | `100.00%` | **`100.00%`** (`4,008 / 4,008`) vs `59.26%` global top-k | Maintained |
 | Quantization & handedness | `0.033 mm` | `0.033 mm`, `0.999990` | **`0.033 mm`, `min \|q·q̂\| = 0.999990`, `\|det(R) - 1\| <= 3.50e-5`** | 4-landmark PASS |
 
-**Progressive LOD Streaming (`WSAP`, `v0.9.0`, verified on `linux-amd64` 100k → 50k splats, 3 layers `[0.15, 0.35, 0.50]`):**
-- **Total `WSAP` size:** **`573,138 B` (`0.573 MB`, `41.18×` vs PLY)** across 3 concatenated standard `WSA1` v1 layers with CRC-32C framing and incremental chunk decoding (`ProgressiveStreamDecoder`).
-- **Layer 0 (base silhouette):** **`88,219 B` (`15.4%` of total bytes)** retains **`100.00%` (`4,008 / 4,008`)** of occupied exterior silhouette coarse cells and decodes in **`2.50 ms`** before refinement layers finish downloading.
+**Progressive LOD Streaming (`WSAP`, `v0.9.0+`, verified on `v0.9.1` `linux-amd64` 100k → 50k splats, 3 layers `[0.15, 0.35, 0.50]`):**
+- **Total `WSAP` size:** **`573,129 B` (`0.573 MB`, `41.18×` vs PLY)** across 3 concatenated standard `WSA1` v1 layers with CRC-32C framing, bounded `64 MiB` incremental stream decoding (`ProgressiveStreamDecoder`), and `6.78 ms` full 3-layer stream decode.
+- **Layer 0 (base silhouette):** **`88,209 B` (`15.4%` of total bytes)** retains **`100.00%` (`4,008 / 4,008`)** of occupied exterior silhouette coarse cells and decodes in **`1.63 ms`** before refinement layers finish downloading.
 
 ```bash
 # Pack a 3DGS .ply asset (or a deterministic synthetic object cloud) to WSA1
