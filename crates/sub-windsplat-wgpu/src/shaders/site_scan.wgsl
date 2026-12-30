@@ -9,7 +9,7 @@ struct ScanParams {
     offset: u32,
     len: u32,
     mode: u32, // 0 = slope, 1 = depth
-    _pad: u32,
+    anchor_count: u32,
 };
 
 struct ComputeSite {
@@ -59,6 +59,7 @@ fn site_scan_local(
         let i = params.offset + k;
         let s = sites[i];
         let link = s.link & 0x00ffffffu;
+        let has_link = link != 0u && link <= params.offset;
 
         if (params.mode == 0u) {
             // Slope segmented scan: reference != 0 resets slope run from anchor_surfaces.
@@ -67,8 +68,10 @@ fn site_scan_local(
             var base_surf = 0u;
             if (ref_idx != 0u) {
                 flag = 1u;
-                base_surf = anchor_surfaces[ref_idx - 1u];
-            } else if (link != 0u) {
+                if (ref_idx <= params.anchor_count) {
+                    base_surf = anchor_surfaces[ref_idx - 1u];
+                }
+            } else if (has_link) {
                 flag = 1u;
                 base_surf = surfaces[link - 1u];
             } else if (k == 0u) {
@@ -82,7 +85,7 @@ fn site_scan_local(
             val = dx | (dy << 8u) | (flag << 16u);
         } else {
             // Depth segmented scan: reference NEVER resets depth; only link != 0 or slice head resets.
-            let j = select(i, link, link != 0u);
+            let j = select(i, link, has_link);
             var prev_surf = 0u;
             var at = 0u;
             if (j != 0u) {
@@ -102,7 +105,7 @@ fn site_scan_local(
 
             var flag = 0u;
             var base_z = 0u;
-            if (link != 0u) {
+            if (has_link) {
                 flag = 1u;
                 base_z = surfaces[link - 1u] & 0xffffu;
             } else if (k == 0u) {

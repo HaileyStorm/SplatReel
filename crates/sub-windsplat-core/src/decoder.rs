@@ -26,7 +26,7 @@ pub struct Decoder<S: StreamSource, D: FrameDecoder> {
     pub(crate) raw_len: usize,
     pub(crate) anchor: Pose,
     pub(crate) working: Pose,
-    pub(crate) reference: Option<Box<lattice::Lookup>>,
+    pub(crate) reference: Option<Box<lattice::DecodeLookup>>,
     pub(crate) scratch: lattice::Workspace,
     pub(crate) key_count: u32,
     pub(crate) delta_count: u32,
@@ -34,6 +34,7 @@ pub struct Decoder<S: StreamSource, D: FrameDecoder> {
     pub(crate) raw_peak: u32,
     pub(crate) tree: Option<Box<forest::Map>>,
     pub(crate) cached: u32,
+    pub(crate) full_site_ids: bool,
 }
 
 impl<S: StreamSource, D: FrameDecoder> Decoder<S, D> {
@@ -60,6 +61,7 @@ impl<S: StreamSource, D: FrameDecoder> Decoder<S, D> {
             raw_peak: parsed.raw_peak,
             tree: None,
             cached: u32::MAX,
+            full_site_ids: false,
         })
     }
 
@@ -197,7 +199,7 @@ impl<S: StreamSource, D: FrameDecoder> Decoder<S, D> {
             self.anchor.unsorted_guide.clear();
             self.anchor.guide.clear();
             if e.lattice {
-                lattice::unpack_with_keep_tree(
+                lattice::unpack_decoded(
                     raw_slice,
                     e.count as usize,
                     grid,
@@ -210,6 +212,7 @@ impl<S: StreamSource, D: FrameDecoder> Decoder<S, D> {
                     &mut self.scratch,
                     capture_inspect,
                     preserve,
+                    self.full_site_ids,
                 )?;
             } else if e.spatial {
                 let empty = Vec::new();
@@ -229,7 +232,7 @@ impl<S: StreamSource, D: FrameDecoder> Decoder<S, D> {
             self.working.unsorted_guide.clear();
             self.working.guide.clear();
             if e.lattice {
-                lattice::unpack_with_keep_tree(
+                lattice::unpack_decoded(
                     raw_slice,
                     e.count as usize,
                     grid,
@@ -242,6 +245,7 @@ impl<S: StreamSource, D: FrameDecoder> Decoder<S, D> {
                     &mut self.scratch,
                     capture_inspect,
                     false,
+                    self.full_site_ids,
                 )?;
             } else if e.spatial {
                 undo_spatial_with_scratch(

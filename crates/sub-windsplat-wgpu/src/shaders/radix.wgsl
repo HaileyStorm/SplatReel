@@ -52,7 +52,7 @@ fn init_keys(@builtin(global_invocation_id) gid: vec3<u32>) {
         surf = s.surface;
         surfaces[i] = surf;
     }
-    let group = s.shape & 0xffu;
+    let group = s.shape & 0x7u;
     let z = surf & 0xffffu;
     let key = (group << 16u) | (0xffffu - z);
     pairs_out[i] = KeyIdx(key, i);

@@ -185,7 +185,9 @@ pub(crate) fn accelerate_packet<E: FrameEncoder>(
             if let Some(pr) = prior {
                 current.reset_walk(Some(pr));
                 let guided_tree = current.encode_batch_prebuilt()?;
-                try_tree(&guided_tree, true)?;
+                if guided_tree != self_tree {
+                    try_tree(&guided_tree, true)?;
+                }
             }
         }
     }
@@ -198,27 +200,14 @@ pub(crate) fn accelerate_packet<E: FrameEncoder>(
     }
 }
 
-#[derive(Clone, Copy)]
-struct Samples {
-    base: [u32; 64],
-    refinement: [u32; 64],
-}
-
-impl Default for Samples {
-    fn default() -> Self {
-        Self {
-            base: [0; 64],
-            refinement: [0; 64],
-        }
-    }
-}
-
 #[derive(Default)]
 struct Directory {
     pitch: u32,
     head: u32,
     offsets: Vec<u32>,
-    cells: Vec<Samples>,
+    base_cells: Vec<[u32; 64]>,
+    ink_cells: Vec<[u32; 64]>,
+    has_ink: bool,
     row_ref: Vec<u32>,
     row_y: Vec<u32>,
 }
@@ -231,18 +220,28 @@ impl Directory {
         self.row_y.resize(width as usize, 0);
     }
 
-    fn reset(&mut self, g: Grid, count: u32) {
+    fn reset(&mut self, g: Grid, count: u32, alloc_ink: bool) {
         self.pitch = g.width / 8 + 2;
         self.offsets.clear();
         self.offsets
             .resize(((g.height / 8 + 2) * self.pitch) as usize, 0);
-        self.cells.clear();
-        self.cells.push(Samples::default());
+        self.base_cells.clear();
+        self.base_cells.push([0; 64]);
+        self.has_ink = alloc_ink;
+        if alloc_ink {
+            self.ink_cells.clear();
+            self.ink_cells.push([0; 64]);
+        }
         self.head = 0;
         let est = (count / 24) as usize;
-        if self.cells.capacity() < est {
+        if self.base_cells.capacity() < est {
             let cap = ((g.grid / 64 + 1) as usize).min((count / 20 + 1) as usize);
-            self.cells.reserve(cap.saturating_sub(self.cells.len()));
+            self.base_cells
+                .reserve(cap.saturating_sub(self.base_cells.len()));
+            if alloc_ink {
+                self.ink_cells
+                    .reserve(cap.saturating_sub(self.ink_cells.len()));
+            }
         }
     }
 
@@ -258,7 +257,10 @@ impl Directory {
             self.head += 1;
             i = self.head;
             self.offsets[t] = i;
-            self.cells.push(Samples::default());
+            self.base_cells.push([0; 64]);
+            if self.has_ink {
+                self.ink_cells.push([0; 64]);
+            }
         }
         i as usize
     }
@@ -270,12 +272,16 @@ impl Directory {
 
     #[inline(always)]
     fn get<const INK: bool>(&self, x: i32, y: i32) -> u32 {
-        let q = &self.cells[self.offsets[self.tile(x, y)] as usize];
+        let cell = self.offsets[self.tile(x, y)] as usize;
         let idx = Self::at(x, y);
         if INK {
-            q.refinement[idx]
+            if self.has_ink {
+                self.ink_cells[cell][idx]
+            } else {
+                0
+            }
         } else {
-            q.base[idx]
+            self.base_cells[cell][idx]
         }
     }
 
@@ -283,26 +289,26 @@ impl Directory {
     fn put<const INK: bool>(&mut self, v: u32, x: i32, y: i32, length: i32) {
         let t = self.tile(x, y);
         let cell_idx = self.touch(t);
-        let q = &mut self.cells[cell_idx];
         if INK {
-            q.refinement[Self::at(x, y)] = v;
+            self.ink_cells[cell_idx][Self::at(x, y)] = v;
         } else {
+            let q = &mut self.base_cells[cell_idx];
             let base = Self::at(x & -length, y & -length);
             if length == 1 {
-                q.base[base] = v;
+                q[base] = v;
                 return;
             }
             if length == 2 {
-                q.base[base] = v;
-                q.base[base + 1] = v;
-                q.base[base + 8] = v;
-                q.base[base + 9] = v;
+                q[base] = v;
+                q[base + 1] = v;
+                q[base + 8] = v;
+                q[base + 9] = v;
                 return;
             }
             let len = length as usize;
             for row in 0..len {
                 for col in 0..len {
-                    q.base[base + row * 8 + col] = v;
+                    q[base + row * 8 + col] = v;
                 }
             }
         }
@@ -367,7 +373,7 @@ impl Tint {
     #[inline(always)]
     fn mix(&mut self, other: Self) {
         self.r = halfway(self.r, other.r);
-        self.g = ((i32::from(self.g) + i32::from(other.g)) / 2) as u8;
+        self.g = ((u32::from(self.g) + u32::from(other.g)) >> 1) as u8;
         self.b = halfway(self.b, other.b);
     }
 
@@ -375,7 +381,9 @@ impl Tint {
     #[allow(dead_code)]
     fn nudge(&mut self, other: Self) {
         self.r = lattice::nudge(self.r, other.r);
-        self.g = (i32::from(self.g) + (i32::from(other.g) - i32::from(self.g)) / 3) as u8;
+        self.g = self
+            .g
+            .wrapping_add(lattice::div3_trunc(i32::from(other.g) - i32::from(self.g)) as u8);
         self.b = lattice::nudge(self.b, other.b);
     }
 }
@@ -491,9 +499,9 @@ fn rebuild<const INK: bool, const DELTA: bool, const DEVICE_DEPTH: bool>(
         if INK && parent != 0 {
             let under = sites[(parent - 1) as usize];
             pred.r = lattice::nudge(pred.r, (under.pigment) as u8);
-            pred.g = (i32::from(pred.g)
-                + (i32::from((under.pigment >> 8) as u8) - i32::from(pred.g)) / 3)
-                as u8;
+            pred.g = pred.g.wrapping_add(lattice::div3_trunc(
+                i32::from((under.pigment >> 8) as u8) - i32::from(pred.g),
+            ) as u8);
             pred.b = lattice::nudge(pred.b, (under.pigment >> 16) as u8);
             if separation(xy, under.xy) <= separation(xy, sites[i - 1].xy) {
                 link = parent;
@@ -711,7 +719,7 @@ impl<S: StreamSource, D: FrameDecoder> ComputeInput<S, D> {
         let anchor_slice = anchor.unwrap_or(&[]);
 
         if key {
-            self.anchor_dir.reset(grid, e.count);
+            self.anchor_dir.reset(grid, e.count, in_res.split < n);
             let dummy = Directory::default();
             if device_depth {
                 rebuild::<false, false, true>(
@@ -765,7 +773,7 @@ impl<S: StreamSource, D: FrameDecoder> ComputeInput<S, D> {
                 )?;
             }
         } else {
-            self.delta_dir.reset(grid, e.count);
+            self.delta_dir.reset(grid, e.count, false);
             if device_depth {
                 rebuild::<false, true, true>(
                     grid,

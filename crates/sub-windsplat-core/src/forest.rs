@@ -407,28 +407,35 @@ impl<'a> Walker<'a> {
     #[inline(always)]
     fn address(&mut self, val: u32, x: u32, y: u32, extent: u32) -> Result<()> {
         check(self.i < self.n, "Too many tree sites")?;
+        let i = self.i;
+        let n = self.n;
         let raw = self
             .raw
             .as_deref_mut()
             .ok_or(crate::Error::Invalid("Missing raw buffer"))?;
-        raw[self.i] = val as u8;
         if let Some(ref mut direct) = self.direct {
-            direct[self.i] = (x * 16 + extent * 8) | ((y * 16 + extent * 8) << 16);
+            // SAFETY: `validate_decode` verified `raw.len() >= n` and `direct.len() >= n`,
+            // and `i < n` was checked above.
+            unsafe {
+                *raw.get_unchecked_mut(i) = val as u8;
+                *direct.get_unchecked_mut(i) = (x * 16 + extent * 8) | ((y * 16 + extent * 8) << 16);
+            }
             return Ok(());
         }
-        raw[self.i + self.n] = (val >> 8) as u8;
-        raw[self.i + 2 * self.n] = (val >> 16) as u8;
+        // SAFETY: `validate_decode` verified `raw.len() >= 3 * n`, and `i < n`.
+        unsafe {
+            *raw.get_unchecked_mut(i) = val as u8;
+            *raw.get_unchecked_mut(i + n) = (val >> 8) as u8;
+            *raw.get_unchecked_mut(i + 2 * n) = (val >> 16) as u8;
+        }
         Ok(())
     }
 
     #[inline(always)]
-    fn reference(&self, x: u32, y: u32, k: u32) -> usize {
-        let Some(past) = self.past else {
-            return 0;
-        };
-        let rx = x as i32 + self.vec.x + ((1i32 << k) >> 1);
-        let ry = y as i32 + self.vec.y + ((1i32 << k) >> 1);
-        if (rx as u32) >= self.g.width || (ry as u32) >= self.g.height {
+    fn reference_past(past: &Map, g: Grid, vec: Vec2, x: u32, y: u32, k: u32) -> usize {
+        let rx = x as i32 + vec.x + ((1i32 << k) >> 1);
+        let ry = y as i32 + vec.y + ((1i32 << k) >> 1);
+        if (rx as u32) >= g.width || (ry as u32) >= g.height {
             return 0;
         }
         let value = past.tree[past.index(rx as u32, ry as u32, k)];
@@ -441,7 +448,16 @@ impl<'a> Walker<'a> {
         }
     }
 
-    fn walk<const K: u32, C: TreeCoder>(
+    #[inline(always)]
+    fn node_state<const K: u32>(v: u8) -> usize {
+        if K == 0 {
+            (v >> 7) as usize
+        } else {
+            Map::state(v, K)
+        }
+    }
+
+    fn walk<const K: u32, const HAS_PAST: bool, C: TreeCoder>(
         &mut self,
         coder: &mut C,
         x: u32,
@@ -450,22 +466,34 @@ impl<'a> Walker<'a> {
         full: bool,
     ) -> Result<()> {
         let idx = self.map.index(x, y, K);
-        let v = self.map.tree[idx];
-        let mut state = Map::state(v, K);
+        let mut state = if C::READ {
+            0
+        } else {
+            Self::node_state::<K>(self.map.tree[idx])
+        };
         if full && K == 0 {
             state = 1;
         } else {
             let l = if x != 0 {
-                Map::state(self.map.tree[idx - 1], K)
+                Self::node_state::<K>(self.map.tree[idx - 1])
             } else {
                 0
             };
             let t = if y != 0 {
-                Map::state(self.map.tree[idx - (self.g.width >> K) as usize], K)
+                Self::node_state::<K>(self.map.tree[idx - (self.g.width >> K) as usize])
             } else {
                 0
             };
-            let prior = self.reference(x, y, K);
+            let prior = if HAS_PAST {
+                // SAFETY / invariant: `HAS_PAST` is only `true` when `self.past.is_some()`.
+                if let Some(past) = self.past {
+                    Self::reference_past(past, self.g, self.vec, x, y, K)
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
             let model = (K as usize) * 48 + prior * 16 + l + 4 * t;
             if !full && !coder.bit(model, state != 0)? {
                 return Ok(());
@@ -513,22 +541,40 @@ impl<'a> Walker<'a> {
             let child_full = state == 2;
             match K {
                 3 => {
-                    self.walk::<2, C>(coder, x, y, start, child_full)?;
-                    self.walk::<2, C>(coder, x + half, y, start + step, child_full)?;
-                    self.walk::<2, C>(coder, x, y + half, start + 2 * step, child_full)?;
-                    self.walk::<2, C>(coder, x + half, y + half, start + 3 * step, child_full)?;
+                    self.walk::<2, HAS_PAST, C>(coder, x, y, start, child_full)?;
+                    self.walk::<2, HAS_PAST, C>(coder, x + half, y, start + step, child_full)?;
+                    self.walk::<2, HAS_PAST, C>(coder, x, y + half, start + 2 * step, child_full)?;
+                    self.walk::<2, HAS_PAST, C>(
+                        coder,
+                        x + half,
+                        y + half,
+                        start + 3 * step,
+                        child_full,
+                    )?;
                 }
                 2 => {
-                    self.walk::<1, C>(coder, x, y, start, child_full)?;
-                    self.walk::<1, C>(coder, x + half, y, start + step, child_full)?;
-                    self.walk::<1, C>(coder, x, y + half, start + 2 * step, child_full)?;
-                    self.walk::<1, C>(coder, x + half, y + half, start + 3 * step, child_full)?;
+                    self.walk::<1, HAS_PAST, C>(coder, x, y, start, child_full)?;
+                    self.walk::<1, HAS_PAST, C>(coder, x + half, y, start + step, child_full)?;
+                    self.walk::<1, HAS_PAST, C>(coder, x, y + half, start + 2 * step, child_full)?;
+                    self.walk::<1, HAS_PAST, C>(
+                        coder,
+                        x + half,
+                        y + half,
+                        start + 3 * step,
+                        child_full,
+                    )?;
                 }
                 1 => {
-                    self.walk::<0, C>(coder, x, y, start, child_full)?;
-                    self.walk::<0, C>(coder, x + half, y, start + step, child_full)?;
-                    self.walk::<0, C>(coder, x, y + half, start + 2 * step, child_full)?;
-                    self.walk::<0, C>(coder, x + half, y + half, start + 3 * step, child_full)?;
+                    self.walk::<0, HAS_PAST, C>(coder, x, y, start, child_full)?;
+                    self.walk::<0, HAS_PAST, C>(coder, x + half, y, start + step, child_full)?;
+                    self.walk::<0, HAS_PAST, C>(coder, x, y + half, start + 2 * step, child_full)?;
+                    self.walk::<0, HAS_PAST, C>(
+                        coder,
+                        x + half,
+                        y + half,
+                        start + 3 * step,
+                        child_full,
+                    )?;
                 }
                 _ => unreachable!(),
             }
@@ -587,13 +633,13 @@ impl<'a> Walker<'a> {
         Ok(())
     }
 
-    fn base_layer<C: TreeCoder>(&mut self, coder: &mut C) -> Result<()> {
+    fn base_layer_inner<const HAS_PAST: bool, C: TreeCoder>(&mut self, coder: &mut C) -> Result<()> {
         let mut start = 0u32;
         let mut y = 0u32;
         while y < self.g.height {
             let mut x = 0u32;
             while x < self.g.width {
-                if self.past.is_some() {
+                if HAS_PAST {
                     let tile = ((y / self.field.span) * self.field.cols + x / self.field.span)
                         as usize;
                     self.vec = if self.field.data[tile + 2 * self.field.count] != 0 {
@@ -602,7 +648,7 @@ impl<'a> Walker<'a> {
                         Vec2::default()
                     };
                 }
-                self.walk::<3, C>(coder, x, y, start, false)?;
+                self.walk::<3, HAS_PAST, C>(coder, x, y, start, false)?;
                 x += 8;
                 start += 64;
             }
@@ -611,7 +657,18 @@ impl<'a> Walker<'a> {
         check(self.i == self.split, "Missing tree leaves")
     }
 
-    fn contour_layer<C: TreeCoder>(&mut self, coder: &mut C) -> Result<bool> {
+    fn base_layer<C: TreeCoder>(&mut self, coder: &mut C) -> Result<()> {
+        if self.past.is_some() {
+            self.base_layer_inner::<true, C>(coder)
+        } else {
+            self.base_layer_inner::<false, C>(coder)
+        }
+    }
+
+    fn contour_layer_inner<const HAS_PAST: bool, C: TreeCoder>(
+        &mut self,
+        coder: &mut C,
+    ) -> Result<bool> {
         let w = (self.g.width / 8) as usize;
         let mut prev_row = vec![0u64; w];
         let mut cur_row = vec![0u64; w];
@@ -679,13 +736,14 @@ impl<'a> Walker<'a> {
             }
 
             let tile_row_base = (y as usize / 8) * w;
+            let mut strip_any = false;
             for tx in 0..w {
                 let x = (tx as u32) * 8;
                 let root = self.map.tree[self.map.base[3] + tile_row_base + tx];
                 if root == 0 {
                     continue;
                 }
-                if self.past.is_some() {
+                if HAS_PAST {
                     let t = ((y / self.field.span) * self.field.cols + x / self.field.span)
                         as usize;
                     self.vec = if self.field.data[t + 2 * self.field.count] != 0 {
@@ -702,15 +760,22 @@ impl<'a> Walker<'a> {
                 if !coder.bit(784 + model, value != 0)? {
                     continue;
                 }
+                strip_any = true;
                 let root_leaf = usize::from(root == LEAF);
                 let mut recovered = 0u64;
                 let mut up = (top >> 56) as u32;
                 let row_model_base = 800 + 4 * root_state;
                 for j in 0..8u32 {
                     let row = ((value >> (8 * j)) & 255) as u32;
-                    let prev = match self.past {
-                        Some(past) => past.line(x as i32 + self.vec.x, (y + j) as i32 + self.vec.y),
-                        None => 0,
+                    let prev = if HAS_PAST {
+                        match self.past {
+                            Some(past) => {
+                                past.line(x as i32 + self.vec.x, (y + j) as i32 + self.vec.y)
+                            }
+                            None => 0,
+                        }
+                    } else {
+                        0
                     };
                     let mut l = ((left >> (8 * j + 7)) & 1) as usize;
                     let mut line = 0u32;
@@ -720,22 +785,30 @@ impl<'a> Walker<'a> {
                         let row1 = self.map.base[1] + ((py >> 1) * row_width1 + (x >> 1)) as usize;
                         let row2 = self.map.base[2] + ((py >> 2) * row_width2 + (x >> 2)) as usize;
                         let tree = &self.map.tree;
+                        let t0 = &tree[row0..row0 + 8];
+                        let t1 = &tree[row1..row1 + 4];
+                        let t2 = &tree[row2..row2 + 2];
+                        let r2_0 = 2 * usize::from(t2[0] >> 7);
+                        let r2_1 = 2 * usize::from(t2[1] >> 7);
                         let up_shifted = up << 1;
-                        for col in 0..8u32 {
-                            let c = col as usize;
+                        let mut col_base = [0usize; 8];
+                        for c in 0..8usize {
                             let k = 4usize
-                                - 4 * usize::from(tree[row0 + c] >> 7)
-                                - 3 * usize::from(tree[row1 + (c >> 1)] >> 7)
-                                - 2 * usize::from(tree[row2 + (c >> 2)] >> 7)
+                                - 4 * usize::from(t0[c] >> 7)
+                                - 3 * usize::from(t1[c >> 1] >> 7)
+                                - if c < 4 { r2_0 } else { r2_1 }
                                 - root_leaf;
-                            let neighborhood = ((up_shifted >> col) & 7) as usize;
-                            let index = 816
-                                + 32 * k
-                                + 4 * neighborhood
-                                + l
-                                + 160 * (((prev >> col) & 1) as usize);
-                            let hit = coder.bit(index, ((row >> col) & 1) != 0)?;
-                            line |= u32::from(hit) << col;
+                            let neighborhood = ((up_shifted >> c) & 7) as usize;
+                            let prev_off = if HAS_PAST {
+                                160 * (((prev >> c) & 1) as usize)
+                            } else {
+                                0
+                            };
+                            col_base[c] = 816 + 32 * k + 4 * neighborhood + prev_off;
+                        }
+                        for (c, &base_m) in col_base.iter().enumerate() {
+                            let hit = coder.bit(base_m + l, ((row >> c) & 1) != 0)?;
+                            line |= u32::from(hit) << c;
                             l = (l * 2 + usize::from(hit)) & 3;
                         }
                         check(line != 0, "Empty ink line")?;
@@ -752,7 +825,7 @@ impl<'a> Walker<'a> {
                 }
             }
 
-            if C::READ {
+            if C::READ && strip_any {
                 for j in 0..8u32 {
                     let py = y + j;
                     let shift_j = j * 8;
@@ -778,6 +851,14 @@ impl<'a> Walker<'a> {
         }
         self.tally.ink = (self.n - self.split) as u64;
         Ok(true)
+    }
+
+    fn contour_layer<C: TreeCoder>(&mut self, coder: &mut C) -> Result<bool> {
+        if self.past.is_some() {
+            self.contour_layer_inner::<true, C>(coder)
+        } else {
+            self.contour_layer_inner::<false, C>(coder)
+        }
     }
 
     /// Encode with WSP5 adaptive binary range coder assuming `self.map` is already built.
@@ -834,7 +915,16 @@ impl<'a> Walker<'a> {
         self.validate_decode()?;
         let mut reader = BatchDecoder::new(src)?;
         self.base_layer(&mut reader)?;
-        self.contour_layer(&mut reader)?;
+        if self.split == self.n && reader.ink_roots_all_zero() {
+            if self.mark_ink {
+                self.map.ink.clear();
+                self.map.ink.resize((self.g.grid / 8) as usize, 0);
+            }
+            self.cursor = 0;
+            self.tally.ink = 0;
+        } else {
+            self.contour_layer(&mut reader)?;
+        }
         reader.finish()
     }
 }

@@ -123,9 +123,12 @@ pub(crate) fn optimize_tree_packet<E: FrameEncoder>(
                 Ok(())
             };
 
+            let same_tree = guided_tree == self_tree;
             attempt(&self_tree, 0, None, z, &mut best, &mut coding)?;
             spatial = best.len() as u64;
-            attempt(&guided_tree, 8, None, z, &mut best, &mut coding)?;
+            if !same_tree {
+                attempt(&guided_tree, 8, None, z, &mut best, &mut coding)?;
+            }
             temporal = best.len() as u64;
 
             let mut local_residual = Vec::new();
@@ -148,7 +151,9 @@ pub(crate) fn optimize_tree_packet<E: FrameEncoder>(
             };
             let detail = rans::context::encode::<true>(residual_slice, n, split, false);
             attempt(&self_tree, 16, Some(&detail), z, &mut best, &mut coding)?;
-            attempt(&guided_tree, 24, Some(&detail), z, &mut best, &mut coding)?;
+            if !same_tree {
+                attempt(&guided_tree, 24, Some(&detail), z, &mut best, &mut coding)?;
+            }
         } else {
             *map_storage = current.map.tree;
         }

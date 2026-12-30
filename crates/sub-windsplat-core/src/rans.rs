@@ -25,13 +25,36 @@ fn rans_div(x: u32, width: u32) -> u32 {
     ((u64::from(x) * RECIP_U64[width as usize]) >> 44) as u32
 }
 
+/// Keep a scalar `u32` rANS state in a general-purpose integer register on `x86_64` targets
+/// with `sse4.1`+ (e.g. `target-cpu=native` on Zen 4), preventing LLVM's SLP vectorizer from
+/// packing `[s0..s3]` into XMM registers and emitting `vpgatherqd` + `vpextrd`/`vpinsrd`
+/// cross-domain round-trips. Zero instructions are emitted.
+#[inline(always)]
+fn pin_gpr(#[allow(unused_mut)] mut x: u32) -> u32 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse4.1"))]
+    // SAFETY: Empty inline asm comment with `pure, nomem, nostack, preserves_flags` is a pure
+    // register-class constraint that preserves `x` with zero emitted instructions.
+    unsafe {
+        core::arch::asm!(
+            "/* {0:e} */",
+            inout(reg) x,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+    }
+    x
+}
+
 /// Branchless single-load 4-lane backward 16-bit rANS refill.
 ///
 /// Callers must guarantee `*pos >= 8` and `*pos <= src.len()`.
 #[inline(always)]
 fn refill4(src: &[u8], pos: &mut usize, s0: &mut u32, s1: &mut u32, s2: &mut u32, s3: &mut u32) {
     let p = *pos;
-    let word = u64::from_le_bytes(src[p - 8..p].try_into().unwrap());
+    debug_assert!(p >= 8 && p <= src.len());
+    // SAFETY: Callers validate `p >= at >= 8` and `p <= src.len()` before every call.
+    let word = u64::from_le(unsafe {
+        core::ptr::read_unaligned(src.as_ptr().add(p - 8).cast::<u64>())
+    });
     let r0 = *s0 < paint::LOWER;
     let r1 = *s1 < paint::LOWER;
     let r2 = *s2 < paint::LOWER;
@@ -43,10 +66,10 @@ fn refill4(src: &[u8], pos: &mut usize, s0: &mut u32, s1: &mut u32, s2: &mut u32
     let w1 = ((word >> (48 - 16 * c1)) as u32) & 0xFFFF;
     let w2 = ((word >> (48 - 16 * c2)) as u32) & 0xFFFF;
     let w3 = ((word >> (48 - 16 * c3)) as u32) & 0xFFFF;
-    *s0 = if r0 { (*s0 << 16) | w0 } else { *s0 };
-    *s1 = if r1 { (*s1 << 16) | w1 } else { *s1 };
-    *s2 = if r2 { (*s2 << 16) | w2 } else { *s2 };
-    *s3 = if r3 { (*s3 << 16) | w3 } else { *s3 };
+    *s0 = pin_gpr(if r0 { (*s0 << 16) | w0 } else { *s0 });
+    *s1 = pin_gpr(if r1 { (*s1 << 16) | w1 } else { *s1 });
+    *s2 = pin_gpr(if r2 { (*s2 << 16) | w2 } else { *s2 });
+    *s3 = pin_gpr(if r3 { (*s3 << 16) | w3 } else { *s3 });
     *pos = p - 2 * (c3 + u32::from(r3)) as usize;
 }
 
@@ -56,11 +79,37 @@ fn refill4(src: &[u8], pos: &mut usize, s0: &mut u32, s1: &mut u32, s2: &mut u32
 #[inline(always)]
 fn refill1(src: &[u8], pos: &mut usize, x: &mut u32) {
     let p = *pos;
-    let extra = u32::from(u16::from_le_bytes([src[p - 2], src[p - 1]]));
+    debug_assert!(p >= 2 && p <= src.len());
+    // SAFETY: Callers validate `p >= at >= 2` and `p <= src.len()` before every call.
+    let extra = u32::from(u16::from_le(unsafe {
+        core::ptr::read_unaligned(src.as_ptr().add(p - 2).cast::<u16>())
+    }));
     let refill = *x < paint::LOWER;
     *pos = p - 2 * usize::from(refill);
     *x = if refill { (*x << 16) | extra } else { *x };
 }
+
+static DIST8_LUT: [u8; 256] = {
+    let mut lut = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let d = if i < 256 - i { i } else { 256 - i };
+        lut[i] = d as u8;
+        i += 1;
+    }
+    lut
+};
+
+static BAND8_LUT: [u8; 256] = {
+    let mut lut = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let d = if i < 256 - i { i } else { 256 - i };
+        lut[i] = ((d > 2) as u8) + ((d > 8) as u8) + ((d > 25) as u8);
+        i += 1;
+    }
+    lut
+};
 
 /// Circular distance modulo 256.
 #[inline]
@@ -253,30 +302,35 @@ pub mod paint {
 
         let table_ptr = tables.as_ptr();
         let [mut s0, mut s1, mut s2, mut s3] = state;
+        let (r_plane, rest) = rgb[..3 * n].split_at_mut(n);
+        let (g_plane, b_plane) = rest.split_at_mut(n);
 
         // Decode green (k=0).
         if let Some(sym0) = det_sym[0] {
-            rgb[n..2 * n].fill(sym0);
+            g_plane.fill(sym0);
         } else {
+            let g_ptr = g_plane.as_mut_ptr();
             let mut i = 0usize;
             while i + 4 <= n {
                 let r0 = s0 & (TOTAL - 1);
                 let r1 = s1 & (TOTAL - 1);
                 let r2 = s2 & (TOTAL - 1);
                 let r3 = s3 & (TOTAL - 1);
-                // SAFETY: `r0..r3 < 4096 <= tables.len()`.
-                let e0 = unsafe { *table_ptr.add(r0 as usize) };
-                let e1 = unsafe { *table_ptr.add(r1 as usize) };
-                let e2 = unsafe { *table_ptr.add(r2 as usize) };
-                let e3 = unsafe { *table_ptr.add(r3 as usize) };
-                rgb[n + i] = e0 as u8;
-                rgb[n + i + 1] = e1 as u8;
-                rgb[n + i + 2] = e2 as u8;
-                rgb[n + i + 3] = e3 as u8;
-                s0 = ((e0 >> 20) + 1) * (s0 >> BITS) + r0 - ((e0 >> 8) & (TOTAL - 1));
-                s1 = ((e1 >> 20) + 1) * (s1 >> BITS) + r1 - ((e1 >> 8) & (TOTAL - 1));
-                s2 = ((e2 >> 20) + 1) * (s2 >> BITS) + r2 - ((e2 >> 8) & (TOTAL - 1));
-                s3 = ((e3 >> 20) + 1) * (s3 >> BITS) + r3 - ((e3 >> 8) & (TOTAL - 1));
+                // SAFETY: `r0..r3 < 4096 <= tables.len()`, and `i + 4 <= n == g_plane.len()`.
+                unsafe {
+                    let e0 = *table_ptr.add(r0 as usize);
+                    let e1 = *table_ptr.add(r1 as usize);
+                    let e2 = *table_ptr.add(r2 as usize);
+                    let e3 = *table_ptr.add(r3 as usize);
+                    *g_ptr.add(i) = e0 as u8;
+                    *g_ptr.add(i + 1) = e1 as u8;
+                    *g_ptr.add(i + 2) = e2 as u8;
+                    *g_ptr.add(i + 3) = e3 as u8;
+                    s0 = ((e0 >> 20) + 1) * (s0 >> BITS) + r0 - ((e0 >> 8) & (TOTAL - 1));
+                    s1 = ((e1 >> 20) + 1) * (s1 >> BITS) + r1 - ((e1 >> 8) & (TOTAL - 1));
+                    s2 = ((e2 >> 20) + 1) * (s2 >> BITS) + r2 - ((e2 >> 8) & (TOTAL - 1));
+                    s3 = ((e3 >> 20) + 1) * (s3 >> BITS) + r3 - ((e3 >> 8) & (TOTAL - 1));
+                }
                 refill4(data, &mut bytes, &mut s0, &mut s1, &mut s2, &mut s3);
                 check(bytes >= at, "Truncated paint data")?;
                 i += 4;
@@ -286,7 +340,7 @@ pub mod paint {
                 let x = &mut state[i & 3];
                 let r = *x & (TOTAL - 1);
                 let entry = tables[r as usize];
-                rgb[n + i] = entry as u8;
+                g_plane[i] = entry as u8;
                 *x = ((entry >> 20) + 1) * (*x >> BITS) + r - ((entry >> 8) & (TOTAL - 1));
                 refill1(data, &mut bytes, x);
                 i += 1;
@@ -297,40 +351,45 @@ pub mod paint {
 
         // Decode red (k=1).
         {
+            let g_ptr = g_plane.as_ptr();
+            let r_ptr = r_plane.as_mut_ptr();
             let mut i = 0usize;
             while i + 4 <= n {
-                let c0 = model(1, rgb[n + i], 0);
-                let c1 = model(1, rgb[n + i + 1], 0);
-                let c2 = model(1, rgb[n + i + 2], 0);
-                let c3 = model(1, rgb[n + i + 3], 0);
-                let r0 = s0 & (TOTAL - 1);
-                let r1 = s1 & (TOTAL - 1);
-                let r2 = s2 & (TOTAL - 1);
-                let r3 = s3 & (TOTAL - 1);
-                // SAFETY: `c0..c3 in 1..=4 < MODELS` and `r0..r3 < 4096`.
-                let e0 = unsafe { *table_ptr.add(c0 * TOTAL as usize + r0 as usize) };
-                let e1 = unsafe { *table_ptr.add(c1 * TOTAL as usize + r1 as usize) };
-                let e2 = unsafe { *table_ptr.add(c2 * TOTAL as usize + r2 as usize) };
-                let e3 = unsafe { *table_ptr.add(c3 * TOTAL as usize + r3 as usize) };
-                rgb[i] = e0 as u8;
-                rgb[i + 1] = e1 as u8;
-                rgb[i + 2] = e2 as u8;
-                rgb[i + 3] = e3 as u8;
-                s0 = ((e0 >> 20) + 1) * (s0 >> BITS) + r0 - ((e0 >> 8) & (TOTAL - 1));
-                s1 = ((e1 >> 20) + 1) * (s1 >> BITS) + r1 - ((e1 >> 8) & (TOTAL - 1));
-                s2 = ((e2 >> 20) + 1) * (s2 >> BITS) + r2 - ((e2 >> 8) & (TOTAL - 1));
-                s3 = ((e3 >> 20) + 1) * (s3 >> BITS) + r3 - ((e3 >> 8) & (TOTAL - 1));
+                // SAFETY: `i + 4 <= n == g_plane.len() == r_plane.len()`, `c0..c3 in 1..=4`,
+                // and `r0..r3 < 4096`.
+                unsafe {
+                    let c0 = 1 + usize::from(BAND8_LUT[*g_ptr.add(i) as usize]);
+                    let c1 = 1 + usize::from(BAND8_LUT[*g_ptr.add(i + 1) as usize]);
+                    let c2 = 1 + usize::from(BAND8_LUT[*g_ptr.add(i + 2) as usize]);
+                    let c3 = 1 + usize::from(BAND8_LUT[*g_ptr.add(i + 3) as usize]);
+                    let r0 = s0 & (TOTAL - 1);
+                    let r1 = s1 & (TOTAL - 1);
+                    let r2 = s2 & (TOTAL - 1);
+                    let r3 = s3 & (TOTAL - 1);
+                    let e0 = *table_ptr.add((c0 << BITS) | r0 as usize);
+                    let e1 = *table_ptr.add((c1 << BITS) | r1 as usize);
+                    let e2 = *table_ptr.add((c2 << BITS) | r2 as usize);
+                    let e3 = *table_ptr.add((c3 << BITS) | r3 as usize);
+                    *r_ptr.add(i) = e0 as u8;
+                    *r_ptr.add(i + 1) = e1 as u8;
+                    *r_ptr.add(i + 2) = e2 as u8;
+                    *r_ptr.add(i + 3) = e3 as u8;
+                    s0 = ((e0 >> 20) + 1) * (s0 >> BITS) + r0 - ((e0 >> 8) & (TOTAL - 1));
+                    s1 = ((e1 >> 20) + 1) * (s1 >> BITS) + r1 - ((e1 >> 8) & (TOTAL - 1));
+                    s2 = ((e2 >> 20) + 1) * (s2 >> BITS) + r2 - ((e2 >> 8) & (TOTAL - 1));
+                    s3 = ((e3 >> 20) + 1) * (s3 >> BITS) + r3 - ((e3 >> 8) & (TOTAL - 1));
+                }
                 refill4(data, &mut bytes, &mut s0, &mut s1, &mut s2, &mut s3);
                 check(bytes >= at, "Truncated paint data")?;
                 i += 4;
             }
             state = [s0, s1, s2, s3];
             while i < n {
-                let ctx = model(1, rgb[n + i], 0);
+                let ctx = 1 + usize::from(BAND8_LUT[g_plane[i] as usize]);
                 let x = &mut state[i & 3];
                 let r = *x & (TOTAL - 1);
                 let entry = tables[ctx * TOTAL as usize + r as usize];
-                rgb[i] = entry as u8;
+                r_plane[i] = entry as u8;
                 *x = ((entry >> 20) + 1) * (*x >> BITS) + r - ((entry >> 8) & (TOTAL - 1));
                 refill1(data, &mut bytes, x);
                 i += 1;
@@ -341,40 +400,54 @@ pub mod paint {
 
         // Decode blue (k=2).
         {
+            let g_ptr = g_plane.as_ptr();
+            let r_ptr = r_plane.as_ptr();
+            let b_ptr = b_plane.as_mut_ptr();
             let mut i = 0usize;
             while i + 4 <= n {
-                let c0 = model(2, rgb[n + i], rgb[i]);
-                let c1 = model(2, rgb[n + i + 1], rgb[i + 1]);
-                let c2 = model(2, rgb[n + i + 2], rgb[i + 2]);
-                let c3 = model(2, rgb[n + i + 3], rgb[i + 3]);
-                let r0 = s0 & (TOTAL - 1);
-                let r1 = s1 & (TOTAL - 1);
-                let r2 = s2 & (TOTAL - 1);
-                let r3 = s3 & (TOTAL - 1);
-                // SAFETY: `c0..c3 in 5..=8 < MODELS` and `r0..r3 < 4096`.
-                let e0 = unsafe { *table_ptr.add(c0 * TOTAL as usize + r0 as usize) };
-                let e1 = unsafe { *table_ptr.add(c1 * TOTAL as usize + r1 as usize) };
-                let e2 = unsafe { *table_ptr.add(c2 * TOTAL as usize + r2 as usize) };
-                let e3 = unsafe { *table_ptr.add(c3 * TOTAL as usize + r3 as usize) };
-                rgb[2 * n + i] = e0 as u8;
-                rgb[2 * n + i + 1] = e1 as u8;
-                rgb[2 * n + i + 2] = e2 as u8;
-                rgb[2 * n + i + 3] = e3 as u8;
-                s0 = ((e0 >> 20) + 1) * (s0 >> BITS) + r0 - ((e0 >> 8) & (TOTAL - 1));
-                s1 = ((e1 >> 20) + 1) * (s1 >> BITS) + r1 - ((e1 >> 8) & (TOTAL - 1));
-                s2 = ((e2 >> 20) + 1) * (s2 >> BITS) + r2 - ((e2 >> 8) & (TOTAL - 1));
-                s3 = ((e3 >> 20) + 1) * (s3 >> BITS) + r3 - ((e3 >> 8) & (TOTAL - 1));
+                // SAFETY: `i + 4 <= n == g_plane.len() == r_plane.len() == b_plane.len()`,
+                // `c0..c3 in 5..=8`, and `r0..r3 < 4096`.
+                unsafe {
+                    let g0 = u32::from(DIST8_LUT[*g_ptr.add(i) as usize]);
+                    let g1 = u32::from(DIST8_LUT[*g_ptr.add(i + 1) as usize]);
+                    let g2 = u32::from(DIST8_LUT[*g_ptr.add(i + 2) as usize]);
+                    let g3 = u32::from(DIST8_LUT[*g_ptr.add(i + 3) as usize]);
+                    let d0 = u32::from(DIST8_LUT[*r_ptr.add(i) as usize]) * 2;
+                    let d1 = u32::from(DIST8_LUT[*r_ptr.add(i + 1) as usize]) * 2;
+                    let d2 = u32::from(DIST8_LUT[*r_ptr.add(i + 2) as usize]) * 2;
+                    let d3 = u32::from(DIST8_LUT[*r_ptr.add(i + 3) as usize]) * 2;
+                    let c0 = 5 + band(g0.max(d0));
+                    let c1 = 5 + band(g1.max(d1));
+                    let c2 = 5 + band(g2.max(d2));
+                    let c3 = 5 + band(g3.max(d3));
+                    let r0 = s0 & (TOTAL - 1);
+                    let r1 = s1 & (TOTAL - 1);
+                    let r2 = s2 & (TOTAL - 1);
+                    let r3 = s3 & (TOTAL - 1);
+                    let e0 = *table_ptr.add((c0 << BITS) | r0 as usize);
+                    let e1 = *table_ptr.add((c1 << BITS) | r1 as usize);
+                    let e2 = *table_ptr.add((c2 << BITS) | r2 as usize);
+                    let e3 = *table_ptr.add((c3 << BITS) | r3 as usize);
+                    *b_ptr.add(i) = e0 as u8;
+                    *b_ptr.add(i + 1) = e1 as u8;
+                    *b_ptr.add(i + 2) = e2 as u8;
+                    *b_ptr.add(i + 3) = e3 as u8;
+                    s0 = ((e0 >> 20) + 1) * (s0 >> BITS) + r0 - ((e0 >> 8) & (TOTAL - 1));
+                    s1 = ((e1 >> 20) + 1) * (s1 >> BITS) + r1 - ((e1 >> 8) & (TOTAL - 1));
+                    s2 = ((e2 >> 20) + 1) * (s2 >> BITS) + r2 - ((e2 >> 8) & (TOTAL - 1));
+                    s3 = ((e3 >> 20) + 1) * (s3 >> BITS) + r3 - ((e3 >> 8) & (TOTAL - 1));
+                }
                 refill4(data, &mut bytes, &mut s0, &mut s1, &mut s2, &mut s3);
                 check(bytes >= at, "Truncated paint data")?;
                 i += 4;
             }
             state = [s0, s1, s2, s3];
             while i < n {
-                let ctx = model(2, rgb[n + i], rgb[i]);
+                let ctx = model(2, g_plane[i], r_plane[i]);
                 let x = &mut state[i & 3];
                 let r = *x & (TOTAL - 1);
                 let entry = tables[ctx * TOTAL as usize + r as usize];
-                rgb[2 * n + i] = entry as u8;
+                b_plane[i] = entry as u8;
                 *x = ((entry >> 20) + 1) * (*x >> BITS) + r - ((entry >> 8) & (TOTAL - 1));
                 refill1(data, &mut bytes, x);
                 i += 1;
@@ -401,8 +474,6 @@ pub mod context {
     pub const MINIMUM: usize = 512 * BANKS + 16;
     pub const EXTENDED: usize = 100;
     pub const EXPANDED: usize = EXTENDED * 512 + 16;
-    /// Maximum models owned by a single lane (`20` in `DETAIL` lanes 3 and 9 = 320 KiB L2 LUT).
-    const MAX_LANE_MODELS: usize = 20;
 
     #[inline(always)]
     const fn lane_layout<const DETAIL: bool, const LANE: usize>() -> (usize, usize, usize) {
@@ -503,28 +574,50 @@ pub mod context {
 
     /// Monotone integer search frequency allocator used by WSP6 (`accelerate`).
     pub fn refine(scale: &mut Table) {
-        let h = *scale;
-        let n: u32 = h.iter().copied().sum();
-        if n == 0 {
+        let mut active_idx = [0u8; 256];
+        let mut active_h = [0u32; 256];
+        let mut m = 0usize;
+        let mut n64 = 0u64;
+        for (j, &x) in scale.iter().enumerate() {
+            if x != 0 {
+                active_idx[m] = j as u8;
+                active_h[m] = x;
+                m += 1;
+                n64 += u64::from(x);
+            }
+        }
+        if m == 0 {
             scale[0] = TOTAL;
             return;
         }
-        let n64 = u64::from(n);
+        if m == 1 {
+            scale[active_idx[0] as usize] = TOTAL;
+            return;
+        }
+
+        // Exact 45-bit reciprocal for `a / n64` with `a = h * q + n64 / 2 < 2^45` (`q <= 4225`,
+        // `n64 <= 256 * u32::MAX < 2^40`, `a * recip < 2^58 < u64::MAX`).
+        let half = n64 >> 1;
+        let recip = (1u64 << 45) / n64;
         let slots = |value: u32, q: u32| -> u32 {
-            if value != 0 {
-                let v = ((u64::from(value) * u64::from(q) + n64 / 2) / n64) as u32;
-                v.max(1)
-            } else {
-                0
-            }
+            let a = u64::from(value) * u64::from(q) + half;
+            let mut v = (a * recip) >> 45;
+            v += u64::from(a - v * n64 >= n64);
+            (v as u32).max(1)
         };
-        let mut left = 0u32;
-        let mut right = TOTAL + 256;
+
+        // Exact bracket: `q - m/2 < S(q) <= q + m`, so `S(TOTAL - m) <= TOTAL < S(TOTAL + ceil(m/2) + 1)`.
+        let m32 = m as u32;
+        let mut left = TOTAL - m32;
+        let mut right = TOTAL + m32.div_ceil(2) + 1;
         while left + 1 < right {
             let q = (left + right) / 2;
             let mut s = 0u32;
-            for &x in &h {
+            for &x in &active_h[..m] {
                 s += slots(x, q);
+                if s > TOTAL {
+                    break;
+                }
             }
             if s <= TOTAL {
                 left = q;
@@ -532,22 +625,77 @@ pub mod context {
                 right = q;
             }
         }
+
+        let mut active_s = [0u32; 256];
         let mut used = 0u32;
-        for j in 0..h.len() {
-            scale[j] = slots(h[j], left);
-            used += scale[j];
+        for k in 0..m {
+            let v = slots(active_h[k], left);
+            active_s[k] = v;
+            used += v;
         }
-        while used < TOTAL {
-            let mut best = 0usize;
-            for j in 1..h.len() {
-                if u64::from(h[j]) * u64::from(2 * scale[best] + 1)
-                    > u64::from(h[best]) * u64::from(2 * scale[j] + 1)
-                {
-                    best = j;
+
+        let rem = TOTAL - used;
+        if rem > 0 {
+            if rem <= 4 {
+                for _ in 0..rem {
+                    let mut best = 0usize;
+                    for k in 1..m {
+                        if u64::from(active_h[k]) * u64::from(2 * active_s[best] + 1)
+                            > u64::from(active_h[best]) * u64::from(2 * active_s[k] + 1)
+                        {
+                            best = k;
+                        }
+                    }
+                    active_s[best] += 1;
+                }
+            } else {
+                // Exact tie-broken max-heap ordered by `h / (2*s + 1)` desc, original bin index asc.
+                let mut heap = [0u8; 256];
+                for (k, slot) in heap.iter_mut().enumerate().take(m) {
+                    *slot = k as u8;
+                }
+                let better = |a: usize, b: usize, s: &[u32; 256]| -> bool {
+                    let lhs = u64::from(active_h[a]) * u64::from(2 * s[b] + 1);
+                    let rhs = u64::from(active_h[b]) * u64::from(2 * s[a] + 1);
+                    lhs > rhs || (lhs == rhs && a < b)
+                };
+                let sift_down = |heap: &mut [u8; 256], mut pos: usize, s: &[u32; 256]| {
+                    let item = heap[pos] as usize;
+                    loop {
+                        let left_c = 2 * pos + 1;
+                        if left_c >= m {
+                            break;
+                        }
+                        let right_c = left_c + 1;
+                        let best_c = if right_c < m
+                            && better(heap[right_c] as usize, heap[left_c] as usize, s)
+                        {
+                            right_c
+                        } else {
+                            left_c
+                        };
+                        if better(heap[best_c] as usize, item, s) {
+                            heap[pos] = heap[best_c];
+                            pos = best_c;
+                        } else {
+                            break;
+                        }
+                    }
+                    heap[pos] = item as u8;
+                };
+                for start in (0..(m / 2)).rev() {
+                    sift_down(&mut heap, start, &active_s);
+                }
+                for _ in 0..rem {
+                    let best = heap[0] as usize;
+                    active_s[best] += 1;
+                    sift_down(&mut heap, 0, &active_s);
                 }
             }
-            scale[best] += 1;
-            used += 1;
+        }
+
+        for k in 0..m {
+            scale[active_idx[k] as usize] = active_s[k];
         }
     }
 
@@ -638,125 +786,546 @@ pub mod context {
         result
     }
 
+    /// Pre-sliced disjoint plane pointers for zero-bounds-check context decoding.
+    struct PlanePtrs {
+        p0: *const u8,
+        p3: *const u8,
+        p4: *const u8,
+        p5: *const u8,
+        p7: *const u8,
+        p10: *const u8,
+        p11: *const u8,
+    }
+
+    impl PlanePtrs {
+        #[inline(always)]
+        unsafe fn from_buf(base: *const u8, n: usize) -> Self {
+            Self {
+                p0: base,
+                p3: base.add(3 * n),
+                p4: base.add(4 * n),
+                p5: base.add(5 * n),
+                p7: base.add(7 * n),
+                p10: base.add(10 * n),
+                p11: base.add(11 * n),
+            }
+        }
+    }
+
+    /// Compute lane-local model index (for `stride == 1`) or group index (for `DETAIL` `stride > 1`)
+    /// using only the planes actually read by `LANE`, with `IN_BASE` specialized to eliminate
+    /// per-site `i < split` branches.
     #[inline(always)]
-    fn store_sym<const LANE: usize>(p: &mut [u8], n: usize, i: usize, sym: u8) {
-        p[LANE * n + i] = if (LANE == 10 || LANE == 12) && p[11 * n + i] > 127 {
+    unsafe fn lane_group_unchecked<const DETAIL: bool, const LANE: usize, const IN_BASE: bool>(
+        ptrs: &PlanePtrs,
+        i: usize,
+        split: usize,
+    ) -> usize {
+        if !DETAIL {
+            match LANE {
+                3 | 5 => {
+                    if IN_BASE {
+                        (*ptrs.p0.add(i) & 3) as usize
+                    } else {
+                        4
+                    }
+                }
+                7 => {
+                    let z = *ptrs.p5.add(i);
+                    usize::from(z > 0) + usize::from(z > 3) + usize::from(z > 12)
+                }
+                8 => 2 * usize::from(*ptrs.p5.add(i) > 2) + usize::from(*ptrs.p7.add(i) != 0),
+                9 => {
+                    let k = if IN_BASE {
+                        (*ptrs.p0.add(i) & 3) as usize
+                    } else {
+                        4
+                    };
+                    2 * k + usize::from(*ptrs.p3.add(i) != 0)
+                }
+                11 => {
+                    if !IN_BASE {
+                        0
+                    } else {
+                        let k = (*ptrs.p0.add(i) & 3) as usize;
+                        1 + 2 * usize::from(k > 0) + usize::from(*ptrs.p3.add(i) > 0)
+                    }
+                }
+                10 => usize::from(BAND8_LUT[*ptrs.p11.add(i) as usize]),
+                12 => {
+                    let d11 = u32::from(DIST8_LUT[*ptrs.p11.add(i) as usize]);
+                    let d10 = u32::from(DIST8_LUT[*ptrs.p10.add(i) as usize]) * 2;
+                    band(d11.max(d10))
+                }
+                _ => unreachable!(),
+            }
+        } else {
+            match LANE {
+                3 => {
+                    let k = if IN_BASE {
+                        (*ptrs.p0.add(i) & 3) as usize
+                    } else {
+                        4
+                    };
+                    2 * k + usize::from(*ptrs.p4.add(i) == 254)
+                }
+                5 => {
+                    if IN_BASE {
+                        let b0 = *ptrs.p0.add(i);
+                        let k = (b0 & 3) as usize;
+                        let same_prev =
+                            i > 0 && ((*ptrs.p0.add(i - 1) & 3) as usize == k) && b0 <= 3;
+                        2 * k + usize::from(same_prev)
+                    } else {
+                        8 + usize::from(i > split && *ptrs.p0.add(i) <= 3)
+                    }
+                }
+                7 => {
+                    let z = *ptrs.p5.add(i);
+                    usize::from(z > 0) + usize::from(z > 3) + usize::from(z > 12)
+                }
+                8 => 2 * usize::from(*ptrs.p5.add(i) > 2) + usize::from(*ptrs.p7.add(i) != 0),
+                9 => {
+                    let k = if IN_BASE {
+                        (*ptrs.p0.add(i) & 3) as usize
+                    } else {
+                        4
+                    };
+                    2 * k + usize::from(*ptrs.p3.add(i) != 0)
+                }
+                11 => {
+                    if !IN_BASE {
+                        0
+                    } else {
+                        let k = (*ptrs.p0.add(i) & 3) as usize;
+                        1 + 2 * usize::from(k > 0) + usize::from(*ptrs.p3.add(i) > 0)
+                    }
+                }
+                10 => usize::from(BAND8_LUT[*ptrs.p11.add(i) as usize]),
+                12 => {
+                    let d11 = u32::from(DIST8_LUT[*ptrs.p11.add(i) as usize]);
+                    let d10 = u32::from(DIST8_LUT[*ptrs.p10.add(i) as usize]) * 2;
+                    band(d11.max(d10))
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn store_sym_unchecked<const LANE: usize>(
+        out_ptr: *mut u8,
+        p11_ptr: *const u8,
+        i: usize,
+        sym: u8,
+    ) {
+        let v = if (LANE == 10 || LANE == 12) && *p11_ptr.add(i) > 127 {
             sym.wrapping_neg()
         } else {
             sym
         };
+        *out_ptr.add(i) = v;
     }
 
-    fn build_lane_table(
+    /// Build flat `[u32; active_models * 4096]` LUT for stride-1 lanes (`!DETAIL` or `DETAIL L5`).
+    fn build_stride1_flat(
         src: &[u8],
         base_model: usize,
         active_models: usize,
-        stride: usize,
         table: &mut [u32],
     ) {
-        if stride == 1 {
-            for lm in 0..active_models {
-                let hdr = &src[(base_model + lm) * 512..];
-                let dst = &mut table[lm * TOTAL as usize..(lm + 1) * TOTAL as usize];
-                let mut sum = 0u32;
-                for j in 0..256u32 {
-                    let off = 2 * j as usize;
-                    let w = u32::from(hdr[off]) | (u32::from(hdr[off + 1]) << 8);
-                    if w != 0 {
-                        let entry = ((w - 1) << 20) | (sum << 8) | j;
-                        dst[sum as usize..(sum + w) as usize].fill(entry);
-                        sum += w;
-                    }
-                }
-            }
-        } else if stride == 2 {
-            for g in (0..active_models).step_by(2) {
-                let h0 = &src[(base_model + g) * 512..];
-                let h1 = &src[(base_model + g + 1) * 512..];
-                let dst = &mut table[g * TOTAL as usize..(g + 2) * TOTAL as usize];
-                let (mut j0, mut rem0, mut s0, mut e0) = (0usize, 0usize, 0u32, 0u32);
-                let (mut j1, mut rem1, mut s1, mut e1) = (0usize, 0usize, 0u32, 0u32);
-                let mut pos = 0usize;
-                while pos < TOTAL as usize {
-                    while rem0 == 0 {
-                        let w = usize::from(u16::from_le_bytes([h0[2 * j0], h0[2 * j0 + 1]]));
-                        if w != 0 {
-                            rem0 = w;
-                            e0 = ((w as u32 - 1) << 20) | (s0 << 8) | (j0 as u32);
-                            s0 += w as u32;
-                        }
-                        j0 += 1;
-                    }
-                    while rem1 == 0 {
-                        let w = usize::from(u16::from_le_bytes([h1[2 * j1], h1[2 * j1 + 1]]));
-                        if w != 0 {
-                            rem1 = w;
-                            e1 = ((w as u32 - 1) << 20) | (s1 << 8) | (j1 as u32);
-                            s1 += w as u32;
-                        }
-                        j1 += 1;
-                    }
-                    let run = rem0.min(rem1);
-                    for chunk in dst[2 * pos..2 * (pos + run)].chunks_exact_mut(2) {
-                        chunk[0] = e0;
-                        chunk[1] = e1;
-                    }
-                    rem0 -= run;
-                    rem1 -= run;
-                    pos += run;
-                }
-            }
-        } else {
-            for g in (0..active_models).step_by(3) {
-                let h0 = &src[(base_model + g) * 512..];
-                let h1 = &src[(base_model + g + 1) * 512..];
-                let h2 = &src[(base_model + g + 2) * 512..];
-                let dst = &mut table[g * TOTAL as usize..(g + 3) * TOTAL as usize];
-                let (mut j0, mut rem0, mut s0, mut e0) = (0usize, 0usize, 0u32, 0u32);
-                let (mut j1, mut rem1, mut s1, mut e1) = (0usize, 0usize, 0u32, 0u32);
-                let (mut j2, mut rem2, mut s2, mut e2) = (0usize, 0usize, 0u32, 0u32);
-                let mut pos = 0usize;
-                while pos < TOTAL as usize {
-                    while rem0 == 0 {
-                        let w = usize::from(u16::from_le_bytes([h0[2 * j0], h0[2 * j0 + 1]]));
-                        if w != 0 {
-                            rem0 = w;
-                            e0 = ((w as u32 - 1) << 20) | (s0 << 8) | (j0 as u32);
-                            s0 += w as u32;
-                        }
-                        j0 += 1;
-                    }
-                    while rem1 == 0 {
-                        let w = usize::from(u16::from_le_bytes([h1[2 * j1], h1[2 * j1 + 1]]));
-                        if w != 0 {
-                            rem1 = w;
-                            e1 = ((w as u32 - 1) << 20) | (s1 << 8) | (j1 as u32);
-                            s1 += w as u32;
-                        }
-                        j1 += 1;
-                    }
-                    while rem2 == 0 {
-                        let w = usize::from(u16::from_le_bytes([h2[2 * j2], h2[2 * j2 + 1]]));
-                        if w != 0 {
-                            rem2 = w;
-                            e2 = ((w as u32 - 1) << 20) | (s2 << 8) | (j2 as u32);
-                            s2 += w as u32;
-                        }
-                        j2 += 1;
-                    }
-                    let run = rem0.min(rem1).min(rem2);
-                    for chunk in dst[3 * pos..3 * (pos + run)].chunks_exact_mut(3) {
-                        chunk[0] = e0;
-                        chunk[1] = e1;
-                        chunk[2] = e2;
-                    }
-                    rem0 -= run;
-                    rem1 -= run;
-                    rem2 -= run;
-                    pos += run;
+        for lm in 0..active_models {
+            let hdr = &src[(base_model + lm) * 512..];
+            let dst = &mut table[lm * TOTAL as usize..(lm + 1) * TOTAL as usize];
+            let mut sum = 0u32;
+            for j in 0..256u32 {
+                let off = 2 * j as usize;
+                let w = u32::from(hdr[off]) | (u32::from(hdr[off + 1]) << 8);
+                if w != 0 {
+                    let entry = ((w - 1) << 20) | (sum << 8) | j;
+                    dst[sum as usize..(sum + w) as usize].fill(entry);
+                    sum += w;
                 }
             }
         }
+    }
+
+    /// Build compact L1-friendly packed `[u16; groups * 4096]` symbol table +
+    /// `[u32; active_models * 256]` `(width << 16) | cdf` params for `DETAIL` stride-2 lanes.
+    fn build_stride2_compact(
+        src: &[u8],
+        base_model: usize,
+        active_models: usize,
+        sym_lut: &mut [u16],
+        params: &mut [u32],
+    ) {
+        let groups = active_models / 2;
+        for g in 0..groups {
+            let m0 = 2 * g;
+            let m1 = m0 + 1;
+            let h0 = &src[(base_model + m0) * 512..];
+            let h1 = &src[(base_model + m1) * 512..];
+            let (p0, p1) = params[m0 * 256..(m1 + 1) * 256].split_at_mut(256);
+            let dst = &mut sym_lut[g * TOTAL as usize..(g + 1) * TOTAL as usize];
+            let (mut j0, mut rem0, mut s0, mut sym0) = (0usize, 0usize, 0u32, 0u16);
+            let (mut j1, mut rem1, mut s1, mut sym1) = (0usize, 0usize, 0u32, 0u16);
+            let mut pos = 0usize;
+            while pos < TOTAL as usize {
+                while rem0 == 0 {
+                    let w = usize::from(u16::from_le_bytes([h0[2 * j0], h0[2 * j0 + 1]]));
+                    if w != 0 {
+                        rem0 = w;
+                        p0[j0] = ((w as u32) << 16) | s0;
+                        sym0 = j0 as u16;
+                        s0 += w as u32;
+                    }
+                    j0 += 1;
+                }
+                while rem1 == 0 {
+                    let w = usize::from(u16::from_le_bytes([h1[2 * j1], h1[2 * j1 + 1]]));
+                    if w != 0 {
+                        rem1 = w;
+                        p1[j1] = ((w as u32) << 16) | s1;
+                        sym1 = (j1 as u16) << 8;
+                        s1 += w as u32;
+                    }
+                    j1 += 1;
+                }
+                let run = rem0.min(rem1);
+                dst[pos..pos + run].fill(sym0 | sym1);
+                rem0 -= run;
+                rem1 -= run;
+                pos += run;
+            }
+        }
+    }
+
+    /// Build compact packed `[u32; groups * 4096]` symbol table (`sym0 | sym1<<8 | sym2<<16`) +
+    /// `[u32; active_models * 256]` `(width << 16) | cdf` params for `DETAIL` stride-3 lanes.
+    fn build_stride3_compact(
+        src: &[u8],
+        base_model: usize,
+        active_models: usize,
+        sym_lut: &mut [u32],
+        params: &mut [u32],
+    ) {
+        let groups = active_models / 3;
+        for g in 0..groups {
+            let m0 = 3 * g;
+            let m1 = m0 + 1;
+            let m2 = m0 + 2;
+            let h0 = &src[(base_model + m0) * 512..];
+            let h1 = &src[(base_model + m1) * 512..];
+            let h2 = &src[(base_model + m2) * 512..];
+            let dst = &mut sym_lut[g * TOTAL as usize..(g + 1) * TOTAL as usize];
+            let (mut j0, mut rem0, mut s0, mut sym0) = (0usize, 0usize, 0u32, 0u32);
+            let (mut j1, mut rem1, mut s1, mut sym1) = (0usize, 0usize, 0u32, 0u32);
+            let (mut j2, mut rem2, mut s2, mut sym2) = (0usize, 0usize, 0u32, 0u32);
+            let mut pos = 0usize;
+            while pos < TOTAL as usize {
+                while rem0 == 0 {
+                    let w = usize::from(u16::from_le_bytes([h0[2 * j0], h0[2 * j0 + 1]]));
+                    if w != 0 {
+                        rem0 = w;
+                        params[m0 * 256 + j0] = ((w as u32) << 16) | s0;
+                        sym0 = j0 as u32;
+                        s0 += w as u32;
+                    }
+                    j0 += 1;
+                }
+                while rem1 == 0 {
+                    let w = usize::from(u16::from_le_bytes([h1[2 * j1], h1[2 * j1 + 1]]));
+                    if w != 0 {
+                        rem1 = w;
+                        params[m1 * 256 + j1] = ((w as u32) << 16) | s1;
+                        sym1 = (j1 as u32) << 8;
+                        s1 += w as u32;
+                    }
+                    j1 += 1;
+                }
+                while rem2 == 0 {
+                    let w = usize::from(u16::from_le_bytes([h2[2 * j2], h2[2 * j2 + 1]]));
+                    if w != 0 {
+                        rem2 = w;
+                        params[m2 * 256 + j2] = ((w as u32) << 16) | s2;
+                        sym2 = (j2 as u32) << 16;
+                        s2 += w as u32;
+                    }
+                    j2 += 1;
+                }
+                let run = rem0.min(rem1).min(rem2);
+                dst[pos..pos + run].fill(sym0 | sym1 | sym2);
+                rem0 -= run;
+                rem1 -= run;
+                rem2 -= run;
+                pos += run;
+            }
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn decode_stride1_range<const DETAIL: bool, const LANE: usize, const IN_BASE: bool>(
+        src: &[u8],
+        at: usize,
+        size: &mut usize,
+        table_ptr: *const u32,
+        ptrs: &PlanePtrs,
+        out_ptr: *mut u8,
+        split: usize,
+        mut i: usize,
+        stop: usize,
+        state: &mut [u32; 4],
+    ) -> Result<()> {
+        if i >= stop {
+            return Ok(());
+        }
+        while i < stop && (i & 3) != 0 {
+            let m = lane_group_unchecked::<DETAIL, LANE, IN_BASE>(ptrs, i, split);
+            let x = &mut state[i & 3];
+            let r = *x & (TOTAL - 1);
+            let e = *table_ptr.add((m << BITS) | r as usize);
+            store_sym_unchecked::<LANE>(out_ptr, ptrs.p11, i, e as u8);
+            *x = ((e >> 20) + 1) * (*x >> BITS) + r - ((e >> 8) & (TOTAL - 1));
+            refill1(src, size, x);
+            check(*size >= at, "Truncated context data")?;
+            i += 1;
+        }
+        let [mut s0, mut s1, mut s2, mut s3] = *state;
+        while i + 4 <= stop {
+            let m0 = lane_group_unchecked::<DETAIL, LANE, IN_BASE>(ptrs, i, split);
+            let m1 = lane_group_unchecked::<DETAIL, LANE, IN_BASE>(ptrs, i + 1, split);
+            let m2 = lane_group_unchecked::<DETAIL, LANE, IN_BASE>(ptrs, i + 2, split);
+            let m3 = lane_group_unchecked::<DETAIL, LANE, IN_BASE>(ptrs, i + 3, split);
+            let r0 = s0 & (TOTAL - 1);
+            let r1 = s1 & (TOTAL - 1);
+            let r2 = s2 & (TOTAL - 1);
+            let r3 = s3 & (TOTAL - 1);
+            let e0 = *table_ptr.add((m0 << BITS) | r0 as usize);
+            let e1 = *table_ptr.add((m1 << BITS) | r1 as usize);
+            let e2 = *table_ptr.add((m2 << BITS) | r2 as usize);
+            let e3 = *table_ptr.add((m3 << BITS) | r3 as usize);
+            store_sym_unchecked::<LANE>(out_ptr, ptrs.p11, i, e0 as u8);
+            store_sym_unchecked::<LANE>(out_ptr, ptrs.p11, i + 1, e1 as u8);
+            store_sym_unchecked::<LANE>(out_ptr, ptrs.p11, i + 2, e2 as u8);
+            store_sym_unchecked::<LANE>(out_ptr, ptrs.p11, i + 3, e3 as u8);
+            s0 = pin_gpr(((e0 >> 20) + 1) * (s0 >> BITS) + r0 - ((e0 >> 8) & (TOTAL - 1)));
+            s1 = pin_gpr(((e1 >> 20) + 1) * (s1 >> BITS) + r1 - ((e1 >> 8) & (TOTAL - 1)));
+            s2 = pin_gpr(((e2 >> 20) + 1) * (s2 >> BITS) + r2 - ((e2 >> 8) & (TOTAL - 1)));
+            s3 = pin_gpr(((e3 >> 20) + 1) * (s3 >> BITS) + r3 - ((e3 >> 8) & (TOTAL - 1)));
+            refill4(src, size, &mut s0, &mut s1, &mut s2, &mut s3);
+            check(*size >= at, "Truncated context data")?;
+            i += 4;
+        }
+        *state = [s0, s1, s2, s3];
+        while i < stop {
+            let m = lane_group_unchecked::<DETAIL, LANE, IN_BASE>(ptrs, i, split);
+            let x = &mut state[i & 3];
+            let r = *x & (TOTAL - 1);
+            let e = *table_ptr.add((m << BITS) | r as usize);
+            store_sym_unchecked::<LANE>(out_ptr, ptrs.p11, i, e as u8);
+            *x = ((e >> 20) + 1) * (*x >> BITS) + r - ((e >> 8) & (TOTAL - 1));
+            refill1(src, size, x);
+            check(*size >= at, "Truncated context data")?;
+            i += 1;
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn prior_sel2<const LANE: usize>(prior: u8) -> usize {
+        if LANE == 11 {
+            usize::from(prior.wrapping_add(8) > 16)
+        } else {
+            usize::from(prior != 0)
+        }
+    }
+
+    #[inline(always)]
+    fn prior_sel3(prior: u8) -> usize {
+        usize::from(prior.wrapping_add(2) > 4) + usize::from(prior.wrapping_add(12) > 24)
+    }
+
+    /// 3-phase decoupled `DETAIL` stride-2 decoder:
+    /// Phase A loads 4 packed `u16` `(sym_a | sym_b<<8)` words in parallel,
+    /// Phase B resolves the 4-step `prior` chain in registers only (zero memory/mul),
+    /// Phase C fetches compact L1 `params` and updates all 4 states + `refill4` in parallel.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn decode_detail2_range<const LANE: usize, const IN_BASE: bool>(
+        src: &[u8],
+        at: usize,
+        size: &mut usize,
+        sym_ptr: *const u16,
+        params_ptr: *const u32,
+        ptrs: &PlanePtrs,
+        out_ptr: *mut u8,
+        split: usize,
+        mut i: usize,
+        stop: usize,
+        prior: &mut u8,
+        state: &mut [u32; 4],
+    ) -> Result<()> {
+        if i >= stop {
+            return Ok(());
+        }
+        let mut pr = *prior;
+        while i < stop && (i & 3) != 0 {
+            let g = lane_group_unchecked::<true, LANE, IN_BASE>(ptrs, i, split);
+            let x = &mut state[i & 3];
+            let r = *x & (TOTAL - 1);
+            let packed = u32::from(*sym_ptr.add((g << BITS) | r as usize));
+            let sel = prior_sel2::<LANE>(pr);
+            let sym = (packed >> (sel << 3)) as u8;
+            pr = sym;
+            let param = *params_ptr.add(((2 * g + sel) << 8) | usize::from(sym));
+            *out_ptr.add(i) = sym;
+            *x = (param >> 16) * (*x >> BITS) + r - (param & 0xFFFF);
+            refill1(src, size, x);
+            check(*size >= at, "Truncated context data")?;
+            i += 1;
+        }
+        let [mut s0, mut s1, mut s2, mut s3] = *state;
+        while i + 4 <= stop {
+            // Phase A: independent group + packed u16 symbol loads.
+            let g0 = lane_group_unchecked::<true, LANE, IN_BASE>(ptrs, i, split);
+            let g1 = lane_group_unchecked::<true, LANE, IN_BASE>(ptrs, i + 1, split);
+            let g2 = lane_group_unchecked::<true, LANE, IN_BASE>(ptrs, i + 2, split);
+            let g3 = lane_group_unchecked::<true, LANE, IN_BASE>(ptrs, i + 3, split);
+            let r0 = s0 & (TOTAL - 1);
+            let r1 = s1 & (TOTAL - 1);
+            let r2 = s2 & (TOTAL - 1);
+            let r3 = s3 & (TOTAL - 1);
+            let w0 = u32::from(*sym_ptr.add((g0 << BITS) | r0 as usize));
+            let w1 = u32::from(*sym_ptr.add((g1 << BITS) | r1 as usize));
+            let w2 = u32::from(*sym_ptr.add((g2 << BITS) | r2 as usize));
+            let w3 = u32::from(*sym_ptr.add((g3 << BITS) | r3 as usize));
+
+            // Phase B: register-only 4-step `prior` select chain.
+            let sel0 = prior_sel2::<LANE>(pr);
+            let sym0 = (w0 >> (sel0 << 3)) as u8;
+            let sel1 = prior_sel2::<LANE>(sym0);
+            let sym1 = (w1 >> (sel1 << 3)) as u8;
+            let sel2 = prior_sel2::<LANE>(sym1);
+            let sym2 = (w2 >> (sel2 << 3)) as u8;
+            let sel3 = prior_sel2::<LANE>(sym2);
+            let sym3 = (w3 >> (sel3 << 3)) as u8;
+            pr = sym3;
+
+            // Phase C: parallel L1 param loads, stores, scalar GPR state updates, and refill.
+            let p0 = *params_ptr.add(((2 * g0 + sel0) << 8) | usize::from(sym0));
+            let p1 = *params_ptr.add(((2 * g1 + sel1) << 8) | usize::from(sym1));
+            let p2 = *params_ptr.add(((2 * g2 + sel2) << 8) | usize::from(sym2));
+            let p3 = *params_ptr.add(((2 * g3 + sel3) << 8) | usize::from(sym3));
+            *out_ptr.add(i) = sym0;
+            *out_ptr.add(i + 1) = sym1;
+            *out_ptr.add(i + 2) = sym2;
+            *out_ptr.add(i + 3) = sym3;
+            s0 = pin_gpr((p0 >> 16) * (s0 >> BITS) + r0 - (p0 & 0xFFFF));
+            s1 = pin_gpr((p1 >> 16) * (s1 >> BITS) + r1 - (p1 & 0xFFFF));
+            s2 = pin_gpr((p2 >> 16) * (s2 >> BITS) + r2 - (p2 & 0xFFFF));
+            s3 = pin_gpr((p3 >> 16) * (s3 >> BITS) + r3 - (p3 & 0xFFFF));
+            refill4(src, size, &mut s0, &mut s1, &mut s2, &mut s3);
+            check(*size >= at, "Truncated context data")?;
+            i += 4;
+        }
+        *state = [s0, s1, s2, s3];
+        while i < stop {
+            let g = lane_group_unchecked::<true, LANE, IN_BASE>(ptrs, i, split);
+            let x = &mut state[i & 3];
+            let r = *x & (TOTAL - 1);
+            let packed = u32::from(*sym_ptr.add((g << BITS) | r as usize));
+            let sel = prior_sel2::<LANE>(pr);
+            let sym = (packed >> (sel << 3)) as u8;
+            pr = sym;
+            let param = *params_ptr.add(((2 * g + sel) << 8) | usize::from(sym));
+            *out_ptr.add(i) = sym;
+            *x = (param >> 16) * (*x >> BITS) + r - (param & 0xFFFF);
+            refill1(src, size, x);
+            check(*size >= at, "Truncated context data")?;
+            i += 1;
+        }
+        *prior = pr;
+        Ok(())
+    }
+
+    /// 3-phase decoupled `DETAIL` stride-3 decoder (`LANE == 10` or `12`, chroma-sign flip).
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn decode_detail3_range<const LANE: usize>(
+        src: &[u8],
+        at: usize,
+        size: &mut usize,
+        sym_ptr: *const u32,
+        params_ptr: *const u32,
+        ptrs: &PlanePtrs,
+        out_ptr: *mut u8,
+        stop: usize,
+        state: &mut [u32; 4],
+    ) -> Result<()> {
+        let mut pr = 0u8;
+        let mut i = 0usize;
+        let [mut s0, mut s1, mut s2, mut s3] = *state;
+        while i + 4 <= stop {
+            // Phase A: independent group + packed u32 symbol loads.
+            let g0 = lane_group_unchecked::<true, LANE, true>(ptrs, i, 0);
+            let g1 = lane_group_unchecked::<true, LANE, true>(ptrs, i + 1, 0);
+            let g2 = lane_group_unchecked::<true, LANE, true>(ptrs, i + 2, 0);
+            let g3 = lane_group_unchecked::<true, LANE, true>(ptrs, i + 3, 0);
+            let r0 = s0 & (TOTAL - 1);
+            let r1 = s1 & (TOTAL - 1);
+            let r2 = s2 & (TOTAL - 1);
+            let r3 = s3 & (TOTAL - 1);
+            let w0 = *sym_ptr.add((g0 << BITS) | r0 as usize);
+            let w1 = *sym_ptr.add((g1 << BITS) | r1 as usize);
+            let w2 = *sym_ptr.add((g2 << BITS) | r2 as usize);
+            let w3 = *sym_ptr.add((g3 << BITS) | r3 as usize);
+
+            // Phase B: register-only 4-step `prior` select chain.
+            let sel0 = prior_sel3(pr);
+            let sym0 = (w0 >> (sel0 << 3)) as u8;
+            let sel1 = prior_sel3(sym0);
+            let sym1 = (w1 >> (sel1 << 3)) as u8;
+            let sel2 = prior_sel3(sym1);
+            let sym2 = (w2 >> (sel2 << 3)) as u8;
+            let sel3 = prior_sel3(sym2);
+            let sym3 = (w3 >> (sel3 << 3)) as u8;
+            pr = sym3;
+
+            // Phase C: parallel L1 param loads, chroma-flipped stores, scalar GPR state updates.
+            let p0 = *params_ptr.add(((3 * g0 + sel0) << 8) | usize::from(sym0));
+            let p1 = *params_ptr.add(((3 * g1 + sel1) << 8) | usize::from(sym1));
+            let p2 = *params_ptr.add(((3 * g2 + sel2) << 8) | usize::from(sym2));
+            let p3 = *params_ptr.add(((3 * g3 + sel3) << 8) | usize::from(sym3));
+            store_sym_unchecked::<LANE>(out_ptr, ptrs.p11, i, sym0);
+            store_sym_unchecked::<LANE>(out_ptr, ptrs.p11, i + 1, sym1);
+            store_sym_unchecked::<LANE>(out_ptr, ptrs.p11, i + 2, sym2);
+            store_sym_unchecked::<LANE>(out_ptr, ptrs.p11, i + 3, sym3);
+            s0 = pin_gpr((p0 >> 16) * (s0 >> BITS) + r0 - (p0 & 0xFFFF));
+            s1 = pin_gpr((p1 >> 16) * (s1 >> BITS) + r1 - (p1 & 0xFFFF));
+            s2 = pin_gpr((p2 >> 16) * (s2 >> BITS) + r2 - (p2 & 0xFFFF));
+            s3 = pin_gpr((p3 >> 16) * (s3 >> BITS) + r3 - (p3 & 0xFFFF));
+            refill4(src, size, &mut s0, &mut s1, &mut s2, &mut s3);
+            check(*size >= at, "Truncated context data")?;
+            i += 4;
+        }
+        *state = [s0, s1, s2, s3];
+        while i < stop {
+            let g = lane_group_unchecked::<true, LANE, true>(ptrs, i, 0);
+            let x = &mut state[i & 3];
+            let r = *x & (TOTAL - 1);
+            let packed = *sym_ptr.add((g << BITS) | r as usize);
+            let sel = prior_sel3(pr);
+            let sym = (packed >> (sel << 3)) as u8;
+            pr = sym;
+            let param = *params_ptr.add(((3 * g + sel) << 8) | usize::from(sym));
+            store_sym_unchecked::<LANE>(out_ptr, ptrs.p11, i, sym);
+            *x = (param >> 16) * (*x >> BITS) + r - (param & 0xFFFF);
+            refill1(src, size, x);
+            check(*size >= at, "Truncated context data")?;
+            i += 1;
+        }
+        Ok(())
     }
 
     #[inline(always)]
@@ -803,185 +1372,99 @@ pub mod context {
             return Ok(());
         }
 
-        build_lane_table(src, base_model, active_models, stride, table);
-        assert!(table.len() >= active_models * TOTAL as usize);
-        let table_ptr = table.as_ptr();
+        // SAFETY: `decode` verified `split <= n` and `p.len() >= 13 * n`. Every lane writes only
+        // to `p[LANE * n .. (LANE + 1) * n]` and reads only strictly disjoint planes.
+        let base_ptr = p.as_mut_ptr();
+        let ptrs = unsafe { PlanePtrs::from_buf(base_ptr.cast_const(), n) };
+        let out_ptr = unsafe { base_ptr.add(LANE * n) };
+        let base_stop = split.min(stop);
 
-        // Separate independent (`!DETAIL` or `LANE == 5`) from `prior`-dependent `DETAIL` loops.
         if !DETAIL || LANE == 5 {
-            let mut i = 0usize;
-            let [mut s0, mut s1, mut s2, mut s3] = *state;
-            while i + 4 <= stop {
-                let m0 = if DETAIL {
-                    detail::<LANE>(p, i, n, split, 0) - base_model
+            assert!(table.len() >= active_models * TOTAL as usize);
+            build_stride1_flat(src, base_model, active_models, table);
+            let table_ptr = table.as_ptr();
+            // SAFETY: `table.len() >= active_models * 4096`, `base_stop <= split <= n`, `stop <= n`,
+            // and `LANE` never writes to any plane read by `lane_group_unchecked`.
+            unsafe {
+                if LANE == 7 || LANE == 8 || LANE == 10 || LANE == 12 {
+                    decode_stride1_range::<DETAIL, LANE, true>(
+                        src, at, size, table_ptr, &ptrs, out_ptr, split, 0, stop, state,
+                    )?;
                 } else {
-                    model::<LANE>(p, i, n, split) - base_model
-                };
-                let m1 = if DETAIL {
-                    detail::<LANE>(p, i + 1, n, split, 0) - base_model
-                } else {
-                    model::<LANE>(p, i + 1, n, split) - base_model
-                };
-                let m2 = if DETAIL {
-                    detail::<LANE>(p, i + 2, n, split, 0) - base_model
-                } else {
-                    model::<LANE>(p, i + 2, n, split) - base_model
-                };
-                let m3 = if DETAIL {
-                    detail::<LANE>(p, i + 3, n, split, 0) - base_model
-                } else {
-                    model::<LANE>(p, i + 3, n, split) - base_model
-                };
-                let r0 = s0 & (TOTAL - 1);
-                let r1 = s1 & (TOTAL - 1);
-                let r2 = s2 & (TOTAL - 1);
-                let r3 = s3 & (TOTAL - 1);
-                // SAFETY: `m0..m3 < active_models` (for `stop == split`, `k <= 3` never indexes
-                // the skipped `k == 4` tail) and `r0..r3 < 4096`; `table.len() >= active_models * 4096`.
-                let e0 = unsafe { *table_ptr.add(m0 * TOTAL as usize + r0 as usize) };
-                let e1 = unsafe { *table_ptr.add(m1 * TOTAL as usize + r1 as usize) };
-                let e2 = unsafe { *table_ptr.add(m2 * TOTAL as usize + r2 as usize) };
-                let e3 = unsafe { *table_ptr.add(m3 * TOTAL as usize + r3 as usize) };
-                store_sym::<LANE>(p, n, i, e0 as u8);
-                store_sym::<LANE>(p, n, i + 1, e1 as u8);
-                store_sym::<LANE>(p, n, i + 2, e2 as u8);
-                store_sym::<LANE>(p, n, i + 3, e3 as u8);
-                s0 = ((e0 >> 20) + 1) * (s0 >> BITS) + r0 - ((e0 >> 8) & (TOTAL - 1));
-                s1 = ((e1 >> 20) + 1) * (s1 >> BITS) + r1 - ((e1 >> 8) & (TOTAL - 1));
-                s2 = ((e2 >> 20) + 1) * (s2 >> BITS) + r2 - ((e2 >> 8) & (TOTAL - 1));
-                s3 = ((e3 >> 20) + 1) * (s3 >> BITS) + r3 - ((e3 >> 8) & (TOTAL - 1));
-                refill4(src, size, &mut s0, &mut s1, &mut s2, &mut s3);
-                check(*size >= at, "Truncated context data")?;
-                i += 4;
+                    decode_stride1_range::<DETAIL, LANE, true>(
+                        src, at, size, table_ptr, &ptrs, out_ptr, split, 0, base_stop, state,
+                    )?;
+                    decode_stride1_range::<DETAIL, LANE, false>(
+                        src, at, size, table_ptr, &ptrs, out_ptr, split, base_stop, stop, state,
+                    )?;
+                }
             }
-            *state = [s0, s1, s2, s3];
-            while i < stop {
-                let m = if DETAIL {
-                    detail::<LANE>(p, i, n, split, 0) - base_model
-                } else {
-                    model::<LANE>(p, i, n, split) - base_model
-                };
-                let x = &mut state[i & 3];
-                let r = *x & (TOTAL - 1);
-                // SAFETY: `m < active_models` and `r < 4096`.
-                let e = unsafe { *table_ptr.add(m * TOTAL as usize + r as usize) };
-                store_sym::<LANE>(p, n, i, e as u8);
-                *x = ((e >> 20) + 1) * (*x >> BITS) + r - ((e >> 8) & (TOTAL - 1));
-                refill1(src, size, x);
-                i += 1;
-            }
-            check(*size >= at, "Truncated context data")?;
             return Ok(());
         }
 
-        // `DETAIL` mode with `prior`-dependent interleaved stride-2 / stride-3 LUT.
-        #[inline(always)]
-        #[allow(clippy::too_many_arguments)]
-        fn step_detail<const LANE: usize>(
-            table_ptr: *const u32,
-            base_model: usize,
-            stride: usize,
-            p: &mut [u8],
-            n: usize,
-            split: usize,
-            i: usize,
-            prior: &mut u8,
-            x: &mut u32,
-        ) {
-            let m = detail::<LANE>(p, i, n, split, 0) - base_model;
-            let r = *x & (TOTAL - 1);
-            let slot = m * TOTAL as usize + (r as usize) * stride;
-            // SAFETY: `m` is aligned to `stride` (2 or 3) and `m + stride <= active_models`,
-            // so `slot + stride <= active_models * 4096 <= table.len()`.
-            // `read_volatile` keeps speculative parallel cache-line loads ahead of `prior`.
-            let a = unsafe { core::ptr::read_volatile(table_ptr.add(slot)) };
-            let b = unsafe { core::ptr::read_volatile(table_ptr.add(slot + 1)) };
-            let entry = if LANE == 10 || LANE == 12 {
-                let c = unsafe { core::ptr::read_volatile(table_ptr.add(slot + 2)) };
-                let d = *prior;
-                if d.wrapping_add(2) <= 4 {
-                    a
-                } else if d.wrapping_add(12) <= 24 {
-                    b
-                } else {
-                    c
-                }
-            } else if LANE == 11 {
-                if (*prior).wrapping_add(8) > 16 {
-                    b
-                } else {
-                    a
-                }
-            } else if *prior != 0 {
-                b
-            } else {
-                a
+        if stride == 2 {
+            let groups = active_models / 2;
+            let sym_u32_words = groups * (TOTAL as usize / 2);
+            let param_words = active_models * 256;
+            assert!(table.len() >= sym_u32_words + param_words);
+            let (sym_raw, rest) = table.split_at_mut(sym_u32_words);
+            let params = &mut rest[..param_words];
+            // SAFETY: `sym_raw` is aligned to 4 bytes (`>= align_of::<u16>()`) and exclusively borrowed.
+            let sym_lut: &mut [u16] = unsafe {
+                core::slice::from_raw_parts_mut(
+                    sym_raw.as_mut_ptr().cast::<u16>(),
+                    groups * TOTAL as usize,
+                )
             };
-            let sym = entry as u8;
-            *prior = sym;
-            store_sym::<LANE>(p, n, i, sym);
-            *x = ((entry >> 20) + 1) * (*x >> BITS) + r - ((entry >> 8) & (TOTAL - 1));
+            build_stride2_compact(src, base_model, active_models, sym_lut, params);
+            let sym_ptr = sym_lut.as_ptr();
+            let params_ptr = params.as_ptr();
+            let mut prior = 0u8;
+            // SAFETY: `sym_lut.len() == groups * 4096`, `params.len() == active_models * 256`,
+            // `base_stop <= split <= n`, `stop <= n`, and output plane is disjoint from read planes.
+            unsafe {
+                if LANE == 7 || LANE == 8 {
+                    decode_detail2_range::<LANE, true>(
+                        src, at, size, sym_ptr, params_ptr, &ptrs, out_ptr, split, 0, stop,
+                        &mut prior, state,
+                    )?;
+                } else {
+                    decode_detail2_range::<LANE, true>(
+                        src, at, size, sym_ptr, params_ptr, &ptrs, out_ptr, split, 0, base_stop,
+                        &mut prior, state,
+                    )?;
+                    decode_detail2_range::<LANE, false>(
+                        src, at, size, sym_ptr, params_ptr, &ptrs, out_ptr, split, base_stop, stop,
+                        &mut prior, state,
+                    )?;
+                }
+            }
+            return Ok(());
         }
 
-        let mut prior = 0u8;
-        let mut i = 0usize;
-        let [mut s0, mut s1, mut s2, mut s3] = *state;
-        while i + 4 <= stop {
-            step_detail::<LANE>(table_ptr, base_model, stride, p, n, split, i, &mut prior, &mut s0);
-            step_detail::<LANE>(
-                table_ptr,
-                base_model,
-                stride,
-                p,
-                n,
-                split,
-                i + 1,
-                &mut prior,
-                &mut s1,
-            );
-            step_detail::<LANE>(
-                table_ptr,
-                base_model,
-                stride,
-                p,
-                n,
-                split,
-                i + 2,
-                &mut prior,
-                &mut s2,
-            );
-            step_detail::<LANE>(
-                table_ptr,
-                base_model,
-                stride,
-                p,
-                n,
-                split,
-                i + 3,
-                &mut prior,
-                &mut s3,
-            );
-            refill4(src, size, &mut s0, &mut s1, &mut s2, &mut s3);
-            check(*size >= at, "Truncated context data")?;
-            i += 4;
+        // `DETAIL` stride == 3 (`LANE == 10` or `LANE == 12`).
+        let groups = active_models / 3;
+        let sym_words = groups * TOTAL as usize;
+        let param_words = active_models * 256;
+        assert!(table.len() >= sym_words + param_words);
+        let (sym_lut, rest) = table.split_at_mut(sym_words);
+        let params = &mut rest[..param_words];
+        build_stride3_compact(src, base_model, active_models, sym_lut, params);
+        // SAFETY: `sym_lut.len() == groups * 4096`, `params.len() == active_models * 256`,
+        // `stop <= n`, and output plane (`10` or `12`) is disjoint from read planes (`11`, `10`).
+        unsafe {
+            decode_detail3_range::<LANE>(
+                src,
+                at,
+                size,
+                sym_lut.as_ptr(),
+                params.as_ptr(),
+                &ptrs,
+                out_ptr,
+                stop,
+                state,
+            )?;
         }
-        *state = [s0, s1, s2, s3];
-        while i < stop {
-            step_detail::<LANE>(
-                table_ptr,
-                base_model,
-                stride,
-                p,
-                n,
-                split,
-                i,
-                &mut prior,
-                &mut state[i & 3],
-            );
-            refill1(src, size, &mut state[i & 3]);
-            i += 1;
-        }
-        check(*size >= at, "Truncated context data")?;
         Ok(())
     }
 
@@ -1032,10 +1515,9 @@ pub mod context {
             check(*s >= LOWER, "Bad initial context state")?;
         }
 
-        // Compact lane-local L2-resident scratch (max 10 models = 160 KiB for !DETAIL,
-        // max 20 models = 320 KiB for DETAIL, vs 1.64 MiB previously).
-        let max_models = if DETAIL { MAX_LANE_MODELS } else { 10 };
-        let need_table = TOTAL as usize * max_models;
+        // Compact lane-local L2-resident scratch (at most 10 flat models = 160 KiB for L5/!DETAIL,
+        // and <= 100 KiB for compact DETAIL stride-2/stride-3 symbol+param tables).
+        let need_table = TOTAL as usize * 10;
         let mut local = Vec::new();
         let table: &mut [u32] = match scratch {
             Some(buf) => {
@@ -1146,6 +1628,7 @@ pub mod batch {
         src: &'a [u8],
         pos: usize,
         cursor: usize,
+        fast: bool,
         failed: bool,
     }
 
@@ -1168,18 +1651,102 @@ pub mod batch {
                 check(v >= LOWER, "Bad batch state")?;
                 *s = v;
             }
+            let fast = pos >= CUT_BYTES + 16;
             Ok(Self {
                 state,
                 cut,
                 src,
                 pos,
                 cursor: 0,
+                fast,
                 failed: false,
             })
         }
 
+        /// Returns `true` when all non-empty root tile ink-presence models
+        /// (`root_state in 1..=3`, `top == 0`, `left == 0`) are deterministic zero.
+        #[inline]
+        pub fn ink_roots_all_zero(&self) -> bool {
+            self.cut[788] == 0 && self.cut[792] == 0 && self.cut[796] == 0
+        }
+
+        /// Refill any of the 8 states below `LOWER` in ascending lane order `0..8`.
+        ///
+        /// Caller guarantees `self.pos >= CUT_BYTES + 16` (so at most 8 * 2 = 16 bytes
+        /// are consumed without underflowing `CUT_BYTES`).
         #[inline(always)]
-        pub fn bit(&mut self, index: usize) -> Result<bool> {
+        fn flush_deferred(&mut self) {
+            #[cfg(all(
+                any(target_arch = "x86", target_arch = "x86_64"),
+                target_feature = "sse2"
+            ))]
+            let (m0, m1) = {
+                #[cfg(target_arch = "x86")]
+                use core::arch::x86::*;
+                #[cfg(target_arch = "x86_64")]
+                use core::arch::x86_64::*;
+                // SAFETY: `self.state` is `[u32; 8]` (32 bytes); SSE2 is enabled at compile time.
+                unsafe {
+                    let ptr = self.state.as_ptr().cast::<__m128i>();
+                    let v0 = _mm_loadu_si128(ptr);
+                    let v1 = _mm_loadu_si128(ptr.add(1));
+                    let z = _mm_setzero_si128();
+                    let n0 = _mm_cmpeq_epi32(_mm_srli_epi32::<16>(v0), z);
+                    let n1 = _mm_cmpeq_epi32(_mm_srli_epi32::<16>(v1), z);
+                    (
+                        _mm_movemask_ps(_mm_castsi128_ps(n0)) as u32,
+                        _mm_movemask_ps(_mm_castsi128_ps(n1)) as u32,
+                    )
+                }
+            };
+            #[cfg(not(all(
+                any(target_arch = "x86", target_arch = "x86_64"),
+                target_feature = "sse2"
+            )))]
+            let (m0, m1) = (
+                u32::from(self.state[0] < LOWER)
+                    | (u32::from(self.state[1] < LOWER) << 1)
+                    | (u32::from(self.state[2] < LOWER) << 2)
+                    | (u32::from(self.state[3] < LOWER) << 3),
+                u32::from(self.state[4] < LOWER)
+                    | (u32::from(self.state[5] < LOWER) << 1)
+                    | (u32::from(self.state[6] < LOWER) << 2)
+                    | (u32::from(self.state[7] < LOWER) << 3),
+            );
+
+            if (m0 | m1) == 0 {
+                return;
+            }
+            self.flush_deferred_slow(m0, m1);
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn flush_deferred_slow(&mut self, m0: u32, m1: u32) {
+            let mut p = self.pos;
+            let src = self.src;
+            let mut m = m0 | (m1 << 4);
+            while m != 0 {
+                let lane = m.trailing_zeros() as usize;
+                m &= m - 1;
+                p -= 2;
+                // SAFETY: `self.pos >= CUT_BYTES + 16` at entry and loop runs at most 8 times,
+                // so `p >= CUT_BYTES` and `p + 2 <= src.len()`.
+                let extra = unsafe {
+                    u32::from(u16::from_le_bytes([
+                        *src.get_unchecked(p),
+                        *src.get_unchecked(p + 1),
+                    ]))
+                };
+                self.state[lane] = (self.state[lane] << 16) | extra;
+            }
+            self.pos = p;
+            self.fast = p >= CUT_BYTES + 16;
+        }
+
+        #[cold]
+        #[inline(never)]
+        fn bit_slow(&mut self, index: usize) -> Result<bool> {
             if self.failed {
                 return Err(crate::Error::Invalid("Short batch"));
             }
@@ -1187,7 +1754,6 @@ pub mod batch {
             let w = u32::from(self.cut[index]);
             let lane = self.cursor & 7;
             self.cursor = self.cursor.wrapping_add(1);
-            // Deterministic splits advance the lane cursor without touching state or refill.
             if (w & (TOTAL - 1)) == 0 {
                 return Ok(w != 0);
             }
@@ -1209,7 +1775,39 @@ pub mod batch {
             Ok(yes)
         }
 
-        pub fn finish(self) -> Result<()> {
+        #[inline(always)]
+        pub fn bit(&mut self, index: usize) -> Result<bool> {
+            if !self.fast {
+                return self.bit_slow(index);
+            }
+            if index >= DECISIONS {
+                return Err(crate::Error::Invalid("Bad split model"));
+            }
+            // SAFETY: `index < DECISIONS == self.cut.len()`.
+            let w = u32::from(unsafe { *self.cut.get_unchecked(index) });
+            let lane = self.cursor & 7;
+            self.cursor = self.cursor.wrapping_add(1);
+            // Deterministic splits advance the lane cursor without touching state or refill.
+            let yes = if (w & (TOTAL - 1)) == 0 {
+                w != 0
+            } else {
+                let x = &mut self.state[lane];
+                let r = *x & (TOTAL - 1);
+                let yes = r < w;
+                *x = (*x >> BITS) * (if yes { w } else { TOTAL - w }) + r
+                    - if yes { 0 } else { w };
+                yes
+            };
+            if lane == 7 {
+                self.flush_deferred();
+            }
+            Ok(yes)
+        }
+
+        pub fn finish(mut self) -> Result<()> {
+            if self.fast && (self.cursor & 7) != 0 {
+                self.flush_deferred();
+            }
             check(!self.failed && self.pos == CUT_BYTES, "Long batch")?;
             for x in self.state {
                 check(x == LOWER, "Bad batch tail")?;

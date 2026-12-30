@@ -1,9 +1,11 @@
+use std::collections::VecDeque;
+
 use sub_windsplat_core::{
     accelerate_with, encode_with, track_with, tree_with, ComputeFrame, ComputeInput, ComputePatch,
     ComputeSite, Decoder, Drawing, Options, Point, RuzstdDecoder, Timing, TrackOptions,
     TreeOptions, ZstdCodec,
 };
-use sub_windsplat_wgpu::{ComputeFrameRef, WgpuReconstructor};
+use sub_windsplat_wgpu::{ComputeFrameRef, WgpuReconstructor, WgpuRingReconstructor};
 
 fn request_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
@@ -419,5 +421,366 @@ fn gpu_handles_empty_single_duplicate_patches_and_multilevel_scan() {
         }
         .write_le_bytes((&mut cpu_big[out_pos * 16..out_pos * 16 + 16]).try_into().unwrap());
     }
-    assert_eq!(gpu_big, cpu_big, "70k-site multi-level GPU scan/sort mismatch");
+    assert_eq!(gpu_big, cpu_big, "135k-site multi-level GPU scan/sort mismatch");
+}
+
+#[test]
+fn gpu_ring_overlapped_2_and_3_slots_with_keyframe_anchor_transitions() {
+    let Some((device, queue)) = request_headless_device() else {
+        eprintln!("No headless GPU adapter available; skipping live GPU ring parity test.");
+        return;
+    };
+
+    // 10 frames across 3 GOPs (group=4 -> keyframes at 0, 4, 8) with varying site counts
+    // (growing across keyframes so anchor reallocation occurs while prior deltas are in flight!).
+    let frames: Vec<Drawing> = (0..10u32)
+        .map(|i| {
+            let dim = if i < 4 {
+                96
+            } else if i < 8 {
+                128
+            } else {
+                144
+            };
+            Drawing {
+                timing: Timing {
+                    frame: i * 2,
+                    hold: 2,
+                    lens: [24.0, 0.0, 0.0, 1.0],
+                },
+                records: make_registered_frame(dim, dim, (i % 3) as i32, (i % 2) as i32, i),
+                cut: false,
+            }
+        })
+        .collect();
+    let wsp6 = build_wsp6(&frames, 144, 144);
+
+    let mut cpu_dec = Decoder::from_slice_ruzstd(&wsp6).unwrap();
+    let cpu_expected: Vec<Vec<u8>> = (0..frames.len())
+        .map(|i| cpu_dec.decode(i).unwrap().to_vec())
+        .collect();
+
+    for slot_count in [2usize, 3usize] {
+        for device_depth in [false, true] {
+            for trusted in [false, true] {
+                let mut ring = WgpuRingReconstructor::with_slots(&device, slot_count);
+                assert_eq!(ring.slots(), slot_count);
+
+                let mut ci = ComputeInput::new(wsp6.as_slice(), RuzstdDecoder::new()).unwrap();
+                let max_count = ci.index().iter().map(|e| e.count as usize).max().unwrap();
+                let mut anchor_sites = vec![ComputeSite::default(); max_count];
+                let mut working_sites = vec![ComputeSite::default(); max_count];
+                let mut edits = vec![ComputePatch::default(); max_count / 2 + 16];
+
+                // Keep up to `slot_count` frames simultaneously in flight on the GPU,
+                // draining the oldest slot only right before that slot would be reused.
+                let mut in_flight = VecDeque::with_capacity(slot_count);
+                let mut key_count = 0usize;
+                let mut delta_count = 0usize;
+
+                for (i, expected_bytes) in cpu_expected.iter().enumerate() {
+                    if in_flight.len() == slot_count {
+                        let (prev_idx, prev_out) = in_flight.pop_front().unwrap();
+                        let gpu_bytes = ring.readback_slot(&device, &prev_out).unwrap();
+                        assert_eq!(
+                            gpu_bytes, cpu_expected[prev_idx],
+                            "ring parity mismatch frame {prev_idx} (slots={slot_count}, device_depth={device_depth}, trusted={trusted})"
+                        );
+                    }
+
+                    let is_key = ci.index()[i].key as usize == i;
+                    let cf = if is_key {
+                        key_count += 1;
+                        ci.prepare(i, &mut anchor_sites, None, &mut edits, device_depth, || {})
+                            .unwrap()
+                    } else {
+                        delta_count += 1;
+                        ci.prepare(
+                            i,
+                            &mut working_sites,
+                            Some(&anchor_sites),
+                            &mut edits,
+                            device_depth,
+                            || {},
+                        )
+                        .unwrap()
+                    };
+                    let sites_slice = if is_key {
+                        &anchor_sites[..cf.count as usize]
+                    } else {
+                        &working_sites[..cf.count as usize]
+                    };
+                    let frame_ref = ComputeFrameRef {
+                        sites: sites_slice,
+                        patches: &edits[..cf.patches as usize],
+                        frame: cf,
+                        device_depth,
+                    };
+                    let out = if trusted {
+                        ring.submit_slot_for_readback_trusted(&device, &queue, &frame_ref)
+                            .unwrap()
+                    } else {
+                        ring.submit_slot_for_readback(&device, &queue, &frame_ref)
+                            .unwrap()
+                    };
+                    assert_eq!(out.slot(), i % slot_count);
+                    assert_eq!(out.count(), cf.count);
+                    assert_eq!(ring.slot_count(out.slot()), cf.count);
+                    let _ = expected_bytes;
+                    in_flight.push_back((i, out));
+                }
+
+                // Drain remaining in-flight slots.
+                while let Some((idx, out)) = in_flight.pop_front() {
+                    let gpu_bytes = ring.readback_slot(&device, &out).unwrap();
+                    assert_eq!(
+                        gpu_bytes, cpu_expected[idx],
+                        "ring drain parity mismatch frame {idx} (slots={slot_count}, device_depth={device_depth}, trusted={trusted})"
+                    );
+                }
+
+                assert!(key_count >= 3, "expected >= 3 keyframes to exercise anchor wrap");
+                assert!(delta_count >= 6, "expected >= 6 delta frames");
+            }
+        }
+    }
+}
+
+#[test]
+fn gpu_trusted_path_guards_malformed_shader_indices_safely() {
+    let Some((device, queue)) = request_headless_device() else {
+        eprintln!("No headless GPU adapter available; skipping live GPU trusted-bounds test.");
+        return;
+    };
+    let mut gpu = WgpuReconstructor::new(&device);
+
+    // First submit a valid small keyframe so anchor_count == 2.
+    let key_sites = vec![
+        ComputeSite {
+            xy: 16 | (16 << 16),
+            shape: (16 << 8) | (10 << 16) | (4 << 24),
+            pigment: 0,
+            surface: 1000 | (128 << 16) | (128 << 24),
+            link: 255 << 24,
+            reference: 0,
+        },
+        ComputeSite {
+            xy: 32 | (32 << 16),
+            shape: (16 << 8) | (10 << 16) | (4 << 24),
+            pigment: 0,
+            surface: 2000 | (128 << 16) | (128 << 24),
+            link: 255 << 24,
+            reference: 0,
+        },
+    ];
+    let _ = gpu
+        .reconstruct_to_vec_trusted(
+            &device,
+            &queue,
+            &ComputeFrameRef {
+                sites: &key_sites,
+                patches: &[],
+                frame: ComputeFrame {
+                    count: 2,
+                    split: 1,
+                    patches: 0,
+                    key: true,
+                },
+                device_depth: true,
+            },
+        )
+        .unwrap();
+
+    // Now submit a delta with intentionally out-of-range group, link, reference, and patch
+    // via `reconstruct_to_vec_trusted`: shader guards must keep execution 100% memory-safe.
+    let malformed_sites = vec![
+        ComputeSite {
+            xy: 16 | (16 << 16),
+            shape: 255 | (16 << 8) | (10 << 16) | (4 << 24),
+            pigment: 0,
+            surface: 1000 | (128 << 16) | (128 << 24),
+            link: (255 << 24) | 99_999,
+            reference: 99_999,
+        },
+        ComputeSite {
+            xy: 32 | (32 << 16),
+            shape: 19 | (16 << 8) | (10 << 16) | (4 << 24),
+            pigment: 0,
+            surface: 2000 | (128 << 16) | (128 << 24),
+            link: (255 << 24) | 50_000,
+            reference: 50_000,
+        },
+    ];
+    let malformed_patches = vec![ComputePatch {
+        to: 99_999,
+        from: 88_888,
+    }];
+    let out = gpu
+        .reconstruct_to_vec_trusted(
+            &device,
+            &queue,
+            &ComputeFrameRef {
+                sites: &malformed_sites,
+                patches: &malformed_patches,
+                frame: ComputeFrame {
+                    count: 2,
+                    split: 1,
+                    patches: 1,
+                    key: false,
+                },
+                device_depth: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(out.len(), 32);
+}
+
+#[test]
+fn gpu_ring_rejects_stale_non_readback_foreign_handles_and_clamps_capacity() {
+    let Some((device, queue)) = request_headless_device() else {
+        eprintln!("No headless GPU adapter available; skipping live GPU ring hardening test.");
+        return;
+    };
+
+    // Build 2 GOPs (K0, D1, K2) with distinct depths so reading the wrong anchor is unmistakable.
+    let key_a_sites = vec![ComputeSite {
+        xy: 16 | (16 << 16),
+        shape: (16 << 8) | (10 << 16) | (4 << 24),
+        pigment: 10 | (20 << 8) | (30 << 16) | (40 << 24),
+        surface: 1000 | (130 << 16) | (132 << 24),
+        link: 255 << 24,
+        reference: 0,
+    }];
+    let key_b_sites = vec![ComputeSite {
+        xy: 16 | (16 << 16),
+        shape: (16 << 8) | (10 << 16) | (4 << 24),
+        pigment: 50 | (60 << 8) | (70 << 16) | (80 << 24),
+        surface: 2000 | (145 << 16) | (150 << 24),
+        link: 255 << 24,
+        reference: 0,
+    }];
+    // Delta referencing anchor site 1 (`reference = 1`): slope resets to anchor's (dx, dy)!
+    let delta_sites = vec![ComputeSite {
+        xy: 16 | (16 << 16),
+        shape: (16 << 8) | (10 << 16) | (4 << 24),
+        pigment: 1 | (2 << 8) | (3 << 16) | (4 << 24),
+        surface: 0,
+        link: 255 << 24,
+        reference: 1,
+    }];
+
+    let key_frame = ComputeFrame {
+        count: 1,
+        split: 1,
+        patches: 0,
+        key: true,
+    };
+    let delta_frame = ComputeFrame {
+        count: 1,
+        split: 1,
+        patches: 0,
+        key: false,
+    };
+    let key_a_ref = ComputeFrameRef {
+        sites: &key_a_sites,
+        patches: &[],
+        frame: key_frame,
+        device_depth: true,
+    };
+    let key_b_ref = ComputeFrameRef {
+        sites: &key_b_sites,
+        patches: &[],
+        frame: key_frame,
+        device_depth: true,
+    };
+    let delta_ref = ComputeFrameRef {
+        sites: &delta_sites,
+        patches: &[],
+        frame: delta_frame,
+        device_depth: true,
+    };
+
+    let mut ring2 = WgpuRingReconstructor::with_slots(&device, 2);
+    let mut ring3 = WgpuRingReconstructor::with_slots(&device, 3);
+
+    // 1. Stale/overwritten SlotOutput handle rejection:
+    // Submit A (slot 0, readback) -> B (slot 1) -> C (slot 0, reuses slot 0!).
+    let handle_a = ring2
+        .submit_slot_for_readback(&device, &queue, &key_a_ref)
+        .unwrap();
+    let tok_a = handle_a.anchor_token().expect("keyframe must yield anchor token");
+    let handle_b = ring2
+        .submit_slot_for_readback(&device, &queue, &key_b_ref)
+        .unwrap();
+    let _handle_c = ring2
+        .submit_slot(&device, &queue, &key_a_ref)
+        .unwrap(); // reuses slot 0 WITHOUT readback AND overwrites anchor slot 0!
+
+    // `handle_a` is now stale (slot 0 reused) -> readback, output_buffer_for, wait_slot all Err!
+    assert!(ring2.readback_slot(&device, &handle_a).is_err());
+    assert!(ring2.output_buffer_for(&handle_a).is_err());
+    assert!(ring2.wait_slot(&device, &handle_a).is_err());
+
+    // `handle_c` was submitted WITHOUT readback on slot 0 (which previously had a readback buffer):
+    // must be rejected instead of returning stale staging bytes!
+    assert!(ring2.readback_slot(&device, &_handle_c).is_err());
+
+    // `handle_b` (slot 1) is still live -> first readback succeeds, second readback is rejected!
+    assert!(ring2.output_buffer_for(&handle_b).is_ok());
+    assert!(ring2.wait_slot(&device, &handle_b).is_ok());
+    let b_bytes = ring2.readback_slot(&device, &handle_b).unwrap();
+    assert_eq!(b_bytes.len(), 16);
+    assert!(ring2.readback_slot(&device, &handle_b).is_err());
+
+    // 2. Stale AnchorToken rejection:
+    // On 2-slot `ring2`, `handle_c` was the 3rd keyframe, overwriting `tok_a`'s anchor slot 0!
+    assert!(ring2
+        .submit_delta_against(&device, &queue, tok_a, &delta_ref)
+        .is_err());
+
+    // 3. Out-of-order delta bound to live AnchorToken on 3-slot `ring3`:
+    // Submit Key A (anchor 0), then Key B (anchor 1), then delta explicitly against Key A!
+    let k_a3 = ring3.submit_slot(&device, &queue, &key_a_ref).unwrap();
+    let tok_a3 = k_a3.anchor_token().unwrap();
+    let k_b3 = ring3.submit_slot(&device, &queue, &key_b_ref).unwrap();
+    let tok_b3 = k_b3.anchor_token().unwrap();
+
+    // Passing `ring3`'s handle/token to `ring2` (foreign ring, including slot index 2 >= 2) must Err!
+    let d_a3 = ring3
+        .submit_delta_for_readback_against(&device, &queue, tok_a3, &delta_ref)
+        .unwrap();
+    assert_eq!(d_a3.slot(), 2);
+    assert!(ring2.readback_slot(&device, &d_a3).is_err());
+    assert!(ring2.output_buffer_for(&d_a3).is_err());
+    assert!(ring2.wait_slot(&device, &d_a3).is_err());
+    assert!(ring2
+        .submit_delta_against(&device, &queue, tok_a3, &delta_ref)
+        .is_err());
+
+    // Verify `d_a3` reconstructed against Key A's slope (130, 132), NOT Key B's (145, 150)!
+    let da_bytes = ring3.readback_slot(&device, &d_a3).unwrap();
+    let p_a = Point::from_le_bytes(da_bytes[0..16].try_into().unwrap());
+    assert_eq!((p_a.dx, p_a.dy), (130, 132));
+
+    // And a delta explicitly bound to Key B reconstructs against Key B's slope (145, 150)!
+    let d_b3 = ring3
+        .submit_delta_for_readback_against(&device, &queue, tok_b3, &delta_ref)
+        .unwrap();
+    let db_bytes = ring3.readback_slot(&device, &d_b3).unwrap();
+    let p_b = Point::from_le_bytes(db_bytes[0..16].try_into().unwrap());
+    assert_eq!((p_b.dx, p_b.dy), (145, 150));
+
+    // Passing a keyframe to `submit_delta_against` must be rejected.
+    assert!(ring3
+        .submit_delta_against(&device, &queue, tok_b3, &key_a_ref)
+        .is_err());
+
+    // 4. Oversized `with_capacity` clamps cleanly to MAX_RECORDS without overflow or panic.
+    let clamped = WgpuRingReconstructor::with_capacity(
+        &device,
+        1,
+        usize::MAX,
+        (1usize << (usize::BITS - 3)) + 1,
+    );
+    assert_eq!(clamped.slots(), 1);
 }

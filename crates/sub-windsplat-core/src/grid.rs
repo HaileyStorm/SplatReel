@@ -347,20 +347,47 @@ pub fn scatter(
     end: usize,
     scratch: Option<&mut Vec<u32>>,
 ) -> Result<()> {
+    let mut min_b = u32::MAX;
+    let mut max_b = 0u32;
+    for q in &pose.sites {
+        let b = bucket(q);
+        min_b = min_b.min(b);
+        max_b = max_b.max(b);
+    }
+    scatter_with_minmax(pose, data, first, end, scratch, min_b, max_b)
+}
+
+#[inline(always)]
+fn write_correlated_point(out_bytes: &mut [u8], at: usize, mut p: Point) {
+    correlate(&mut p);
+    let dst = &mut out_bytes[16 * at..16 * at + 16];
+    p.write_le_bytes(dst.try_into().unwrap());
+}
+
+/// Stable adaptive sort directly into `pose.bytes`, applying tie-break patches,
+/// using caller-provided bucket bounds `[min_b, max_b]` (`min_b <= bucket(s) <= max_b`
+/// for every site in `pose.sites` when `!pose.sites.is_empty()`).
+#[allow(clippy::too_many_arguments)]
+pub fn scatter_with_minmax(
+    pose: &mut Pose,
+    data: &[u8],
+    first: usize,
+    end: usize,
+    scratch: Option<&mut Vec<u32>>,
+    min_b: u32,
+    max_b: u32,
+) -> Result<()> {
+    check(
+        first <= end && end <= data.len() && (end - first).is_multiple_of(8),
+        "Invalid permutation",
+    )?;
     let n = pose.sites.len();
     pose.bytes.resize(n * 16, 0);
     let inspect = pose.unsorted_guide.len() == n * 4;
     pose.guide.resize(if inspect { n * 4 } else { 0 }, 0);
 
     if n > 0 {
-        let mut min_b = u32::MAX;
-        let mut max_b = 0u32;
-        for q in &pose.sites {
-            let b = bucket(q);
-            min_b = min_b.min(b);
-            max_b = max_b.max(b);
-        }
-        check(max_b < 8 * 65536, "Depth groups")?;
+        check(min_b <= max_b && max_b < 8 * 65536, "Depth groups")?;
 
         let mut local = Vec::new();
         let buf = match scratch {
@@ -373,7 +400,9 @@ pub fn scatter(
             buf.clear();
             buf.resize(span, 0);
             for q in &pose.sites {
-                buf[(bucket(q) - min_b) as usize] += 1;
+                let k = (bucket(q).wrapping_sub(min_b)) as usize;
+                check(k < span, "Depth groups")?;
+                buf[k] += 1;
             }
             let mut base = 0u32;
             for v in buf.iter_mut() {
@@ -381,16 +410,33 @@ pub fn scatter(
                 *v = base;
                 base += count;
             }
-            for (idx, q) in pose.sites.iter().enumerate() {
-                let k = (bucket(q) - min_b) as usize;
-                let at = buf[k] as usize;
-                buf[k] += 1;
-                let mut p = q.p;
-                correlate(&mut p);
-                p.write_le_bytes((&mut pose.bytes[16 * at..16 * at + 16]).try_into().unwrap());
-                if inspect {
+            if inspect {
+                for (idx, q) in pose.sites.iter().enumerate() {
+                    let k = (bucket(q) - min_b) as usize;
+                    let at = buf[k] as usize;
+                    buf[k] += 1;
+                    write_correlated_point(&mut pose.bytes, at, q.p);
                     pose.guide[4 * at..4 * at + 4]
                         .copy_from_slice(&pose.unsorted_guide[4 * idx..4 * idx + 4]);
+                }
+            } else {
+                let out_ptr = pose.bytes.as_mut_ptr();
+                let counts_ptr = buf.as_mut_ptr();
+                for q in &pose.sites {
+                    let k = (bucket(q) - min_b) as usize;
+                    // SAFETY: Pass 1 verified `k < span == buf.len()` for every site in
+                    // `pose.sites`, and the prefix sum guarantees every increment produces
+                    // `at < n`, so `16 * at + 16 <= pose.bytes.len()`.
+                    unsafe {
+                        let slot = counts_ptr.add(k);
+                        let at = *slot as usize;
+                        *slot = (at + 1) as u32;
+                        let mut p = q.p;
+                        correlate(&mut p);
+                        let mut rec = [0u8; 16];
+                        p.write_le_bytes(&mut rec);
+                        core::ptr::copy_nonoverlapping(rec.as_ptr(), out_ptr.add(16 * at), 16);
+                    }
                 }
             }
         } else {
@@ -405,6 +451,7 @@ pub fn scatter(
 
             for q in &pose.sites {
                 let b = bucket(q);
+                check(b >= min_b && b <= max_b, "Depth groups")?;
                 hist0[(b & RADIX_LO_MASK) as usize] += 1;
                 hist1[(b >> RADIX_LO_BITS) as usize] += 1;
             }
@@ -422,24 +469,49 @@ pub fn scatter(
             }
 
             if n <= PACKED_IDX_LIMIT {
+                let tmp_ptr = tmp.as_mut_ptr();
+                let h0_ptr = hist0.as_mut_ptr();
                 for (idx, q) in pose.sites.iter().enumerate() {
                     let b = bucket(q);
                     let lo = (b & RADIX_LO_MASK) as usize;
-                    let pos = hist0[lo] as usize;
-                    hist0[lo] += 1;
-                    tmp[pos] = ((b >> RADIX_LO_BITS) << 23) | (idx as u32);
+                    // SAFETY: `lo < RADIX_LO_SIZE == hist0.len()` and prefix sum guarantees
+                    // `pos < n == tmp.len()`.
+                    unsafe {
+                        let slot = h0_ptr.add(lo);
+                        let pos = *slot as usize;
+                        *slot = (pos + 1) as u32;
+                        *tmp_ptr.add(pos) = ((b >> RADIX_LO_BITS) << 23) | (idx as u32);
+                    }
                 }
-                for &packed in tmp.iter() {
-                    let hi = (packed >> 23) as usize;
-                    let idx = (packed & PACKED_IDX_MASK) as usize;
-                    let at = hist1[hi] as usize;
-                    hist1[hi] += 1;
-                    let mut p = pose.sites[idx].p;
-                    correlate(&mut p);
-                    p.write_le_bytes((&mut pose.bytes[16 * at..16 * at + 16]).try_into().unwrap());
-                    if inspect {
+                if inspect {
+                    for &packed in tmp.iter() {
+                        let hi = (packed >> 23) as usize;
+                        let idx = (packed & PACKED_IDX_MASK) as usize;
+                        let at = hist1[hi] as usize;
+                        hist1[hi] += 1;
+                        write_correlated_point(&mut pose.bytes, at, pose.sites[idx].p);
                         pose.guide[4 * at..4 * at + 4]
                             .copy_from_slice(&pose.unsorted_guide[4 * idx..4 * idx + 4]);
+                    }
+                } else {
+                    let out_ptr = pose.bytes.as_mut_ptr();
+                    let sites_ptr = pose.sites.as_ptr();
+                    let h1_ptr = hist1.as_mut_ptr();
+                    for &packed in tmp.iter() {
+                        let hi = (packed >> 23) as usize;
+                        let idx = (packed & PACKED_IDX_MASK) as usize;
+                        // SAFETY: `hi < RADIX_HI_SIZE == hist1.len()`, `idx < n == pose.sites.len()`,
+                        // and prefix sum guarantees `at < n` so `16 * at + 16 <= pose.bytes.len()`.
+                        unsafe {
+                            let slot = h1_ptr.add(hi);
+                            let at = *slot as usize;
+                            *slot = (at + 1) as u32;
+                            let mut p = (*sites_ptr.add(idx)).p;
+                            correlate(&mut p);
+                            let mut rec = [0u8; 16];
+                            p.write_le_bytes(&mut rec);
+                            core::ptr::copy_nonoverlapping(rec.as_ptr(), out_ptr.add(16 * at), 16);
+                        }
                     }
                 }
             } else {
@@ -454,9 +526,7 @@ pub fn scatter(
                     let hi = (bucket(&pose.sites[idx]) >> RADIX_LO_BITS) as usize;
                     let at = hist1[hi] as usize;
                     hist1[hi] += 1;
-                    let mut p = pose.sites[idx].p;
-                    correlate(&mut p);
-                    p.write_le_bytes((&mut pose.bytes[16 * at..16 * at + 16]).try_into().unwrap());
+                    write_correlated_point(&mut pose.bytes, at, pose.sites[idx].p);
                     if inspect {
                         pose.guide[4 * at..4 * at + 4]
                             .copy_from_slice(&pose.unsorted_guide[4 * idx..4 * idx + 4]);
@@ -471,9 +541,7 @@ pub fn scatter(
         let at = read_u32(data, i) as usize;
         let from = read_u32(data, i + 4) as usize;
         check(at < n && from < n, "Invalid permutation")?;
-        let mut p = pose.sites[from].p;
-        correlate(&mut p);
-        p.write_le_bytes((&mut pose.bytes[16 * at..16 * at + 16]).try_into().unwrap());
+        write_correlated_point(&mut pose.bytes, at, pose.sites[from].p);
         if inspect {
             pose.guide[4 * at..4 * at + 4]
                 .copy_from_slice(&pose.unsorted_guide[4 * from..4 * from + 4]);

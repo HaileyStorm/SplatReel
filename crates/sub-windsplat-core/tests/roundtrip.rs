@@ -1191,3 +1191,325 @@ fn gop_windowed_parallel_bit_exact_parity_across_multiple_windows() {
         }
     }
 }
+
+#[test]
+fn branchless_halfway_and_nudge_exhaustive_65536_pairs() {
+    for a in 0u16..=255 {
+        for b in 0u16..=255 {
+            let a8 = a as u8;
+            let b8 = b as u8;
+            let d = ((b as i32 - a as i32 + 128) & 255) - 128;
+            let ref_half = (a as i32 + d / 2) as u8;
+            let ref_nudge = (a as i32 + d / 3) as u8;
+            assert_eq!(
+                lattice::halfway(a8, b8),
+                ref_half,
+                "halfway mismatch for ({a8}, {b8})"
+            );
+            assert_eq!(
+                lattice::nudge(a8, b8),
+                ref_nudge,
+                "nudge mismatch for ({a8}, {b8})"
+            );
+        }
+    }
+}
+
+#[cfg(all(feature = "rayon", feature = "ruzstd"))]
+#[test]
+fn parallel_stages_honor_caller_frame_decoder() {
+    // Verify `track_parallel`, `tree_parallel`, and `accelerate_parallel` actually invoke
+    // the caller-supplied `FrameDecoder` (here `RuzstdDecoder`) rather than hardcoding `ZstdCodec`.
+    let opts = Options {
+        stride: 16,
+        width: 128,
+        height: 128,
+        group: 4,
+        level: 3,
+        motion: true,
+        lattice: true,
+        plan: false,
+        ..Options::default()
+    };
+    let frames: Vec<Drawing> = (0..4u32)
+        .map(|f| Drawing {
+            timing: Timing {
+                frame: f,
+                hold: 1,
+                lens: [0.0; 4],
+            },
+            records: make_registered_frame(128, 128, f as i32 * 2, f as i32, 0, false),
+            cut: false,
+        })
+        .collect();
+    let mut wsp3 = Vec::new();
+    parallel::encode_parallel(&mut wsp3, &opts, frames.len() as u32, |i| {
+        Ok(frames[i as usize].clone())
+    })
+    .unwrap();
+
+    struct CountingDecoder {
+        inner: RuzstdDecoder,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl FrameDecoder for CountingDecoder {
+        fn frame_content_size(&self, src: &[u8]) -> sub_windsplat_core::Result<u64> {
+            self.inner.frame_content_size(src)
+        }
+        fn decompress_exact(&mut self, src: &[u8], dst: &mut [u8]) -> sub_windsplat_core::Result<()> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.decompress_exact(src, dst)
+        }
+    }
+
+    let track_opt = TrackOptions {
+        level: 3,
+        tight: false,
+        cuts: Vec::new(),
+    };
+    let tree_opt = TreeOptions {
+        level: 3,
+        tight: false,
+    };
+
+    let c1 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut wsp4 = Vec::new();
+    parallel::track_parallel(
+        &mut wsp4,
+        wsp3.as_slice(),
+        CountingDecoder {
+            inner: RuzstdDecoder::new(),
+            calls: c1.clone(),
+        },
+        &track_opt,
+        None::<fn(u32, &[sub_windsplat_core::TrackPoint])>,
+    )
+    .unwrap();
+    assert_eq!(c1.load(std::sync::atomic::Ordering::Relaxed), frames.len());
+
+    let c2 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut wsp5 = Vec::new();
+    parallel::tree_parallel(
+        &mut wsp5,
+        wsp4.as_slice(),
+        CountingDecoder {
+            inner: RuzstdDecoder::new(),
+            calls: c2.clone(),
+        },
+        &tree_opt,
+    )
+    .unwrap();
+    assert_eq!(c2.load(std::sync::atomic::Ordering::Relaxed), frames.len());
+
+    let c3 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut wsp6 = Vec::new();
+    parallel::accelerate_parallel(
+        &mut wsp6,
+        wsp5.as_slice(),
+        CountingDecoder {
+            inner: RuzstdDecoder::new(),
+            calls: c3.clone(),
+        },
+        &tree_opt,
+    )
+    .unwrap();
+    assert_eq!(c3.load(std::sync::atomic::Ordering::Relaxed), frames.len());
+
+    // Must match ZstdCodec-decoded parallel output byte-for-byte.
+    let mut wsp4_z = Vec::new();
+    parallel::track_parallel(
+        &mut wsp4_z,
+        wsp3.as_slice(),
+        ZstdCodec::new().unwrap(),
+        &track_opt,
+        None::<fn(u32, &[sub_windsplat_core::TrackPoint])>,
+    )
+    .unwrap();
+    let mut wsp5_z = Vec::new();
+    parallel::tree_parallel(&mut wsp5_z, wsp4_z.as_slice(), ZstdCodec::new().unwrap(), &tree_opt)
+        .unwrap();
+    let mut wsp6_z = Vec::new();
+    parallel::accelerate_parallel(
+        &mut wsp6_z,
+        wsp5_z.as_slice(),
+        ZstdCodec::new().unwrap(),
+        &tree_opt,
+    )
+    .unwrap();
+    assert_eq!(wsp4, wsp4_z);
+    assert_eq!(wsp5, wsp5_z);
+    assert_eq!(wsp6, wsp6_z);
+}
+
+#[cfg(feature = "rayon")]
+#[test]
+fn multi_gop_batched_pack_early_keyframe_promotion_and_parallel_tracking_parity() {
+    // 14 frames at 256x256 (> 2048 sites/frame so parallel Tracking::advance_parallel triggers!)
+    // with group=4, cuts, AND multiple mid-GOP early keyframe promotions (frames 2 and 9 jump
+    // cleanly in structure/color so delta >= key - 16 and promote mid-GOP!).
+    let frames: Vec<Drawing> = (0..14u32)
+        .map(|f| {
+            let cut = f == 6;
+            let (dx, dy, seed) = match f {
+                // Mid-GOP promotions inside GOP [0..4) at f=2 and GOP [6..10) at f=9
+                2 => (40, -30, 99),
+                9 => (-36, 28, 77),
+                _ => {
+                    let g = if f < 2 {
+                        0
+                    } else if f < 6 {
+                        2
+                    } else if f < 9 {
+                        6
+                    } else {
+                        9
+                    };
+                    let rel = (f - g) as i32;
+                    (rel * 2, -rel, g)
+                }
+            };
+            Drawing {
+                timing: Timing {
+                    frame: f * 2,
+                    hold: 2,
+                    lens: [35.0, 0.0, 0.0, 1.0],
+                },
+                records: make_registered_frame(256, 256, dx, dy, seed, true),
+                cut,
+            }
+        })
+        .collect();
+    assert!(
+        frames[0].records.len() / 16 >= 2048,
+        "expected >= 2048 sites to exercise parallel Tracking::advance_parallel"
+    );
+
+    let opts = Options {
+        stride: 16,
+        width: 256,
+        height: 256,
+        group: 4,
+        level: 3,
+        motion: true,
+        lattice: true,
+        plan: false,
+        ..Options::default()
+    };
+
+    let mut z = ZstdCodec::new().unwrap();
+    let mut wsp3_1t = Vec::new();
+    let s1 = encode_with(
+        &mut wsp3_1t,
+        &opts,
+        frames.len() as u32,
+        |i| Ok(frames[i as usize].clone()),
+        &mut z,
+    )
+    .unwrap();
+
+    let mut wsp3_par = Vec::new();
+    let sp = parallel::encode_parallel(&mut wsp3_par, &opts, frames.len() as u32, |i| {
+        Ok(frames[i as usize].clone())
+    })
+    .unwrap();
+    assert_eq!(s1, sp, "WSP3 stats mismatch with mid-GOP promotions");
+    assert_eq!(
+        wsp3_1t, wsp3_par,
+        "WSP3 bytes mismatch with mid-GOP promotions"
+    );
+
+    // Verify early keyframe promotion actually happened (more keys than nominal cuts + group=4).
+    let dec3 = Decoder::from_slice_zstd(&wsp3_par).unwrap();
+    assert_eq!(
+        dec3.index()[2].key,
+        2,
+        "expected frame 2 to promote mid-GOP to keyframe"
+    );
+    assert_eq!(
+        dec3.index()[9].key,
+        9,
+        "expected frame 9 to promote mid-GOP to keyframe"
+    );
+
+    // Full 4-stage parity (exercises parallel per-GOP decode + parallel Tracking::advance_parallel).
+    let track_opt = TrackOptions {
+        level: 3,
+        tight: false,
+        cuts: vec![frames[6].timing.frame],
+    };
+    let mut wsp4_1t = Vec::new();
+    let ts1 = track_with(
+        &mut wsp4_1t,
+        wsp3_1t.as_slice(),
+        ZstdCodec::new().unwrap(),
+        &mut z,
+        &track_opt,
+        None::<fn(u32, &[sub_windsplat_core::TrackPoint])>,
+    )
+    .unwrap();
+    let mut wsp4_par = Vec::new();
+    let tsp = parallel::track_parallel(
+        &mut wsp4_par,
+        wsp3_1t.as_slice(),
+        ZstdCodec::new().unwrap(),
+        &track_opt,
+        None::<fn(u32, &[sub_windsplat_core::TrackPoint])>,
+    )
+    .unwrap();
+    assert_eq!(ts1, tsp, "TrackStats 1T vs parallel mismatch");
+    assert_eq!(wsp4_1t, wsp4_par, "WSP4 1T vs parallel mismatch");
+
+    let tree_opt = TreeOptions {
+        level: 3,
+        tight: false,
+    };
+    let mut wsp5_1t = Vec::new();
+    let trs1 = tree_with(
+        &mut wsp5_1t,
+        wsp4_1t.as_slice(),
+        ZstdCodec::new().unwrap(),
+        &mut z,
+        &tree_opt,
+    )
+    .unwrap();
+    let mut wsp5_par = Vec::new();
+    let trsp = parallel::tree_parallel(
+        &mut wsp5_par,
+        wsp4_1t.as_slice(),
+        ZstdCodec::new().unwrap(),
+        &tree_opt,
+    )
+    .unwrap();
+    assert_eq!(trs1, trsp, "TreeStats 1T vs parallel mismatch");
+    assert_eq!(wsp5_1t, wsp5_par, "WSP5 1T vs parallel mismatch");
+
+    let mut wsp6_1t = Vec::new();
+    let fs1 = accelerate_with(
+        &mut wsp6_1t,
+        wsp5_1t.as_slice(),
+        ZstdCodec::new().unwrap(),
+        &mut z,
+        &tree_opt,
+    )
+    .unwrap();
+    let mut wsp6_par = Vec::new();
+    let fsp = parallel::accelerate_parallel(
+        &mut wsp6_par,
+        wsp5_1t.as_slice(),
+        ZstdCodec::new().unwrap(),
+        &tree_opt,
+    )
+    .unwrap();
+    assert_eq!(fs1, fsp, "FastStats 1T vs parallel mismatch");
+    assert_eq!(wsp6_1t, wsp6_par, "WSP6 1T vs parallel mismatch");
+
+    // Verify WSP6 decodes bit-exact (fast playback path with full_site_ids=false + DecodeLookup).
+    let mut dec6 = Decoder::from_slice_zstd(&wsp6_par).unwrap();
+    for (i, fr) in frames.iter().enumerate() {
+        assert_eq!(dec6.decode(i).unwrap(), fr.records.as_slice());
+        assert_eq!(
+            dec6.inspect(i).unwrap().len(),
+            (fr.records.len() / 16) * 4
+        );
+    }
+}

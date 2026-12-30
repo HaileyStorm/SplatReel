@@ -157,8 +157,11 @@ fn decode_scalar_range(
     w: usize,
     n: usize,
     predict: u32,
-    temporal: u32,
+    temporal_eff: u32,
+    modes: u32,
+    word_lane_mask: u32,
     carry: &mut [u8; 32],
+    word_last: &mut [[u32; 3]; 6],
     start: usize,
     stop: usize,
 ) {
@@ -166,8 +169,11 @@ fn decode_scalar_range(
         return;
     }
     for l in 0..w {
+        if ((word_lane_mask >> l) & 1) != 0 {
+            continue;
+        }
         let diff = ((predict >> l) & 1) != 0;
-        let is_ref = ((temporal >> l) & 1) != 0;
+        let is_ref = ((temporal_eff >> l) & 1) != 0;
         let mut val = carry[l];
         let plane = &planes[l * n + start..l * n + stop];
         let mut j = start * w + l;
@@ -178,6 +184,34 @@ fn decode_scalar_range(
             j += w;
         }
         carry[l] = val;
+    }
+    if modes != 0 {
+        for (g, last) in word_last.iter_mut().enumerate() {
+            let mode = (modes >> (g * 4)) & 7;
+            if mode == 0 {
+                continue;
+            }
+            let l = g * 4;
+            let order = (mode & 3) as usize;
+            let use_base = (mode & 4) != 0;
+            let p_base = n * l;
+            let mut j = start * w + l;
+            for i in start..stop {
+                let mut v = u32::from(planes[p_base + i])
+                    | (u32::from(planes[p_base + i + n]) << 8)
+                    | (u32::from(planes[p_base + i + 2 * n]) << 16)
+                    | (u32::from(planes[p_base + i + 3 * n]) << 24);
+                for b in (0..order).rev() {
+                    v = v.wrapping_add(last[b]);
+                    last[b] = v;
+                }
+                if use_base && j < base.len() {
+                    v = v.wrapping_add(read_u32(base, j));
+                }
+                set_u32(out, j, v);
+                j += w;
+            }
+        }
     }
 }
 
@@ -194,8 +228,9 @@ mod simd_x86 {
     #[cfg(any(feature = "std", target_feature = "avx2"))]
     #[target_feature(enable = "avx2")]
     #[inline]
-    unsafe fn prefix_sum_32(mut v: __m256i, carry: &mut u8) -> __m256i {
-        // Wrapping byte prefix sum within each 128-bit half.
+    unsafe fn prefix_sum_32_local(mut v: __m256i) -> __m256i {
+        // Wrapping byte prefix sum within each 128-bit half (starting from 0;
+        // cross-block carry is applied post-transpose in vector registers).
         v = _mm256_add_epi8(v, _mm256_slli_si256::<1>(v));
         v = _mm256_add_epi8(v, _mm256_slli_si256::<2>(v));
         v = _mm256_add_epi8(v, _mm256_slli_si256::<4>(v));
@@ -203,28 +238,104 @@ mod simd_x86 {
         // Propagate low-128 byte 15 into all 16 bytes of high-128.
         let lo_last = _mm256_shuffle_epi8(v, _mm256_set1_epi8(15));
         let cross = _mm256_permute2x128_si256::<0x08>(lo_last, lo_last);
-        v = _mm256_add_epi8(v, cross);
-        v = _mm256_add_epi8(v, _mm256_set1_epi8(*carry as i8));
-        let hi = _mm256_extracti128_si256::<1>(v);
-        *carry = (_mm_extract_epi16::<7>(hi) >> 8) as u8;
+        _mm256_add_epi8(v, cross)
+    }
+
+    #[cfg(any(feature = "std", target_feature = "avx2"))]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn psum4_u32_256(mut v: __m256i) -> __m256i {
+        v = _mm256_add_epi32(v, _mm256_slli_si256::<4>(v));
+        v = _mm256_add_epi32(v, _mm256_slli_si256::<8>(v));
         v
     }
 
     #[cfg(any(feature = "std", target_feature = "avx2"))]
     #[target_feature(enable = "avx2")]
     #[inline]
-    unsafe fn transpose_16x32_in_lane(r: &[__m256i; 16]) -> [__m256i; 16] {
-        let mut a = [_mm256_setzero_si256(); 16];
-        for k in 0..8 {
-            a[k] = _mm256_unpacklo_epi8(r[2 * k], r[2 * k + 1]);
-            a[8 + k] = _mm256_unpackhi_epi8(r[2 * k], r[2 * k + 1]);
-        }
+    unsafe fn prefix_sum_u32_32(
+        v0: &mut __m256i,
+        v1: &mut __m256i,
+        v2: &mut __m256i,
+        v3: &mut __m256i,
+        carry: &mut u32,
+    ) {
+        let p0 = psum4_u32_256(*v0);
+        let p1 = psum4_u32_256(*v1);
+        let p2 = psum4_u32_256(*v2);
+        let p3 = psum4_u32_256(*v3);
+        let t0 = _mm256_shuffle_epi32::<0xFF>(p0);
+        let t1 = _mm256_shuffle_epi32::<0xFF>(p1);
+        let t2 = _mm256_shuffle_epi32::<0xFF>(p2);
+        let t3 = _mm256_shuffle_epi32::<0xFF>(p3);
+        let s01 = _mm256_add_epi32(t0, t1);
+        let s012 = _mm256_add_epi32(s01, t2);
+        let s0123 = _mm256_add_epi32(s012, t3);
+        let c_in = _mm256_set1_epi32(*carry as i32);
+        let cross = _mm256_permute2x128_si256::<0x08>(s0123, s0123);
+        let c_base = _mm256_add_epi32(c_in, cross);
+        *v0 = _mm256_add_epi32(p0, c_base);
+        *v1 = _mm256_add_epi32(p1, _mm256_add_epi32(c_base, t0));
+        *v2 = _mm256_add_epi32(p2, _mm256_add_epi32(c_base, s01));
+        *v3 = _mm256_add_epi32(p3, _mm256_add_epi32(c_base, s012));
+        let hi = _mm256_extracti128_si256::<1>(*v3);
+        *carry = _mm_extract_epi32::<3>(hi) as u32;
+    }
+
+    #[cfg(any(feature = "std", target_feature = "avx2"))]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn transpose_half_32(
+        p_ptr: *const u8,
+        n: usize,
+        i: usize,
+        lane_off: usize,
+        predict_half: u32,
+        modes_half: u32,
+        word_last: &mut [[u32; 3]],
+    ) -> [__m256i; 16] {
         let mut b = [_mm256_setzero_si256(); 16];
-        for half in [0usize, 8] {
-            for m in 0..4 {
-                b[half + m] = _mm256_unpacklo_epi16(a[half + 2 * m], a[half + 2 * m + 1]);
-                b[half + 4 + m] = _mm256_unpackhi_epi16(a[half + 2 * m], a[half + 2 * m + 1]);
+        for g in 0..4usize {
+            let l0 = lane_off + g * 4;
+            let mut r0 = _mm256_loadu_si256(p_ptr.add(l0 * n + i).cast::<__m256i>());
+            let mut r1 = _mm256_loadu_si256(p_ptr.add((l0 + 1) * n + i).cast::<__m256i>());
+            let mut r2 = _mm256_loadu_si256(p_ptr.add((l0 + 2) * n + i).cast::<__m256i>());
+            let mut r3 = _mm256_loadu_si256(p_ptr.add((l0 + 3) * n + i).cast::<__m256i>());
+            let g_pred = (predict_half >> (g * 4)) & 15;
+            if g_pred != 0 {
+                if (g_pred & 1) != 0 {
+                    r0 = prefix_sum_32_local(r0);
+                }
+                if (g_pred & 2) != 0 {
+                    r1 = prefix_sum_32_local(r1);
+                }
+                if (g_pred & 4) != 0 {
+                    r2 = prefix_sum_32_local(r2);
+                }
+                if (g_pred & 8) != 0 {
+                    r3 = prefix_sum_32_local(r3);
+                }
             }
+            let a0 = _mm256_unpacklo_epi8(r0, r1);
+            let a1 = _mm256_unpacklo_epi8(r2, r3);
+            let a2 = _mm256_unpackhi_epi8(r0, r1);
+            let a3 = _mm256_unpackhi_epi8(r2, r3);
+            let mut v0 = _mm256_unpacklo_epi16(a0, a1);
+            let mut v1 = _mm256_unpackhi_epi16(a0, a1);
+            let mut v2 = _mm256_unpacklo_epi16(a2, a3);
+            let mut v3 = _mm256_unpackhi_epi16(a2, a3);
+            let mode = (modes_half >> (g * 4)) & 7;
+            if mode != 0 {
+                let order = (mode & 3) as usize;
+                let last = &mut word_last[g];
+                for stage in (0..order).rev() {
+                    prefix_sum_u32_32(&mut v0, &mut v1, &mut v2, &mut v3, &mut last[stage]);
+                }
+            }
+            b[g] = v0;
+            b[4 + g] = v1;
+            b[8 + g] = v2;
+            b[12 + g] = v3;
         }
         let mut c = [_mm256_setzero_si256(); 16];
         for q in [0usize, 4, 8, 12] {
@@ -251,9 +362,12 @@ mod simd_x86 {
         w: usize,
         n: usize,
         predict: u32,
-        temporal: u32,
+        temporal_eff: u32,
+        modes: u32,
+        word_base_mask: u32,
         has_base: bool,
         carry: &mut [u8; 32],
+        word_last: &mut [[u32; 3]; 6],
         start: usize,
         stop: usize,
     ) -> usize {
@@ -261,91 +375,110 @@ mod simd_x86 {
         let o_ptr = out.as_mut_ptr();
         let b_ptr = base.as_ptr();
 
-        let mut mask_bytes = [0u8; 32];
-        for (l, slot) in mask_bytes.iter_mut().enumerate().take(w) {
-            if ((temporal >> l) & 1) != 0 {
-                *slot = 0xFF;
+        let mut tmask_byte_arr = [0u8; 32];
+        let mut tmask_word_arr = [0u8; 32];
+        let mut pmask_arr = [0u8; 32];
+        for l in 0..w {
+            if ((temporal_eff >> l) & 1) != 0 {
+                tmask_byte_arr[l] = 0xFF;
+            }
+            if ((word_base_mask >> l) & 1) != 0 {
+                tmask_word_arr[l] = 0xFF;
+            }
+            if ((predict >> l) & 1) != 0 {
+                pmask_arr[l] = 0xFF;
             }
         }
 
         let mut i = start;
         if w == 16 {
-            let tmask = _mm_loadu_si128(mask_bytes.as_ptr().cast::<__m128i>());
+            let tmask = _mm_loadu_si128(tmask_byte_arr.as_ptr().cast::<__m128i>());
+            let pmask = _mm_loadu_si128(pmask_arr.as_ptr().cast::<__m128i>());
+            let mut cvec = _mm_and_si128(_mm_loadu_si128(carry.as_ptr().cast::<__m128i>()), pmask);
+            let mut dummy_last = [[0u32; 3]; 4];
+            let has_pred = predict != 0;
             while i + 32 <= stop {
-                let mut rows = [_mm256_setzero_si256(); 16];
-                for (l, row) in rows.iter_mut().enumerate() {
-                    let mut v = _mm256_loadu_si256(p_ptr.add(l * n + i).cast::<__m256i>());
-                    if ((predict >> l) & 1) != 0 {
-                        v = prefix_sum_32(v, &mut carry[l]);
+                let tr = transpose_half_32(p_ptr, n, i, 0, predict, 0, &mut dummy_last);
+                for (k, &v) in tr.iter().enumerate() {
+                    let mut lo = _mm256_castsi256_si128(v);
+                    let mut hi = _mm256_extracti128_si256::<1>(v);
+                    if has_pred {
+                        lo = _mm_add_epi8(lo, cvec);
+                        hi = _mm_add_epi8(hi, cvec);
                     }
-                    *row = v;
-                }
-                let tr = transpose_16x32_in_lane(&rows);
-                if has_base {
-                    for (k, &v) in tr.iter().enumerate() {
-                        let lo = _mm256_castsi256_si128(v);
-                        let hi = _mm256_extracti128_si256::<1>(v);
-                        let off_lo = (i + k) * 16;
-                        let off_hi = (i + 16 + k) * 16;
+                    let off_lo = (i + k) * 16;
+                    let off_hi = (i + 16 + k) * 16;
+                    if k == 15 && has_pred {
+                        cvec = _mm_and_si128(hi, pmask);
+                    }
+                    if has_base {
                         let blo = _mm_and_si128(_mm_loadu_si128(b_ptr.add(off_lo).cast()), tmask);
                         let bhi = _mm_and_si128(_mm_loadu_si128(b_ptr.add(off_hi).cast()), tmask);
-                        _mm_storeu_si128(o_ptr.add(off_lo).cast(), _mm_add_epi8(lo, blo));
-                        _mm_storeu_si128(o_ptr.add(off_hi).cast(), _mm_add_epi8(hi, bhi));
+                        lo = _mm_add_epi8(lo, blo);
+                        hi = _mm_add_epi8(hi, bhi);
                     }
-                } else {
-                    for (k, &v) in tr.iter().enumerate() {
-                        let lo = _mm256_castsi256_si128(v);
-                        let hi = _mm256_extracti128_si256::<1>(v);
-                        _mm_storeu_si128(o_ptr.add((i + k) * 16).cast(), lo);
-                        _mm_storeu_si128(o_ptr.add((i + 16 + k) * 16).cast(), hi);
-                    }
+                    _mm_storeu_si128(o_ptr.add(off_lo).cast(), lo);
+                    _mm_storeu_si128(o_ptr.add(off_hi).cast(), hi);
                 }
                 i += 32;
             }
+            if has_pred {
+                _mm_storeu_si128(carry.as_mut_ptr().cast::<__m128i>(), cvec);
+            }
         } else {
-            let tmask = _mm256_loadu_si256(mask_bytes.as_ptr().cast::<__m256i>());
+            let tmask_byte = _mm256_loadu_si256(tmask_byte_arr.as_ptr().cast::<__m256i>());
+            let tmask_word = _mm256_loadu_si256(tmask_word_arr.as_ptr().cast::<__m256i>());
+            let pmask = _mm256_loadu_si256(pmask_arr.as_ptr().cast::<__m256i>());
+            let mut cvec =
+                _mm256_and_si256(_mm256_loadu_si256(carry.as_ptr().cast::<__m256i>()), pmask);
+            let has_pred = predict != 0;
+            let has_byte_base = has_base && temporal_eff != 0;
+            let has_word_base = has_base && word_base_mask != 0;
+            let modes_lo = modes & 0xFFFF;
+            let modes_hi = modes >> 16;
             while i + 32 <= stop {
-                let mut rows_lo = [_mm256_setzero_si256(); 16];
-                for (l, row) in rows_lo.iter_mut().enumerate() {
-                    let mut v = _mm256_loadu_si256(p_ptr.add(l * n + i).cast::<__m256i>());
-                    if ((predict >> l) & 1) != 0 {
-                        v = prefix_sum_32(v, &mut carry[l]);
+                let tr_lo =
+                    transpose_half_32(p_ptr, n, i, 0, predict & 0xFFFF, modes_lo, &mut word_last[0..4]);
+                let tr_hi = transpose_half_32(
+                    p_ptr,
+                    n,
+                    i,
+                    16,
+                    predict >> 16,
+                    modes_hi,
+                    &mut word_last[4..6],
+                );
+                for k in 0..16 {
+                    let mut rec_a = _mm256_permute2x128_si256::<0x20>(tr_lo[k], tr_hi[k]);
+                    let mut rec_b = _mm256_permute2x128_si256::<0x31>(tr_lo[k], tr_hi[k]);
+                    if has_pred {
+                        rec_a = _mm256_add_epi8(rec_a, cvec);
+                        rec_b = _mm256_add_epi8(rec_b, cvec);
+                        if k == 15 {
+                            cvec = _mm256_and_si256(rec_b, pmask);
+                        }
                     }
-                    *row = v;
-                }
-                let tr_lo = transpose_16x32_in_lane(&rows_lo);
-
-                let mut rows_hi = [_mm256_setzero_si256(); 16];
-                for (l, row) in rows_hi.iter_mut().enumerate() {
-                    let lane = l + 16;
-                    let mut v = _mm256_loadu_si256(p_ptr.add(lane * n + i).cast::<__m256i>());
-                    if ((predict >> lane) & 1) != 0 {
-                        v = prefix_sum_32(v, &mut carry[lane]);
+                    let off_a = (i + k) * 32;
+                    let off_b = (i + 16 + k) * 32;
+                    if has_byte_base || has_word_base {
+                        let ba = _mm256_loadu_si256(b_ptr.add(off_a).cast());
+                        let bb = _mm256_loadu_si256(b_ptr.add(off_b).cast());
+                        if has_byte_base {
+                            rec_a = _mm256_add_epi8(rec_a, _mm256_and_si256(ba, tmask_byte));
+                            rec_b = _mm256_add_epi8(rec_b, _mm256_and_si256(bb, tmask_byte));
+                        }
+                        if has_word_base {
+                            rec_a = _mm256_add_epi32(rec_a, _mm256_and_si256(ba, tmask_word));
+                            rec_b = _mm256_add_epi32(rec_b, _mm256_and_si256(bb, tmask_word));
+                        }
                     }
-                    *row = v;
-                }
-                let tr_hi = transpose_16x32_in_lane(&rows_hi);
-
-                if has_base {
-                    for k in 0..16 {
-                        let rec_a = _mm256_permute2x128_si256::<0x20>(tr_lo[k], tr_hi[k]);
-                        let rec_b = _mm256_permute2x128_si256::<0x31>(tr_lo[k], tr_hi[k]);
-                        let off_a = (i + k) * 32;
-                        let off_b = (i + 16 + k) * 32;
-                        let ba = _mm256_and_si256(_mm256_loadu_si256(b_ptr.add(off_a).cast()), tmask);
-                        let bb = _mm256_and_si256(_mm256_loadu_si256(b_ptr.add(off_b).cast()), tmask);
-                        _mm256_storeu_si256(o_ptr.add(off_a).cast(), _mm256_add_epi8(rec_a, ba));
-                        _mm256_storeu_si256(o_ptr.add(off_b).cast(), _mm256_add_epi8(rec_b, bb));
-                    }
-                } else {
-                    for k in 0..16 {
-                        let rec_a = _mm256_permute2x128_si256::<0x20>(tr_lo[k], tr_hi[k]);
-                        let rec_b = _mm256_permute2x128_si256::<0x31>(tr_lo[k], tr_hi[k]);
-                        _mm256_storeu_si256(o_ptr.add((i + k) * 32).cast(), rec_a);
-                        _mm256_storeu_si256(o_ptr.add((i + 16 + k) * 32).cast(), rec_b);
-                    }
+                    _mm256_storeu_si256(o_ptr.add(off_a).cast(), rec_a);
+                    _mm256_storeu_si256(o_ptr.add(off_b).cast(), rec_b);
                 }
                 i += 32;
+            }
+            if has_pred {
+                _mm256_storeu_si256(carry.as_mut_ptr().cast::<__m256i>(), cvec);
             }
         }
         i
@@ -353,30 +486,101 @@ mod simd_x86 {
 
     #[cfg(target_feature = "sse2")]
     #[inline]
-    unsafe fn prefix_sum_16(mut v: __m128i, carry: &mut u8) -> __m128i {
+    unsafe fn prefix_sum_16_local(mut v: __m128i) -> __m128i {
         v = _mm_add_epi8(v, _mm_slli_si128::<1>(v));
         v = _mm_add_epi8(v, _mm_slli_si128::<2>(v));
         v = _mm_add_epi8(v, _mm_slli_si128::<4>(v));
         v = _mm_add_epi8(v, _mm_slli_si128::<8>(v));
-        v = _mm_add_epi8(v, _mm_set1_epi8(*carry as i8));
-        *carry = (_mm_extract_epi16::<7>(v) >> 8) as u8;
         v
     }
 
     #[cfg(target_feature = "sse2")]
     #[inline]
-    unsafe fn transpose_16x16(r: &[__m128i; 16]) -> [__m128i; 16] {
-        let mut a = [_mm_setzero_si128(); 16];
-        for k in 0..8 {
-            a[k] = _mm_unpacklo_epi8(r[2 * k], r[2 * k + 1]);
-            a[8 + k] = _mm_unpackhi_epi8(r[2 * k], r[2 * k + 1]);
-        }
+    unsafe fn psum4_u32_128(mut v: __m128i) -> __m128i {
+        v = _mm_add_epi32(v, _mm_slli_si128::<4>(v));
+        v = _mm_add_epi32(v, _mm_slli_si128::<8>(v));
+        v
+    }
+
+    #[cfg(target_feature = "sse2")]
+    #[inline]
+    unsafe fn prefix_sum_u32_16(
+        v0: &mut __m128i,
+        v1: &mut __m128i,
+        v2: &mut __m128i,
+        v3: &mut __m128i,
+        carry: &mut u32,
+    ) {
+        let p0 = psum4_u32_128(*v0);
+        let p1 = psum4_u32_128(*v1);
+        let p2 = psum4_u32_128(*v2);
+        let p3 = psum4_u32_128(*v3);
+        let t0 = _mm_shuffle_epi32::<0xFF>(p0);
+        let t1 = _mm_shuffle_epi32::<0xFF>(p1);
+        let t2 = _mm_shuffle_epi32::<0xFF>(p2);
+        let s01 = _mm_add_epi32(t0, t1);
+        let s012 = _mm_add_epi32(s01, t2);
+        let c = _mm_set1_epi32(*carry as i32);
+        *v0 = _mm_add_epi32(p0, c);
+        *v1 = _mm_add_epi32(p1, _mm_add_epi32(c, t0));
+        *v2 = _mm_add_epi32(p2, _mm_add_epi32(c, s01));
+        *v3 = _mm_add_epi32(p3, _mm_add_epi32(c, s012));
+        *carry = _mm_cvtsi128_si32(_mm_shuffle_epi32::<0xFF>(*v3)) as u32;
+    }
+
+    #[cfg(target_feature = "sse2")]
+    #[inline]
+    unsafe fn transpose_half_16(
+        p_ptr: *const u8,
+        n: usize,
+        i: usize,
+        lane_off: usize,
+        predict_half: u32,
+        modes_half: u32,
+        word_last: &mut [[u32; 3]],
+    ) -> [__m128i; 16] {
         let mut b = [_mm_setzero_si128(); 16];
-        for half in [0usize, 8] {
-            for m in 0..4 {
-                b[half + m] = _mm_unpacklo_epi16(a[half + 2 * m], a[half + 2 * m + 1]);
-                b[half + 4 + m] = _mm_unpackhi_epi16(a[half + 2 * m], a[half + 2 * m + 1]);
+        for g in 0..4usize {
+            let l0 = lane_off + g * 4;
+            let mut r0 = _mm_loadu_si128(p_ptr.add(l0 * n + i).cast::<__m128i>());
+            let mut r1 = _mm_loadu_si128(p_ptr.add((l0 + 1) * n + i).cast::<__m128i>());
+            let mut r2 = _mm_loadu_si128(p_ptr.add((l0 + 2) * n + i).cast::<__m128i>());
+            let mut r3 = _mm_loadu_si128(p_ptr.add((l0 + 3) * n + i).cast::<__m128i>());
+            let g_pred = (predict_half >> (g * 4)) & 15;
+            if g_pred != 0 {
+                if (g_pred & 1) != 0 {
+                    r0 = prefix_sum_16_local(r0);
+                }
+                if (g_pred & 2) != 0 {
+                    r1 = prefix_sum_16_local(r1);
+                }
+                if (g_pred & 4) != 0 {
+                    r2 = prefix_sum_16_local(r2);
+                }
+                if (g_pred & 8) != 0 {
+                    r3 = prefix_sum_16_local(r3);
+                }
             }
+            let a0 = _mm_unpacklo_epi8(r0, r1);
+            let a1 = _mm_unpacklo_epi8(r2, r3);
+            let a2 = _mm_unpackhi_epi8(r0, r1);
+            let a3 = _mm_unpackhi_epi8(r2, r3);
+            let mut v0 = _mm_unpacklo_epi16(a0, a1);
+            let mut v1 = _mm_unpackhi_epi16(a0, a1);
+            let mut v2 = _mm_unpacklo_epi16(a2, a3);
+            let mut v3 = _mm_unpackhi_epi16(a2, a3);
+            let mode = (modes_half >> (g * 4)) & 7;
+            if mode != 0 {
+                let order = (mode & 3) as usize;
+                let last = &mut word_last[g];
+                for stage in (0..order).rev() {
+                    prefix_sum_u32_16(&mut v0, &mut v1, &mut v2, &mut v3, &mut last[stage]);
+                }
+            }
+            b[g] = v0;
+            b[4 + g] = v1;
+            b[8 + g] = v2;
+            b[12 + g] = v3;
         }
         let mut c = [_mm_setzero_si128(); 16];
         for q in [0usize, 4, 8, 12] {
@@ -402,9 +606,12 @@ mod simd_x86 {
         w: usize,
         n: usize,
         predict: u32,
-        temporal: u32,
+        temporal_eff: u32,
+        modes: u32,
+        word_base_mask: u32,
         has_base: bool,
         carry: &mut [u8; 32],
+        word_last: &mut [[u32; 3]; 6],
         start: usize,
         stop: usize,
     ) -> usize {
@@ -412,107 +619,226 @@ mod simd_x86 {
         let o_ptr = out.as_mut_ptr();
         let b_ptr = base.as_ptr();
 
-        let mut mask_bytes = [0u8; 32];
-        for (l, slot) in mask_bytes.iter_mut().enumerate().take(w) {
-            if ((temporal >> l) & 1) != 0 {
-                *slot = 0xFF;
+        let mut tmask_byte_arr = [0u8; 32];
+        let mut tmask_word_arr = [0u8; 32];
+        let mut pmask_arr = [0u8; 32];
+        for l in 0..w {
+            if ((temporal_eff >> l) & 1) != 0 {
+                tmask_byte_arr[l] = 0xFF;
+            }
+            if ((word_base_mask >> l) & 1) != 0 {
+                tmask_word_arr[l] = 0xFF;
+            }
+            if ((predict >> l) & 1) != 0 {
+                pmask_arr[l] = 0xFF;
             }
         }
-        let tmask_lo = _mm_loadu_si128(mask_bytes.as_ptr().cast::<__m128i>());
-        let tmask_hi = _mm_loadu_si128(mask_bytes.as_ptr().add(16).cast::<__m128i>());
+        let tmask_lo = _mm_loadu_si128(tmask_byte_arr.as_ptr().cast::<__m128i>());
+        let tmask_hi = _mm_loadu_si128(tmask_byte_arr.as_ptr().add(16).cast::<__m128i>());
+        let wmask_lo = _mm_loadu_si128(tmask_word_arr.as_ptr().cast::<__m128i>());
+        let wmask_hi = _mm_loadu_si128(tmask_word_arr.as_ptr().add(16).cast::<__m128i>());
+        let pmask_lo = _mm_loadu_si128(pmask_arr.as_ptr().cast::<__m128i>());
+        let pmask_hi = _mm_loadu_si128(pmask_arr.as_ptr().add(16).cast::<__m128i>());
+        let mut cvec_lo =
+            _mm_and_si128(_mm_loadu_si128(carry.as_ptr().cast::<__m128i>()), pmask_lo);
+        let mut cvec_hi = _mm_and_si128(
+            _mm_loadu_si128(carry.as_ptr().add(16).cast::<__m128i>()),
+            pmask_hi,
+        );
+        let has_pred_lo = (predict & 0xFFFF) != 0;
+        let has_pred_hi = (predict >> 16) != 0;
+        let has_byte_base = has_base && temporal_eff != 0;
+        let has_word_base = has_base && word_base_mask != 0;
+        let modes_lo = modes & 0xFFFF;
+        let modes_hi = modes >> 16;
 
         let mut i = start;
         while i + 16 <= stop {
-            let mut rows_lo = [_mm_setzero_si128(); 16];
-            for (l, row) in rows_lo.iter_mut().enumerate() {
-                let mut v = _mm_loadu_si128(p_ptr.add(l * n + i).cast::<__m128i>());
-                if ((predict >> l) & 1) != 0 {
-                    v = prefix_sum_16(v, &mut carry[l]);
-                }
-                *row = v;
-            }
-            let tr_lo = transpose_16x16(&rows_lo);
-
+            let tr_lo =
+                transpose_half_16(p_ptr, n, i, 0, predict & 0xFFFF, modes_lo, &mut word_last[0..4]);
             if w == 16 {
-                if has_base {
-                    for (k, &v) in tr_lo.iter().enumerate() {
-                        let off = (i + k) * 16;
+                for (k, &v0) in tr_lo.iter().enumerate() {
+                    let mut v = if has_pred_lo {
+                        _mm_add_epi8(v0, cvec_lo)
+                    } else {
+                        v0
+                    };
+                    if k == 15 && has_pred_lo {
+                        cvec_lo = _mm_and_si128(v, pmask_lo);
+                    }
+                    let off = (i + k) * 16;
+                    if has_byte_base {
                         let bv = _mm_and_si128(_mm_loadu_si128(b_ptr.add(off).cast()), tmask_lo);
-                        _mm_storeu_si128(o_ptr.add(off).cast(), _mm_add_epi8(v, bv));
+                        v = _mm_add_epi8(v, bv);
                     }
-                } else {
-                    for (k, &v) in tr_lo.iter().enumerate() {
-                        _mm_storeu_si128(o_ptr.add((i + k) * 16).cast(), v);
-                    }
+                    _mm_storeu_si128(o_ptr.add(off).cast(), v);
                 }
             } else {
-                let mut rows_hi = [_mm_setzero_si128(); 16];
-                for (l, row) in rows_hi.iter_mut().enumerate() {
-                    let lane = l + 16;
-                    let mut v = _mm_loadu_si128(p_ptr.add(lane * n + i).cast::<__m128i>());
-                    if ((predict >> lane) & 1) != 0 {
-                        v = prefix_sum_16(v, &mut carry[lane]);
+                let tr_hi = transpose_half_16(
+                    p_ptr,
+                    n,
+                    i,
+                    16,
+                    predict >> 16,
+                    modes_hi,
+                    &mut word_last[4..6],
+                );
+                for k in 0..16 {
+                    let mut v0 = if has_pred_lo {
+                        _mm_add_epi8(tr_lo[k], cvec_lo)
+                    } else {
+                        tr_lo[k]
+                    };
+                    let mut v1 = if has_pred_hi {
+                        _mm_add_epi8(tr_hi[k], cvec_hi)
+                    } else {
+                        tr_hi[k]
+                    };
+                    if k == 15 {
+                        if has_pred_lo {
+                            cvec_lo = _mm_and_si128(v0, pmask_lo);
+                        }
+                        if has_pred_hi {
+                            cvec_hi = _mm_and_si128(v1, pmask_hi);
+                        }
                     }
-                    *row = v;
-                }
-                let tr_hi = transpose_16x16(&rows_hi);
-                if has_base {
-                    for k in 0..16 {
-                        let off = (i + k) * 32;
-                        let b0 = _mm_and_si128(_mm_loadu_si128(b_ptr.add(off).cast()), tmask_lo);
-                        let b1 = _mm_and_si128(
-                            _mm_loadu_si128(b_ptr.add(off + 16).cast()),
-                            tmask_hi,
-                        );
-                        _mm_storeu_si128(o_ptr.add(off).cast(), _mm_add_epi8(tr_lo[k], b0));
-                        _mm_storeu_si128(o_ptr.add(off + 16).cast(), _mm_add_epi8(tr_hi[k], b1));
+                    let off = (i + k) * 32;
+                    if has_byte_base || has_word_base {
+                        let b0 = _mm_loadu_si128(b_ptr.add(off).cast());
+                        let b1 = _mm_loadu_si128(b_ptr.add(off + 16).cast());
+                        if has_byte_base {
+                            v0 = _mm_add_epi8(v0, _mm_and_si128(b0, tmask_lo));
+                            v1 = _mm_add_epi8(v1, _mm_and_si128(b1, tmask_hi));
+                        }
+                        if has_word_base {
+                            v0 = _mm_add_epi32(v0, _mm_and_si128(b0, wmask_lo));
+                            v1 = _mm_add_epi32(v1, _mm_and_si128(b1, wmask_hi));
+                        }
                     }
-                } else {
-                    for k in 0..16 {
-                        let off = (i + k) * 32;
-                        _mm_storeu_si128(o_ptr.add(off).cast(), tr_lo[k]);
-                        _mm_storeu_si128(o_ptr.add(off + 16).cast(), tr_hi[k]);
-                    }
+                    _mm_storeu_si128(o_ptr.add(off).cast(), v0);
+                    _mm_storeu_si128(o_ptr.add(off + 16).cast(), v1);
                 }
             }
             i += 16;
+        }
+        if has_pred_lo {
+            _mm_storeu_si128(carry.as_mut_ptr().cast::<__m128i>(), cvec_lo);
+        }
+        if w == 32 && has_pred_hi {
+            _mm_storeu_si128(carry.as_mut_ptr().add(16).cast::<__m128i>(), cvec_hi);
         }
         i
     }
 }
 
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
 mod simd_neon {
     use core::arch::aarch64::*;
 
     #[inline]
-    unsafe fn prefix_sum_16(mut v: uint8x16_t, carry: &mut u8) -> uint8x16_t {
+    unsafe fn prefix_sum_16_local(mut v: uint8x16_t) -> uint8x16_t {
         let z = vdupq_n_u8(0);
         v = vaddq_u8(v, vextq_u8::<15>(z, v));
         v = vaddq_u8(v, vextq_u8::<14>(z, v));
         v = vaddq_u8(v, vextq_u8::<12>(z, v));
         v = vaddq_u8(v, vextq_u8::<8>(z, v));
-        v = vaddq_u8(v, vdupq_n_u8(*carry));
-        *carry = vgetq_lane_u8::<15>(v);
         v
     }
 
     #[inline]
-    unsafe fn transpose_16x16(r: &[uint8x16_t; 16]) -> [uint8x16_t; 16] {
+    unsafe fn psum4_u32(mut v: uint32x4_t) -> uint32x4_t {
+        let z = vdupq_n_u32(0);
+        v = vaddq_u32(v, vextq_u32::<3>(z, v));
+        v = vaddq_u32(v, vextq_u32::<2>(z, v));
+        v
+    }
+
+    #[inline]
+    unsafe fn prefix_sum_u32_16(
+        b0: &mut uint8x16_t,
+        b1: &mut uint8x16_t,
+        b2: &mut uint8x16_t,
+        b3: &mut uint8x16_t,
+        carry: &mut u32,
+    ) {
+        let p0 = psum4_u32(vreinterpretq_u32_u8(*b0));
+        let p1 = psum4_u32(vreinterpretq_u32_u8(*b1));
+        let p2 = psum4_u32(vreinterpretq_u32_u8(*b2));
+        let p3 = psum4_u32(vreinterpretq_u32_u8(*b3));
+        let t0 = vdupq_laneq_u32::<3>(p0);
+        let t1 = vdupq_laneq_u32::<3>(p1);
+        let t2 = vdupq_laneq_u32::<3>(p2);
+        let s01 = vaddq_u32(t0, t1);
+        let s012 = vaddq_u32(s01, t2);
+        let c = vdupq_n_u32(*carry);
+        let r0 = vaddq_u32(p0, c);
+        let r1 = vaddq_u32(p1, vaddq_u32(c, t0));
+        let r2 = vaddq_u32(p2, vaddq_u32(c, s01));
+        let r3 = vaddq_u32(p3, vaddq_u32(c, s012));
+        *carry = vgetq_lane_u32::<3>(r3);
+        *b0 = vreinterpretq_u8_u32(r0);
+        *b1 = vreinterpretq_u8_u32(r1);
+        *b2 = vreinterpretq_u8_u32(r2);
+        *b3 = vreinterpretq_u8_u32(r3);
+    }
+
+    #[inline]
+    unsafe fn transpose_half_16(
+        p_ptr: *const u8,
+        n: usize,
+        i: usize,
+        lane_off: usize,
+        predict_half: u32,
+        modes_half: u32,
+        word_last: &mut [[u32; 3]],
+    ) -> [uint8x16_t; 16] {
         let z = vdupq_n_u8(0);
-        let mut a = [z; 16];
-        for k in 0..8 {
-            a[k] = vzip1q_u8(r[2 * k], r[2 * k + 1]);
-            a[8 + k] = vzip2q_u8(r[2 * k], r[2 * k + 1]);
-        }
         let mut b = [z; 16];
-        for half in [0usize, 8] {
-            for m in 0..4 {
-                let x = vreinterpretq_u16_u8(a[half + 2 * m]);
-                let y = vreinterpretq_u16_u8(a[half + 2 * m + 1]);
-                b[half + m] = vreinterpretq_u8_u16(vzip1q_u16(x, y));
-                b[half + 4 + m] = vreinterpretq_u8_u16(vzip2q_u16(x, y));
+        for g in 0..4usize {
+            let l0 = lane_off + g * 4;
+            let mut r0 = vld1q_u8(p_ptr.add(l0 * n + i));
+            let mut r1 = vld1q_u8(p_ptr.add((l0 + 1) * n + i));
+            let mut r2 = vld1q_u8(p_ptr.add((l0 + 2) * n + i));
+            let mut r3 = vld1q_u8(p_ptr.add((l0 + 3) * n + i));
+            let g_pred = (predict_half >> (g * 4)) & 15;
+            if g_pred != 0 {
+                if (g_pred & 1) != 0 {
+                    r0 = prefix_sum_16_local(r0);
+                }
+                if (g_pred & 2) != 0 {
+                    r1 = prefix_sum_16_local(r1);
+                }
+                if (g_pred & 4) != 0 {
+                    r2 = prefix_sum_16_local(r2);
+                }
+                if (g_pred & 8) != 0 {
+                    r3 = prefix_sum_16_local(r3);
+                }
             }
+            let a0 = vreinterpretq_u16_u8(vzip1q_u8(r0, r1));
+            let a1 = vreinterpretq_u16_u8(vzip1q_u8(r2, r3));
+            let a2 = vreinterpretq_u16_u8(vzip2q_u8(r0, r1));
+            let a3 = vreinterpretq_u16_u8(vzip2q_u8(r2, r3));
+            let mut v0 = vreinterpretq_u8_u16(vzip1q_u16(a0, a1));
+            let mut v1 = vreinterpretq_u8_u16(vzip2q_u16(a0, a1));
+            let mut v2 = vreinterpretq_u8_u16(vzip1q_u16(a2, a3));
+            let mut v3 = vreinterpretq_u8_u16(vzip2q_u16(a2, a3));
+            let mode = (modes_half >> (g * 4)) & 7;
+            if mode != 0 {
+                let order = (mode & 3) as usize;
+                let last = &mut word_last[g];
+                for stage in (0..order).rev() {
+                    prefix_sum_u32_16(&mut v0, &mut v1, &mut v2, &mut v3, &mut last[stage]);
+                }
+            }
+            b[g] = v0;
+            b[4 + g] = v1;
+            b[8 + g] = v2;
+            b[12 + g] = v3;
         }
         let mut c = [z; 16];
         for q in [0usize, 4, 8, 12] {
@@ -541,9 +867,12 @@ mod simd_neon {
         w: usize,
         n: usize,
         predict: u32,
-        temporal: u32,
+        temporal_eff: u32,
+        modes: u32,
+        word_base_mask: u32,
         has_base: bool,
         carry: &mut [u8; 32],
+        word_last: &mut [[u32; 3]; 6],
         start: usize,
         stop: usize,
     ) -> usize {
@@ -551,67 +880,111 @@ mod simd_neon {
         let o_ptr = out.as_mut_ptr();
         let b_ptr = base.as_ptr();
 
-        let mut mask_bytes = [0u8; 32];
-        for (l, slot) in mask_bytes.iter_mut().enumerate().take(w) {
-            if ((temporal >> l) & 1) != 0 {
-                *slot = 0xFF;
+        let mut tmask_byte_arr = [0u8; 32];
+        let mut tmask_word_arr = [0u8; 32];
+        let mut pmask_arr = [0u8; 32];
+        for l in 0..w {
+            if ((temporal_eff >> l) & 1) != 0 {
+                tmask_byte_arr[l] = 0xFF;
+            }
+            if ((word_base_mask >> l) & 1) != 0 {
+                tmask_word_arr[l] = 0xFF;
+            }
+            if ((predict >> l) & 1) != 0 {
+                pmask_arr[l] = 0xFF;
             }
         }
-        let tmask_lo = vld1q_u8(mask_bytes.as_ptr());
-        let tmask_hi = vld1q_u8(mask_bytes.as_ptr().add(16));
+        let tmask_lo = vld1q_u8(tmask_byte_arr.as_ptr());
+        let tmask_hi = vld1q_u8(tmask_byte_arr.as_ptr().add(16));
+        let wmask_lo = vld1q_u8(tmask_word_arr.as_ptr());
+        let wmask_hi = vld1q_u8(tmask_word_arr.as_ptr().add(16));
+        let pmask_lo = vld1q_u8(pmask_arr.as_ptr());
+        let pmask_hi = vld1q_u8(pmask_arr.as_ptr().add(16));
+        let mut cvec_lo = vandq_u8(vld1q_u8(carry.as_ptr()), pmask_lo);
+        let mut cvec_hi = vandq_u8(vld1q_u8(carry.as_ptr().add(16)), pmask_hi);
+        let has_pred_lo = (predict & 0xFFFF) != 0;
+        let has_pred_hi = (predict >> 16) != 0;
+        let has_byte_base = has_base && temporal_eff != 0;
+        let has_word_base = has_base && word_base_mask != 0;
+        let modes_lo = modes & 0xFFFF;
+        let modes_hi = modes >> 16;
 
         let mut i = start;
         while i + 16 <= stop {
-            let z = vdupq_n_u8(0);
-            let mut rows_lo = [z; 16];
-            for (l, row) in rows_lo.iter_mut().enumerate() {
-                let mut v = vld1q_u8(p_ptr.add(l * n + i));
-                if ((predict >> l) & 1) != 0 {
-                    v = prefix_sum_16(v, &mut carry[l]);
-                }
-                *row = v;
-            }
-            let tr_lo = transpose_16x16(&rows_lo);
+            let tr_lo =
+                transpose_half_16(p_ptr, n, i, 0, predict & 0xFFFF, modes_lo, &mut word_last[0..4]);
             if w == 16 {
-                if has_base {
-                    for (k, &v) in tr_lo.iter().enumerate() {
-                        let off = (i + k) * 16;
+                for (k, &v0) in tr_lo.iter().enumerate() {
+                    let mut v = if has_pred_lo { vaddq_u8(v0, cvec_lo) } else { v0 };
+                    if k == 15 && has_pred_lo {
+                        cvec_lo = vandq_u8(v, pmask_lo);
+                    }
+                    let off = (i + k) * 16;
+                    if has_byte_base {
                         let bv = vandq_u8(vld1q_u8(b_ptr.add(off)), tmask_lo);
-                        vst1q_u8(o_ptr.add(off), vaddq_u8(v, bv));
+                        v = vaddq_u8(v, bv);
                     }
-                } else {
-                    for (k, &v) in tr_lo.iter().enumerate() {
-                        vst1q_u8(o_ptr.add((i + k) * 16), v);
-                    }
+                    vst1q_u8(o_ptr.add(off), v);
                 }
             } else {
-                let mut rows_hi = [z; 16];
-                for (l, row) in rows_hi.iter_mut().enumerate() {
-                    let lane = l + 16;
-                    let mut v = vld1q_u8(p_ptr.add(lane * n + i));
-                    if ((predict >> lane) & 1) != 0 {
-                        v = prefix_sum_16(v, &mut carry[lane]);
+                let tr_hi = transpose_half_16(
+                    p_ptr,
+                    n,
+                    i,
+                    16,
+                    predict >> 16,
+                    modes_hi,
+                    &mut word_last[4..6],
+                );
+                for k in 0..16 {
+                    let mut v0 = if has_pred_lo {
+                        vaddq_u8(tr_lo[k], cvec_lo)
+                    } else {
+                        tr_lo[k]
+                    };
+                    let mut v1 = if has_pred_hi {
+                        vaddq_u8(tr_hi[k], cvec_hi)
+                    } else {
+                        tr_hi[k]
+                    };
+                    if k == 15 {
+                        if has_pred_lo {
+                            cvec_lo = vandq_u8(v0, pmask_lo);
+                        }
+                        if has_pred_hi {
+                            cvec_hi = vandq_u8(v1, pmask_hi);
+                        }
                     }
-                    *row = v;
-                }
-                let tr_hi = transpose_16x16(&rows_hi);
-                if has_base {
-                    for k in 0..16 {
-                        let off = (i + k) * 32;
-                        let b0 = vandq_u8(vld1q_u8(b_ptr.add(off)), tmask_lo);
-                        let b1 = vandq_u8(vld1q_u8(b_ptr.add(off + 16)), tmask_hi);
-                        vst1q_u8(o_ptr.add(off), vaddq_u8(tr_lo[k], b0));
-                        vst1q_u8(o_ptr.add(off + 16), vaddq_u8(tr_hi[k], b1));
+                    let off = (i + k) * 32;
+                    if has_byte_base || has_word_base {
+                        let b0 = vld1q_u8(b_ptr.add(off));
+                        let b1 = vld1q_u8(b_ptr.add(off + 16));
+                        if has_byte_base {
+                            v0 = vaddq_u8(v0, vandq_u8(b0, tmask_lo));
+                            v1 = vaddq_u8(v1, vandq_u8(b1, tmask_hi));
+                        }
+                        if has_word_base {
+                            v0 = vreinterpretq_u8_u32(vaddq_u32(
+                                vreinterpretq_u32_u8(v0),
+                                vreinterpretq_u32_u8(vandq_u8(b0, wmask_lo)),
+                            ));
+                            v1 = vreinterpretq_u8_u32(vaddq_u32(
+                                vreinterpretq_u32_u8(v1),
+                                vreinterpretq_u32_u8(vandq_u8(b1, wmask_hi)),
+                            ));
+                        }
                     }
-                } else {
-                    for k in 0..16 {
-                        let off = (i + k) * 32;
-                        vst1q_u8(o_ptr.add(off), tr_lo[k]);
-                        vst1q_u8(o_ptr.add(off + 16), tr_hi[k]);
-                    }
+                    vst1q_u8(o_ptr.add(off), v0);
+                    vst1q_u8(o_ptr.add(off + 16), v1);
                 }
             }
             i += 16;
+        }
+        if has_pred_lo {
+            vst1q_u8(carry.as_mut_ptr(), cvec_lo);
+        }
+        if w == 32 && has_pred_hi {
+            vst1q_u8(carry.as_mut_ptr().add(16), cvec_hi);
         }
         i
     }
@@ -622,7 +995,7 @@ mod simd_wasm {
     use core::arch::wasm32::*;
 
     #[inline]
-    fn prefix_sum_16(mut v: v128, carry: &mut u8) -> v128 {
+    fn prefix_sum_16_local(mut v: v128) -> v128 {
         let z = u8x16_splat(0);
         v = u8x16_add(
             v,
@@ -640,38 +1013,97 @@ mod simd_wasm {
             v,
             u8x16_shuffle::<16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 2, 3, 4, 5, 6, 7>(v, z),
         );
-        v = u8x16_add(v, u8x16_splat(*carry));
-        *carry = u8x16_extract_lane::<15>(v);
         v
     }
 
     #[inline]
-    fn transpose_16x16(r: &[v128; 16]) -> [v128; 16] {
+    fn psum4_u32(mut v: v128) -> v128 {
+        let z = u32x4_splat(0);
+        v = u32x4_add(v, u32x4_shuffle::<4, 0, 1, 2>(v, z));
+        v = u32x4_add(v, u32x4_shuffle::<4, 4, 0, 1>(v, z));
+        v
+    }
+
+    #[inline]
+    fn prefix_sum_u32_16(
+        v0: &mut v128,
+        v1: &mut v128,
+        v2: &mut v128,
+        v3: &mut v128,
+        carry: &mut u32,
+    ) {
+        let p0 = psum4_u32(*v0);
+        let p1 = psum4_u32(*v1);
+        let p2 = psum4_u32(*v2);
+        let p3 = psum4_u32(*v3);
+        let t0 = u32x4_shuffle::<3, 3, 3, 3>(p0, p0);
+        let t1 = u32x4_shuffle::<3, 3, 3, 3>(p1, p1);
+        let t2 = u32x4_shuffle::<3, 3, 3, 3>(p2, p2);
+        let s01 = u32x4_add(t0, t1);
+        let s012 = u32x4_add(s01, t2);
+        let c = u32x4_splat(*carry);
+        *v0 = u32x4_add(p0, c);
+        *v1 = u32x4_add(p1, u32x4_add(c, t0));
+        *v2 = u32x4_add(p2, u32x4_add(c, s01));
+        *v3 = u32x4_add(p3, u32x4_add(c, s012));
+        *carry = u32x4_extract_lane::<3>(*v3);
+    }
+
+    #[inline]
+    unsafe fn transpose_half_16(
+        p_ptr: *const u8,
+        n: usize,
+        i: usize,
+        lane_off: usize,
+        predict_half: u32,
+        modes_half: u32,
+        word_last: &mut [[u32; 3]],
+    ) -> [v128; 16] {
         let z = u8x16_splat(0);
-        let mut a = [z; 16];
-        for k in 0..8 {
-            a[k] = u8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(
-                r[2 * k],
-                r[2 * k + 1],
-            );
-            a[8 + k] =
-                u8x16_shuffle::<8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31>(
-                    r[2 * k],
-                    r[2 * k + 1],
-                );
-        }
         let mut b = [z; 16];
-        for half in [0usize, 8] {
-            for m in 0..4 {
-                b[half + m] = u16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(
-                    a[half + 2 * m],
-                    a[half + 2 * m + 1],
-                );
-                b[half + 4 + m] = u16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(
-                    a[half + 2 * m],
-                    a[half + 2 * m + 1],
-                );
+        for g in 0..4usize {
+            let l0 = lane_off + g * 4;
+            let mut r0 = v128_load(p_ptr.add(l0 * n + i).cast::<v128>());
+            let mut r1 = v128_load(p_ptr.add((l0 + 1) * n + i).cast::<v128>());
+            let mut r2 = v128_load(p_ptr.add((l0 + 2) * n + i).cast::<v128>());
+            let mut r3 = v128_load(p_ptr.add((l0 + 3) * n + i).cast::<v128>());
+            let g_pred = (predict_half >> (g * 4)) & 15;
+            if g_pred != 0 {
+                if (g_pred & 1) != 0 {
+                    r0 = prefix_sum_16_local(r0);
+                }
+                if (g_pred & 2) != 0 {
+                    r1 = prefix_sum_16_local(r1);
+                }
+                if (g_pred & 4) != 0 {
+                    r2 = prefix_sum_16_local(r2);
+                }
+                if (g_pred & 8) != 0 {
+                    r3 = prefix_sum_16_local(r3);
+                }
             }
+            let a0 = u8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(r0, r1);
+            let a1 = u8x16_shuffle::<0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23>(r2, r3);
+            let a2 =
+                u8x16_shuffle::<8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31>(r0, r1);
+            let a3 =
+                u8x16_shuffle::<8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31>(r2, r3);
+            let mut v0 = u16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(a0, a1);
+            let mut v1 = u16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(a0, a1);
+            let mut v2 = u16x8_shuffle::<0, 8, 1, 9, 2, 10, 3, 11>(a2, a3);
+            let mut v3 = u16x8_shuffle::<4, 12, 5, 13, 6, 14, 7, 15>(a2, a3);
+            let mode = (modes_half >> (g * 4)) & 7;
+            if mode != 0 {
+                let order = (mode & 3) as usize;
+                let last = &mut word_last[g];
+                for stage in (0..order).rev() {
+                    prefix_sum_u32_16(&mut v0, &mut v1, &mut v2, &mut v3, &mut last[stage]);
+                }
+            }
+            b[g] = v0;
+            b[4 + g] = v1;
+            b[8 + g] = v2;
+            b[12 + g] = v3;
         }
         let mut c = [z; 16];
         for q in [0usize, 4, 8, 12] {
@@ -696,9 +1128,12 @@ mod simd_wasm {
         w: usize,
         n: usize,
         predict: u32,
-        temporal: u32,
+        temporal_eff: u32,
+        modes: u32,
+        word_base_mask: u32,
         has_base: bool,
         carry: &mut [u8; 32],
+        word_last: &mut [[u32; 3]; 6],
         start: usize,
         stop: usize,
     ) -> usize {
@@ -706,71 +1141,105 @@ mod simd_wasm {
         let o_ptr = out.as_mut_ptr();
         let b_ptr = base.as_ptr();
 
-        let mut mask_bytes = [0u8; 32];
-        for (l, slot) in mask_bytes.iter_mut().enumerate().take(w) {
-            if ((temporal >> l) & 1) != 0 {
-                *slot = 0xFF;
+        let mut tmask_byte_arr = [0u8; 32];
+        let mut tmask_word_arr = [0u8; 32];
+        let mut pmask_arr = [0u8; 32];
+        for l in 0..w {
+            if ((temporal_eff >> l) & 1) != 0 {
+                tmask_byte_arr[l] = 0xFF;
+            }
+            if ((word_base_mask >> l) & 1) != 0 {
+                tmask_word_arr[l] = 0xFF;
+            }
+            if ((predict >> l) & 1) != 0 {
+                pmask_arr[l] = 0xFF;
             }
         }
-        let tmask_lo = v128_load(mask_bytes.as_ptr().cast::<v128>());
-        let tmask_hi = v128_load(mask_bytes.as_ptr().add(16).cast::<v128>());
+        let tmask_lo = v128_load(tmask_byte_arr.as_ptr().cast::<v128>());
+        let tmask_hi = v128_load(tmask_byte_arr.as_ptr().add(16).cast::<v128>());
+        let wmask_lo = v128_load(tmask_word_arr.as_ptr().cast::<v128>());
+        let wmask_hi = v128_load(tmask_word_arr.as_ptr().add(16).cast::<v128>());
+        let pmask_lo = v128_load(pmask_arr.as_ptr().cast::<v128>());
+        let pmask_hi = v128_load(pmask_arr.as_ptr().add(16).cast::<v128>());
+        let mut cvec_lo = v128_and(v128_load(carry.as_ptr().cast::<v128>()), pmask_lo);
+        let mut cvec_hi = v128_and(v128_load(carry.as_ptr().add(16).cast::<v128>()), pmask_hi);
+        let has_pred_lo = (predict & 0xFFFF) != 0;
+        let has_pred_hi = (predict >> 16) != 0;
+        let has_byte_base = has_base && temporal_eff != 0;
+        let has_word_base = has_base && word_base_mask != 0;
+        let modes_lo = modes & 0xFFFF;
+        let modes_hi = modes >> 16;
 
         let mut i = start;
         while i + 16 <= stop {
-            let z = u8x16_splat(0);
-            let mut rows_lo = [z; 16];
-            for (l, row) in rows_lo.iter_mut().enumerate() {
-                let mut v = v128_load(p_ptr.add(l * n + i).cast::<v128>());
-                if ((predict >> l) & 1) != 0 {
-                    v = prefix_sum_16(v, &mut carry[l]);
-                }
-                *row = v;
-            }
-            let tr_lo = transpose_16x16(&rows_lo);
+            let tr_lo =
+                transpose_half_16(p_ptr, n, i, 0, predict & 0xFFFF, modes_lo, &mut word_last[0..4]);
             if w == 16 {
-                if has_base {
-                    for (k, &v) in tr_lo.iter().enumerate() {
-                        let off = (i + k) * 16;
+                for (k, &v0) in tr_lo.iter().enumerate() {
+                    let mut v = if has_pred_lo { u8x16_add(v0, cvec_lo) } else { v0 };
+                    if k == 15 && has_pred_lo {
+                        cvec_lo = v128_and(v, pmask_lo);
+                    }
+                    let off = (i + k) * 16;
+                    if has_byte_base {
                         let bv = v128_and(v128_load(b_ptr.add(off).cast::<v128>()), tmask_lo);
-                        v128_store(o_ptr.add(off).cast::<v128>(), u8x16_add(v, bv));
+                        v = u8x16_add(v, bv);
                     }
-                } else {
-                    for (k, &v) in tr_lo.iter().enumerate() {
-                        v128_store(o_ptr.add((i + k) * 16).cast::<v128>(), v);
-                    }
+                    v128_store(o_ptr.add(off).cast::<v128>(), v);
                 }
             } else {
-                let mut rows_hi = [z; 16];
-                for (l, row) in rows_hi.iter_mut().enumerate() {
-                    let lane = l + 16;
-                    let mut v = v128_load(p_ptr.add(lane * n + i).cast::<v128>());
-                    if ((predict >> lane) & 1) != 0 {
-                        v = prefix_sum_16(v, &mut carry[lane]);
+                let tr_hi = transpose_half_16(
+                    p_ptr,
+                    n,
+                    i,
+                    16,
+                    predict >> 16,
+                    modes_hi,
+                    &mut word_last[4..6],
+                );
+                for k in 0..16 {
+                    let mut v0 = if has_pred_lo {
+                        u8x16_add(tr_lo[k], cvec_lo)
+                    } else {
+                        tr_lo[k]
+                    };
+                    let mut v1 = if has_pred_hi {
+                        u8x16_add(tr_hi[k], cvec_hi)
+                    } else {
+                        tr_hi[k]
+                    };
+                    if k == 15 {
+                        if has_pred_lo {
+                            cvec_lo = v128_and(v0, pmask_lo);
+                        }
+                        if has_pred_hi {
+                            cvec_hi = v128_and(v1, pmask_hi);
+                        }
                     }
-                    *row = v;
-                }
-                let tr_hi = transpose_16x16(&rows_hi);
-                if has_base {
-                    for k in 0..16 {
-                        let off = (i + k) * 32;
-                        let b0 = v128_and(v128_load(b_ptr.add(off).cast::<v128>()), tmask_lo);
-                        let b1 =
-                            v128_and(v128_load(b_ptr.add(off + 16).cast::<v128>()), tmask_hi);
-                        v128_store(o_ptr.add(off).cast::<v128>(), u8x16_add(tr_lo[k], b0));
-                        v128_store(
-                            o_ptr.add(off + 16).cast::<v128>(),
-                            u8x16_add(tr_hi[k], b1),
-                        );
+                    let off = (i + k) * 32;
+                    if has_byte_base || has_word_base {
+                        let b0 = v128_load(b_ptr.add(off).cast::<v128>());
+                        let b1 = v128_load(b_ptr.add(off + 16).cast::<v128>());
+                        if has_byte_base {
+                            v0 = u8x16_add(v0, v128_and(b0, tmask_lo));
+                            v1 = u8x16_add(v1, v128_and(b1, tmask_hi));
+                        }
+                        if has_word_base {
+                            v0 = u32x4_add(v0, v128_and(b0, wmask_lo));
+                            v1 = u32x4_add(v1, v128_and(b1, wmask_hi));
+                        }
                     }
-                } else {
-                    for k in 0..16 {
-                        let off = (i + k) * 32;
-                        v128_store(o_ptr.add(off).cast::<v128>(), tr_lo[k]);
-                        v128_store(o_ptr.add(off + 16).cast::<v128>(), tr_hi[k]);
-                    }
+                    v128_store(o_ptr.add(off).cast::<v128>(), v0);
+                    v128_store(o_ptr.add(off + 16).cast::<v128>(), v1);
                 }
             }
             i += 16;
+        }
+        if has_pred_lo {
+            v128_store(carry.as_mut_ptr().cast::<v128>(), cvec_lo);
+        }
+        if w == 32 && has_pred_hi {
+            v128_store(carry.as_mut_ptr().add(16).cast::<v128>(), cvec_hi);
         }
         i
     }
@@ -784,9 +1253,13 @@ fn decode_byte_range(
     w: usize,
     n: usize,
     predict: u32,
-    temporal: u32,
+    temporal_eff: u32,
+    modes: u32,
+    word_lane_mask: u32,
+    #[allow(unused_variables)] word_base_mask: u32,
     has_base: bool,
     carry: &mut [u8; 32],
+    word_last: &mut [[u32; 3]; 6],
     start: usize,
     stop: usize,
 ) {
@@ -804,7 +1277,20 @@ fn decode_byte_range(
                 // is true `base.len() >= stop * w`; AVX2 is enabled at compile time.
                 i = unsafe {
                     simd_x86::decode_blocks_avx2(
-                        planes, base, out, w, n, predict, temporal, has_base, carry, i, stop,
+                        planes,
+                        base,
+                        out,
+                        w,
+                        n,
+                        predict,
+                        temporal_eff,
+                        modes,
+                        word_base_mask,
+                        has_base,
+                        carry,
+                        word_last,
+                        i,
+                        stop,
                     )
                 };
             }
@@ -813,7 +1299,20 @@ fn decode_byte_range(
                 // SAFETY: Runtime check confirmed AVX2; slice bounds validated by caller.
                 i = unsafe {
                     simd_x86::decode_blocks_avx2(
-                        planes, base, out, w, n, predict, temporal, has_base, carry, i, stop,
+                        planes,
+                        base,
+                        out,
+                        w,
+                        n,
+                        predict,
+                        temporal_eff,
+                        modes,
+                        word_base_mask,
+                        has_base,
+                        carry,
+                        word_last,
+                        i,
+                        stop,
                     )
                 };
             }
@@ -822,17 +1321,47 @@ fn decode_byte_range(
                 // SAFETY: SSE2 enabled at compile time; slice bounds validated by caller.
                 i = unsafe {
                     simd_x86::decode_blocks_sse2(
-                        planes, base, out, w, n, predict, temporal, has_base, carry, i, stop,
+                        planes,
+                        base,
+                        out,
+                        w,
+                        n,
+                        predict,
+                        temporal_eff,
+                        modes,
+                        word_base_mask,
+                        has_base,
+                        carry,
+                        word_last,
+                        i,
+                        stop,
                     )
                 };
             }
         }
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        #[cfg(all(
+    target_arch = "aarch64",
+    target_feature = "neon",
+    target_endian = "little"
+))]
         {
             // SAFETY: NEON enabled at compile time; slice bounds validated by caller.
             i = unsafe {
                 simd_neon::decode_blocks_neon(
-                    planes, base, out, w, n, predict, temporal, has_base, carry, i, stop,
+                    planes,
+                    base,
+                    out,
+                    w,
+                    n,
+                    predict,
+                    temporal_eff,
+                    modes,
+                    word_base_mask,
+                    has_base,
+                    carry,
+                    word_last,
+                    i,
+                    stop,
                 )
             };
         }
@@ -841,7 +1370,20 @@ fn decode_byte_range(
             // SAFETY: WASM simd128 enabled at compile time; slice bounds validated by caller.
             i = unsafe {
                 simd_wasm::decode_blocks_wasm(
-                    planes, base, out, w, n, predict, temporal, has_base, carry, i, stop,
+                    planes,
+                    base,
+                    out,
+                    w,
+                    n,
+                    predict,
+                    temporal_eff,
+                    modes,
+                    word_base_mask,
+                    has_base,
+                    carry,
+                    word_last,
+                    i,
+                    stop,
                 )
             };
         }
@@ -853,8 +1395,11 @@ fn decode_byte_range(
         w,
         n,
         predict,
-        if has_base { temporal } else { 0 },
+        if has_base { temporal_eff } else { 0 },
+        modes,
+        word_lane_mask,
         carry,
+        word_last,
         i,
         stop,
     );
@@ -887,6 +1432,7 @@ pub fn undo_ordered(data: &[u8], base: &[u8], out: &mut Vec<u8>, w: usize) -> Re
     )?;
 
     let mut word_lane_mask = 0u32;
+    let mut word_base_mask = 0u32;
     if modes != 0 {
         for g in 0..6usize {
             let mode = (modes >> (g * 4)) & 7;
@@ -898,6 +1444,9 @@ pub fn undo_ordered(data: &[u8], base: &[u8], out: &mut Vec<u8>, w: usize) -> Re
                     "Inconsistent word masks",
                 )?;
                 word_lane_mask |= 15u32 << l;
+                if (mode & 4) != 0 {
+                    word_base_mask |= 15u32 << l;
+                }
             }
         }
     }
@@ -910,9 +1459,26 @@ pub fn undo_ordered(data: &[u8], base: &[u8], out: &mut Vec<u8>, w: usize) -> Re
     let planes = &data[8..8 + n * w];
     let temporal_eff = temporal & !word_lane_mask;
     let mut carry = [0u8; 32];
+    let mut word_last = [[0u32; 3]; 6];
 
-    if temporal_eff == 0 {
-        decode_byte_range(planes, base, out, w, n, predict, 0, false, &mut carry, 0, n);
+    if temporal == 0 {
+        decode_byte_range(
+            planes,
+            base,
+            out,
+            w,
+            n,
+            predict,
+            0,
+            modes,
+            word_lane_mask,
+            0,
+            false,
+            &mut carry,
+            &mut word_last,
+            0,
+            n,
+        );
     } else {
         let base_full = (base.len() / w).min(n);
         if base_full > 0 {
@@ -924,8 +1490,12 @@ pub fn undo_ordered(data: &[u8], base: &[u8], out: &mut Vec<u8>, w: usize) -> Re
                 n,
                 predict,
                 temporal_eff,
+                modes,
+                word_lane_mask,
+                word_base_mask,
                 true,
                 &mut carry,
+                &mut word_last,
                 0,
                 base_full,
             );
@@ -940,7 +1510,10 @@ pub fn undo_ordered(data: &[u8], base: &[u8], out: &mut Vec<u8>, w: usize) -> Re
                 n,
                 predict,
                 temporal_eff,
+                modes,
+                word_lane_mask,
                 &mut carry,
+                &mut word_last,
                 base_full,
                 base_cover,
             );
@@ -954,41 +1527,15 @@ pub fn undo_ordered(data: &[u8], base: &[u8], out: &mut Vec<u8>, w: usize) -> Re
                 n,
                 predict,
                 0,
+                modes,
+                word_lane_mask,
+                0,
                 false,
                 &mut carry,
+                &mut word_last,
                 base_cover,
                 n,
             );
-        }
-    }
-
-    if modes != 0 {
-        for g in 0..6usize {
-            let mode = (modes >> (g * 4)) & 7;
-            if mode == 0 {
-                continue;
-            }
-            let l = g * 4;
-            let mut last = [0u32; 3];
-            let start = 8 + n * l;
-            let mut j = l;
-            let order = (mode & 3) as usize;
-            let use_base = (mode & 4) != 0;
-            for i in 0..n {
-                let mut v = u32::from(data[start + i])
-                    | (u32::from(data[start + i + n]) << 8)
-                    | (u32::from(data[start + i + 2 * n]) << 16)
-                    | (u32::from(data[start + i + 3 * n]) << 24);
-                for b in (0..order).rev() {
-                    v = v.wrapping_add(last[b]);
-                    last[b] = v;
-                }
-                if use_base && j < base.len() {
-                    v = v.wrapping_add(read_u32(base, j));
-                }
-                set_u32(out, j, v);
-                j += w;
-            }
         }
     }
 
