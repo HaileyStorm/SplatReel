@@ -1,3 +1,5 @@
+use std::sync::{Mutex, MutexGuard, OnceLock};
+
 use sub_windsplat_core::atlas::{
     decode_atlas, decode_atlas_planes, decode_atlas_raw_planes, decode_atlas_raw_planes_ruzstd,
     encode_atlas, encode_progressive_atlas, generate_synthetic_canopy_asset, quaternion_dot_abs,
@@ -9,31 +11,54 @@ use sub_windsplat_wgpu::{
     AtlasDepthSorter, AtlasGpuEncoder, AtlasReconstructor, RenderGaussian, SortCameraParams,
 };
 
-fn request_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::DX12,
-        ..Default::default()
-    });
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        force_fallback_adapter: false,
-        compatible_surface: None,
-    }))?;
-    let info = adapter.get_info();
-    eprintln!(
-        "Using headless wgpu adapter for AtlasLC parity: {} ({:?}, {:?})",
-        info.name, info.device_type, info.backend
-    );
-    pollster::block_on(adapter.request_device(
-        &wgpu::DeviceDescriptor {
-            label: Some("subwsp-atlas-headless-test"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
-            memory_hints: wgpu::MemoryHints::Performance,
-        },
-        None,
-    ))
-    .ok()
+struct HeadlessGpu {
+    _instance: wgpu::Instance,
+    _adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+}
+
+static HEADLESS_GPU: OnceLock<Option<HeadlessGpu>> = OnceLock::new();
+static GPU_LOCK: Mutex<()> = Mutex::new(());
+
+fn acquire_headless_device() -> Option<(MutexGuard<'static, ()>, wgpu::Device, wgpu::Queue)> {
+    let guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = HEADLESS_GPU
+        .get_or_init(|| {
+            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::DX12,
+                ..Default::default()
+            });
+            let adapter =
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    force_fallback_adapter: false,
+                    compatible_surface: None,
+                }))?;
+            let info = adapter.get_info();
+            eprintln!(
+                "Using headless wgpu adapter for AtlasLC parity: {} ({:?}, {:?})",
+                info.name, info.device_type, info.backend
+            );
+            let (device, queue) = pollster::block_on(adapter.request_device(
+                &wgpu::DeviceDescriptor {
+                    label: Some("subwsp-atlas-headless-test"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: wgpu::Limits::default(),
+                    memory_hints: wgpu::MemoryHints::Performance,
+                },
+                None,
+            ))
+            .ok()?;
+            Some(HeadlessGpu {
+                _instance: instance,
+                _adapter: adapter,
+                device,
+                queue,
+            })
+        })
+        .as_ref()?;
+    Some((guard, gpu.device.clone(), gpu.queue.clone()))
 }
 
 fn normalize_quat(q: [f32; 4]) -> [f32; 4] {
@@ -149,7 +174,7 @@ fn cpu_packed_splats_preserve_asymmetric_landmark_orientation() {
 
 #[test]
 fn gpu_atlas_unpack_bit_exact_parity_and_landmark_orientation() {
-    let Some((device, queue)) = request_headless_device() else {
+    let Some((_gpu_guard, device, queue)) = acquire_headless_device() else {
         eprintln!("No headless GPU adapter available; skipping live AtlasLC GPU parity test.");
         return;
     };
@@ -284,7 +309,7 @@ fn verify_render_gaussians_match_cpu(
 
 #[test]
 fn gpu_atlas_unpredict_and_dequant_bit_exact_parity_across_all_predictors() {
-    let Some((device, queue)) = request_headless_device() else {
+    let Some((_gpu_guard, device, queue)) = acquire_headless_device() else {
         eprintln!("No headless GPU adapter available; skipping GPU unpredict/dequant parity test.");
         return;
     };
@@ -465,7 +490,7 @@ fn cpu_depth_sort(gaussians: &[RenderGaussian], cam: &SortCameraParams) -> Vec<u
 
 #[test]
 fn gpu_atlas_depth_sorter_matches_cpu_back_to_front_and_front_to_back() {
-    let Some((device, queue)) = request_headless_device() else {
+    let Some((_gpu_guard, device, queue)) = acquire_headless_device() else {
         eprintln!("No headless GPU adapter available; skipping GPU depth sorter parity test.");
         return;
     };
@@ -566,7 +591,7 @@ fn gpu_atlas_depth_sorter_matches_cpu_back_to_front_and_front_to_back() {
 
 #[test]
 fn gpu_atlas_encoder_preserves_silhouette_and_orientation() {
-    let Some((device, queue)) = request_headless_device() else {
+    let Some((_gpu_guard, device, queue)) = acquire_headless_device() else {
         eprintln!("No headless GPU adapter available; skipping GPU encoder parity test.");
         return;
     };
@@ -679,7 +704,7 @@ fn gpu_atlas_encoder_preserves_silhouette_and_orientation() {
 
 #[test]
 fn gpu_progressive_three_layer_append_and_depth_sort_e2e() {
-    let Some((device, queue)) = request_headless_device() else {
+    let Some((_gpu_guard, device, queue)) = acquire_headless_device() else {
         eprintln!("No headless GPU adapter available; skipping progressive WSAP GPU E2E test.");
         return;
     };

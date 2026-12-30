@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use sub_windsplat_core::{
     accelerate_with, encode_with, track_with, tree_with, ComputeFrame, ComputeInput, ComputePatch,
@@ -7,23 +8,15 @@ use sub_windsplat_core::{
 };
 use sub_windsplat_wgpu::{ComputeFrameRef, WgpuError, WgpuReconstructor, WgpuRingReconstructor};
 
-fn request_headless_adapter() -> Option<wgpu::Adapter> {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::DX12,
-        ..Default::default()
-    });
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::HighPerformance,
-        force_fallback_adapter: false,
-        compatible_surface: None,
-    }))?;
-    let info = adapter.get_info();
-    eprintln!(
-        "Using headless wgpu adapter: {} ({:?}, {:?})",
-        info.name, info.device_type, info.backend
-    );
-    Some(adapter)
+struct HeadlessContext {
+    _instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
 }
+
+static HEADLESS_CTX: OnceLock<Option<HeadlessContext>> = OnceLock::new();
+static GPU_LOCK: Mutex<()> = Mutex::new(());
 
 fn request_device_from(adapter: &wgpu::Adapter, label: &str) -> Option<(wgpu::Device, wgpu::Queue)> {
     pollster::block_on(adapter.request_device(
@@ -38,9 +31,45 @@ fn request_device_from(adapter: &wgpu::Adapter, label: &str) -> Option<(wgpu::De
     .ok()
 }
 
-fn request_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let adapter = request_headless_adapter()?;
-    request_device_from(&adapter, "subwsp-headless-test")
+fn init_headless_context() -> Option<&'static HeadlessContext> {
+    HEADLESS_CTX
+        .get_or_init(|| {
+            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::DX12,
+                ..Default::default()
+            });
+            let adapter =
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    force_fallback_adapter: false,
+                    compatible_surface: None,
+                }))?;
+            let info = adapter.get_info();
+            eprintln!(
+                "Using headless wgpu adapter: {} ({:?}, {:?})",
+                info.name, info.device_type, info.backend
+            );
+            let (device, queue) = request_device_from(&adapter, "subwsp-headless-test")?;
+            Some(HeadlessContext {
+                _instance: instance,
+                adapter,
+                device,
+                queue,
+            })
+        })
+        .as_ref()
+}
+
+fn acquire_headless_adapter() -> Option<(MutexGuard<'static, ()>, &'static wgpu::Adapter)> {
+    let guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let ctx = init_headless_context()?;
+    Some((guard, &ctx.adapter))
+}
+
+fn acquire_headless_device() -> Option<(MutexGuard<'static, ()>, wgpu::Device, wgpu::Queue)> {
+    let guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let ctx = init_headless_context()?;
+    Some((guard, ctx.device.clone(), ctx.queue.clone()))
 }
 
 fn make_registered_frame(w: u32, h: u32, shift_x: i32, shift_y: i32, seed: u32) -> Vec<u8> {
@@ -170,7 +199,7 @@ fn build_wsp6(frames: &[Drawing], width: u32, height: u32) -> Vec<u8> {
 
 #[test]
 fn gpu_wsp6_bit_exact_parity_against_cpu_decoder() {
-    let Some((device, queue)) = request_headless_device() else {
+    let Some((_gpu_guard, device, queue)) = acquire_headless_device() else {
         eprintln!("No headless GPU adapter available; skipping live GPU parity test.");
         return;
     };
@@ -262,7 +291,7 @@ fn gpu_wsp6_bit_exact_parity_against_cpu_decoder() {
 
 #[test]
 fn gpu_handles_empty_single_duplicate_patches_and_multilevel_scan() {
-    let Some((device, queue)) = request_headless_device() else {
+    let Some((_gpu_guard, device, queue)) = acquire_headless_device() else {
         eprintln!("No headless GPU adapter available; skipping live GPU edge-case test.");
         return;
     };
@@ -434,7 +463,7 @@ fn gpu_handles_empty_single_duplicate_patches_and_multilevel_scan() {
 
 #[test]
 fn gpu_ring_overlapped_2_and_3_slots_with_keyframe_anchor_transitions() {
-    let Some((device, queue)) = request_headless_device() else {
+    let Some((_gpu_guard, device, queue)) = acquire_headless_device() else {
         eprintln!("No headless GPU adapter available; skipping live GPU ring parity test.");
         return;
     };
@@ -556,7 +585,7 @@ fn gpu_ring_overlapped_2_and_3_slots_with_keyframe_anchor_transitions() {
 
 #[test]
 fn gpu_trusted_path_guards_malformed_shader_indices_safely() {
-    let Some((device, queue)) = request_headless_device() else {
+    let Some((_gpu_guard, device, queue)) = acquire_headless_device() else {
         eprintln!("No headless GPU adapter available; skipping live GPU trusted-bounds test.");
         return;
     };
@@ -645,7 +674,7 @@ fn gpu_trusted_path_guards_malformed_shader_indices_safely() {
 
 #[test]
 fn gpu_ring_rejects_stale_non_readback_foreign_handles_and_clamps_capacity() {
-    let Some((device, queue)) = request_headless_device() else {
+    let Some((_gpu_guard, device, queue)) = acquire_headless_device() else {
         eprintln!("No headless GPU adapter available; skipping live GPU ring hardening test.");
         return;
     };
@@ -795,15 +824,15 @@ fn gpu_ring_rejects_stale_non_readback_foreign_handles_and_clamps_capacity() {
 
 #[test]
 fn gpu_ring_rejects_foreign_device_and_handles_map_async_failure_without_panic() {
-    let Some(adapter) = request_headless_adapter() else {
+    let Some((_gpu_guard, adapter)) = acquire_headless_adapter() else {
         eprintln!("No headless GPU adapter available; skipping foreign-device test.");
         return;
     };
-    let Some((device_a, queue_a)) = request_device_from(&adapter, "subwsp-device-a") else {
+    let Some((device_a, queue_a)) = request_device_from(adapter, "subwsp-device-a") else {
         eprintln!("Could not create primary wgpu::Device; skipping foreign-device test.");
         return;
     };
-    let Some((device_b, queue_b)) = request_device_from(&adapter, "subwsp-device-b") else {
+    let Some((device_b, queue_b)) = request_device_from(adapter, "subwsp-device-b") else {
         eprintln!("Adapter did not provide a second wgpu::Device; skipping foreign-device test.");
         return;
     };
@@ -888,7 +917,7 @@ fn gpu_ring_rejects_foreign_device_and_handles_map_async_failure_without_panic()
 
     // Exercise `map_async` failure on a destroyed device: must return `Err(ReadbackFailed(_))`
     // cleanly WITHOUT calling `unmap()` on an Idle buffer (`BufferAccessError::NotMapped`).
-    if let Some((device_c, queue_c)) = request_device_from(&adapter, "subwsp-device-c") {
+    if let Some((device_c, queue_c)) = request_device_from(adapter, "subwsp-device-c") {
         let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let errors_cb = std::sync::Arc::clone(&errors);
         device_c.on_uncaptured_error(Box::new(move |err| {
