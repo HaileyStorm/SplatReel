@@ -2,7 +2,7 @@
 
 **SubWindSplat** is a pure-Rust (`#![no_std]` + `alloc`), MIT-NC-licensed, **100% SHA-256 bit-exact** re-implementation of [WindSplat](https://github.com/waltwildwest/wind-splat) (`WSP2`–`WSP6`), a lossless random-seek codec for animated Gaussian splat sequences.
 
-| Metric | Upstream C++17 `v0.6.0` | **SubWindSplat `v0.8.0`** | Speedup |
+| Metric | Upstream C++17 `v0.6.0` | **SubWindSplat `v0.9.0`** | Speedup |
 |---|---:|---:|---:|
 | `koi.wsp` decode (`WSP2`, `zstd`) | `2.20 ms` (`210.8 ms` pass) | **`0.20 ms`** (`20.4 ms` pass, `195.7× RT`) | **`10.31×`** |
 | `showa.wsp` decode (`WSP6`, `zstd`) | `6.30 ms` (`298.2 ms` pass) | **`2.81 ms`** (`132.8 ms` pass, `45.2× RT`) | **`2.25×`** |
@@ -17,7 +17,7 @@
 
 - **5×–8× lossless compression:** shrinks animated Gaussian splat sequences (`39.04 MB → 7.81 MB` on `showa.wsp`, `77.56 MB → 9.70 MB` on `koi.wsp`, `30.22 MB → 6.12 MB` on `registered.wsp`) and guarantees byte-for-byte reconstruction in painter order.
 - **2-read random seek:** jumps directly to any frame by reading at most one keyframe and one delta. Held poses cost one packet regardless of duration.
-- **Training-free AtlasLC 3DGS compression (`WSA1`):** additive object-centric 3D Gaussian Splatting mode based on AtlasLC (`arxiv:2607.26525`, 2026) that shrinks static 3DGS object assets by **`40.30×`** (`23.600 MB → 0.586 MB` Zstd; **`40.13×`** / `0.588 MB` pure-Rust `#![no_std]` rANS) on 100k-Gaussian assets using silhouette-preserving coarse-cell local-competition pruning, zero-trig radial-shell spherical 2D rank ordering, and collision-free 2D attribute atlas packing.
+- **Training-free AtlasLC 3DGS compression (`WSA1` & progressive `WSAP`):** additive object-centric 3D Gaussian Splatting modes based on AtlasLC (`arxiv:2607.26525`, 2026) and progressive LOD streaming (`WSAP`, inspired by `arxiv:2609.18624`) that shrink static 3DGS object assets by **`40.30×`–`41.18×`** (`23.600 MB → 0.586 MB` `WSA1` Zstd, `0.588 MB` pure-Rust `#![no_std]` rANS, and `0.573 MB` 3-layer `WSAP` where an `88.2 KB` / `15.4%` Layer 0 retains `100%` of the exterior silhouette).
 - **Complete workspace:** includes the `#![no_std]` + `alloc` core (`sub-windsplat-core`, runs on bare-metal `x86_64-unknown-none` and `wasm32-unknown-unknown` with zero C code via `ruzstd`). It also ships a fast CLI (`sub-windsplat` / `wsp`), panic-safe C99 FFI (`libsub_windsplat.so` + `pkg-config`), portable baseline WGSL GPU compute (`sub-windsplat-wgpu`), WebAssembly (`sub-windsplat-wasm`), and Debian `.deb` packages.
 
 **Scope:** lossless compression starts at fitted 16-byte or 32-byte splat records. Fitting raw RGB video to splats is an upstream pre-step.
@@ -72,6 +72,7 @@ Parallel encode (`parallel::*`, `rayon` feature) streams in bounded GOP windows 
 | **SubWindSplat `v0.7.0`** *(+ training-free `WSA1` AtlasLC 3DGS mode)* | **`2.81 ms` / `132.8 ms` (`2.25×`)** | **`0.20 ms` / `20.4 ms` (`10.31×`)** | **`2.23 ms` / `107.0 ms` (`2.07×`)** | **`3.62 s` / `0.58 s` (`8.66×`)** |
 | **SubWindSplat `v0.7.1`** *(zero-copy `WSA1` stages, radix sort, `40.30×` / `5.15 ms` dec, coalesced WGSL)* | **`2.81 ms` / `132.8 ms` (`2.25×`)** | **`0.20 ms` / `20.4 ms` (`10.31×`)** | **`2.23 ms` / `107.0 ms` (`2.07×`)** | **`3.62 s` / `0.58 s` (`8.66×`)** |
 | **SubWindSplat `v0.8.0`** *(runtime SIMD `AVX2`/`SSE2`/`NEON`/`wasm32+simd128`, `8.91 ms` map prep, `0.73 ms` GPU-feed dec, full WGSL unpredict→dequant)* | **`2.81 ms` / `132.8 ms` (`2.25×`)** | **`0.20 ms` / `20.4 ms` (`10.31×`)** | **`2.23 ms` / `107.0 ms` (`2.07×`)** | **`3.62 s` / `0.58 s` (`8.66×`)** |
+| **SubWindSplat `v0.9.0`** *(progressive `WSAP` `41.18×` / `88 KB` 100%-silhouette Layer 0, `AtlasDepthSorter` WGSL radix sort, `AtlasGpuEncoder`, `ProgressiveAtlasDecoder`)* | **`2.81 ms` / `132.8 ms` (`2.25×`)** | **`0.20 ms` / `20.4 ms` (`10.31×`)** | **`2.23 ms` / `107.0 ms` (`2.07×`)** | **`3.62 s` / `0.58 s` (`8.66×`)** |
 
 ### Portable WGSL GPU Compute (`sub-windsplat-wgpu`, RTX 4080 SUPER Vulkan)
 
@@ -101,11 +102,11 @@ Every gain keeps 100% SHA-256 bit-exactness with zero format changes:
 
 | Crate | Purpose |
 |---|---|
-| **`sub-windsplat-core`** | `#![no_std]` + `alloc` `WSP2`–`WSP6` codec and `atlas` (`WSA1`) module (`ZstdCodec`, pure-Rust `RuzstdDecoder`, `ComputeInput`, deterministic `parallel::*`). |
-| **`sub-windsplat-cli`** (`wsp` / `sub-windsplat`) | CLI (`pack`, `track`, `tree`, `accelerate`, `info`, `verify`, `bench`, `extract`, `unpack`, `compare`, plus `atlas-pack`, `atlas-unpack`, `atlas-info`, `atlas-verify`, `atlas-bench`). |
-| **`sub-windsplat-ffi`** (`libsub_windsplat`) | Panic-safe C99 FFI (`cdylib`/`staticlib`/`rlib`) for `WSP` and `WSA1`, `include/sub_windsplat.h`, `SONAME` `.so.0`, `sub-windsplat.pc`. |
-| **`sub-windsplat-wgpu`** | Portable baseline WGSL GPU compute reconstructor (`WgpuRingReconstructor`, `WgpuReconstructor`, `AtlasReconstructor`, `AnchorToken`, `SlotOutput`). |
-| **`sub-windsplat-wasm`** | Pure-Rust WebAssembly (`wasm-bindgen`) decoder (`WspDecoder`, `AtlasDecoder`, `#![forbid(unsafe_code)]`, zero C dependencies). |
+| **`sub-windsplat-core`** | `#![no_std]` + `alloc` `WSP2`–`WSP6` codec and `atlas` (`WSA1` + progressive `WSAP`) module (`ZstdCodec`, pure-Rust `RuzstdDecoder`, `ComputeInput`, deterministic `parallel::*`). |
+| **`sub-windsplat-cli`** (`wsp` / `sub-windsplat`) | CLI (`pack`, `track`, `tree`, `accelerate`, `info`, `verify`, `bench`, `extract`, `unpack`, `compare`, plus `atlas-*` and `atlas-*-lod`). |
+| **`sub-windsplat-ffi`** (`libsub_windsplat`) | Panic-safe C99 FFI (`cdylib`/`staticlib`/`rlib`) for `WSP`, `WSA1`, and `WSAP`, `include/sub_windsplat.h`, `SONAME` `.so.0`, `sub-windsplat.pc`. |
+| **`sub-windsplat-wgpu`** | Portable baseline WGSL GPU compute (`WgpuRingReconstructor`, `WgpuReconstructor`, `AtlasReconstructor`, `AtlasDepthSorter`, `AtlasGpuEncoder`, 10/10 shaders `naga::Capabilities::empty()`). |
+| **`sub-windsplat-wasm`** | Pure-Rust WebAssembly (`wasm-bindgen`) decoders (`WspDecoder`, `AtlasDecoder`, `ProgressiveAtlasDecoder`, `#![forbid(unsafe_code)]`, zero C dependencies). |
 
 | `sub-windsplat-core` profile | Cargo flags | Verified targets / notes |
 |---|---|---|
@@ -180,9 +181,9 @@ const dec = new WspDecoder(new Uint8Array(await (await fetch("showa.wsp")).array
 const frame0 = dec.decode(0); // Uint8Array of packed 16-byte splats
 ```
 
-### AtlasLC Object-Centric 3DGS Mode (`WSA1`)
+### AtlasLC Object-Centric 3DGS Mode (`WSA1` & Progressive `WSAP`)
 
-SubWindSplat (`v0.7.0+`, SIMD + GPU decode pipeline in `v0.8.0`) adds a strictly **training-free, source-free** object-centric 3D Gaussian Splatting (3DGS) atlas mode (`sub_windsplat_core::atlas`, container magic `WSA1`) based on **AtlasLC** (`arxiv:2607.26525`, 2026). All existing lossless `WSP2`–`WSP6` streams, APIs, and bit-exact SHA-256 parity remain untouched.
+SubWindSplat (`v0.7.0+`, SIMD + GPU decode pipeline in `v0.8.0`, progressive `WSAP` + GPU depth sort & batch encode in `v0.9.0`) adds a strictly **training-free, source-free** object-centric 3D Gaussian Splatting (3DGS) atlas mode (`sub_windsplat_core::atlas`, container magics `WSA1` and `WSAP`) based on **AtlasLC** (`arxiv:2607.26525`, 2026) and progressive LOD streaming (inspired by `arxiv:2609.18624`). All existing lossless `WSP2`–`WSP6` streams, APIs, and bit-exact SHA-256 parity remain untouched.
 
 1. **Stage 1 — Coarse-cell local-competition pruning:** voxelizes metric object space into a `G × G × G` grid (default `G = 32`) with a zero-padded occupancy grid for branchless 6-neighbor exterior detection, coarse-chunk `rayon` histogramming & per-cell lazy `O(cell_len)` selection, retaining at least `min_per_boundary_cell` splats per occupied boundary cell (`100%` exterior silhouette retention at `50%` splat budget).
 2. **Stage 2 — Zero-trig spherical conditional 2D rank ordering:** partitions centered Gaussians across radial shells, polar bands (`-dz / r`), and branchless diamond azimuth via packed `u64` keys, coarse 4-shell `rayon` parallelism, and `O(N)` 2-pass LSD radix sort into a collision-free `W × H` 1-to-1 bijection with zero `atan2`/`acos` calls.
@@ -204,6 +205,10 @@ Verified `linux-amd64` release benchmark (`sub-windsplat atlas-bench --assert-ga
 | Exterior silhouette retention (`50%` budget) | `100.00%` | `100.00%` | **`100.00%`** (`4,008 / 4,008`) vs `59.26%` global top-k | Maintained |
 | Quantization & handedness | `0.033 mm` | `0.033 mm`, `0.999990` | **`0.033 mm`, `min \|q·q̂\| = 0.999990`, `\|det(R) - 1\| <= 3.50e-5`** | 4-landmark PASS |
 
+**Progressive LOD Streaming (`WSAP`, `v0.9.0`, verified on `linux-amd64` 100k → 50k splats, 3 layers `[0.15, 0.35, 0.50]`):**
+- **Total `WSAP` size:** **`573,138 B` (`0.573 MB`, `41.18×` vs PLY)** across 3 concatenated standard `WSA1` v1 layers with CRC-32C framing and incremental chunk decoding (`ProgressiveStreamDecoder`).
+- **Layer 0 (base silhouette):** **`88,219 B` (`15.4%` of total bytes)** retains **`100.00%` (`4,008 / 4,008`)** of occupied exterior silhouette coarse cells and decodes in **`2.50 ms`** before refinement layers finish downloading.
+
 ```bash
 # Pack a 3DGS .ply asset (or a deterministic synthetic object cloud) to WSA1
 ./target/release/sub-windsplat atlas-pack asset.ply asset.wsa --retention 0.5 --level 6
@@ -212,13 +217,19 @@ Verified `linux-amd64` release benchmark (`sub-windsplat atlas-bench --assert-ga
 ./target/release/sub-windsplat atlas-verify canopy.wsa
 ./target/release/sub-windsplat atlas-unpack canopy.wsa restored.ply
 
-# Run the 100,000-Gaussian AtlasLC benchmark & gate check
+# Progressive multi-layer LOD streaming (WSAP)
+./target/release/sub-windsplat atlas-pack-lod asset.ply asset.wsap --layers 0.15,0.35,0.50
+./target/release/sub-windsplat atlas-info-lod asset.wsap
+./target/release/sub-windsplat atlas-verify-lod asset.wsap
+./target/release/sub-windsplat atlas-unpack-lod --max-layer 0 asset.wsap layer0.ply
+
+# Run the 100,000-Gaussian AtlasLC (WSA1 + WSAP) benchmark & gate check
 ./target/release/sub-windsplat atlas-bench --assert-gates
 ```
 
-- **C99 FFI (`sub_windsplat.h`, unchanged `SONAME libsub_windsplat.so.0`):** `sub_wsp_atlas_options_default()`, `sub_wsp_atlas_encode()`, `sub_wsp_atlas_info()`, `sub_wsp_atlas_decode()`, `sub_wsp_atlas_decode_ruzstd()`, and `sub_wsp_atlas_free()`.
-- **WebAssembly (`sub-windsplat-wasm`):** `AtlasDecoder` (pure-Rust `ruzstd`/`rANS`, `#![forbid(unsafe_code)]`, CI-verified with `wasm32 +simd128`) returning packed `Uint32Array`, flat `Float32Array` attributes, or raw post-entropy `decode_raw_gpu_plane_words()` + `plane_predictors()` to feed WebGPU directly.
-- **WGPU (`sub-windsplat-wgpu`):** `AtlasReconstructor` + full baseline WGSL GPU decode pipeline (`atlas_unpredict.wgsl` → coalesced 4-splat/thread `atlas_unpack.wgsl` → `atlas_dequant.wgsl`, all `naga::Capabilities::empty()`) turning raw post-entropy planes into packed `array<vec4<u32>>` or render-ready 64-byte `array<RenderGaussian>` storage buffers with zero-reallocation buffer/bind-group reuse.
+- **C99 FFI (`sub_windsplat.h`, unchanged `SONAME libsub_windsplat.so.0`):** `sub_wsp_atlas_options_default()`, `sub_wsp_atlas_encode()`, `sub_wsp_atlas_info()`, `sub_wsp_atlas_decode()`, `sub_wsp_atlas_decode_ruzstd()`, `sub_wsp_atlas_free()`, plus progressive `WSAP` entry points `sub_wsp_atlas_lod_encode()`, `sub_wsp_atlas_lod_info()`, and zero-copy `sub_wsp_atlas_lod_extract_layer()`.
+- **WebAssembly (`sub-windsplat-wasm`):** `AtlasDecoder` and incremental `ProgressiveAtlasDecoder` (pure-Rust `ruzstd`/`rANS`, `#![forbid(unsafe_code)]`, CI-verified with `wasm32 +simd128`) returning packed `Uint32Array`, flat `Float32Array` attributes, or raw post-entropy plane words + predictors for direct WebGPU upload.
+- **WGPU (`sub-windsplat-wgpu`, 10/10 WGSL shaders `naga::Capabilities::empty()`):** `AtlasReconstructor` (`atlas_unpredict.wgsl` → coalesced 4-splat/thread `atlas_unpack.wgsl` → `atlas_dequant.wgsl` with progressive multi-layer append into 64-byte `RenderGaussian` storage buffers), `AtlasDepthSorter` (baseline WGSL radix depth sort for back-to-front 3DGS alpha blending), and `AtlasGpuEncoder` (GPU Stage 1–2 coarse-cell pruning & spherical key generation).
 
 ### Debian Packages
 

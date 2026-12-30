@@ -225,7 +225,7 @@ unsafe fn copy_input_bytes(data: *const u8, len: usize) -> Result<Vec<u8>, &'sta
     Ok(slice.to_vec())
 }
 
-/// Return the static NUL-terminated library version string (e.g. `"0.8.0"`).
+/// Return the static NUL-terminated library version string (e.g. `"0.9.0"`).
 ///
 /// Does not modify `sub_wsp_last_error()`.
 #[no_mangle]
