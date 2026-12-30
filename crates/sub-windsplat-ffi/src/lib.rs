@@ -10,8 +10,8 @@ use sub_windsplat_core::atlas::decode_atlas_ruzstd;
 #[cfg(feature = "zstd")]
 use sub_windsplat_core::atlas::{decode_atlas, encode_atlas};
 use sub_windsplat_core::atlas::{
-    decode_atlas_no_zstd, encode_atlas_no_zstd, inspect_atlas, AtlasOptions, AtlasPredictor,
-    Gaussian3D, PlaneCodec, FLAG_COMPACT_ROT_8BIT, FLAG_HAS_SH1, FLAG_RANS_PLANES,
+    decode_atlas_no_zstd, encode_atlas_no_zstd, inspect_atlas, read_atlas_header, AtlasOptions,
+    AtlasPredictor, Gaussian3D, PlaneCodec, FLAG_COMPACT_ROT_8BIT, FLAG_HAS_SH1, FLAG_RANS_PLANES,
     FLAG_ZSTD_PLANES,
 };
 #[cfg(feature = "ruzstd")]
@@ -1103,7 +1103,8 @@ pub unsafe extern "C" fn sub_wsp_atlas_encode(
 
         match encoded_res {
             Ok((mut bytes, _info)) => {
-                bytes.shrink_to_fit();
+                // Transfer Vec ownership directly without shrink_to_fit() reallocation/copy;
+                // SubWspAtlasBuffer preserves `_capacity` for sub_wsp_atlas_free().
                 let ptr = bytes.as_mut_ptr();
                 let len = bytes.len();
                 let cap = bytes.capacity();
@@ -1210,14 +1211,15 @@ unsafe fn atlas_decode_impl(
     // SAFETY: `data` is non-null and readable for `len` bytes.
     let bytes = unsafe { std::slice::from_raw_parts(data, len) };
 
-    let info = match inspect_atlas(bytes) {
-        Ok(i) => i,
+    // Parse fixed 72-byte header on the stack (zero heap allocations for size queries & dispatch).
+    let header = match read_atlas_header(bytes) {
+        Ok(h) => h,
         Err(e) => {
             set_last_error(e.to_string());
             return SUB_WSP_ERR_CODEC;
         }
     };
-    let expected = info.header.splat_count as usize;
+    let expected = header.splat_count as usize;
     if !out_count.is_null() {
         // SAFETY: `out_count` is non-null, aligned, and disjoint from `data` and `out_splats`.
         unsafe {
@@ -1241,7 +1243,7 @@ unsafe fn atlas_decode_impl(
             unreachable!()
         }
     } else {
-        match info.header.plane_codec() {
+        match header.plane_codec() {
             PlaneCodec::Zstd => {
                 #[cfg(feature = "zstd")]
                 {
@@ -1263,24 +1265,28 @@ unsafe fn atlas_decode_impl(
 
     match decoded_res {
         Ok(decoded) => {
+            let n = decoded.splats.len();
             if !out_count.is_null() {
                 // SAFETY: `out_count` is non-null, aligned, and disjoint.
                 unsafe {
-                    out_count.write(decoded.splats.len());
+                    out_count.write(n);
                 }
             }
-            if out_cap_count < decoded.splats.len() {
+            if out_cap_count < n {
                 set_last_error(format!(
-                    "output buffer too small: need {} splats, got {out_cap_count}",
-                    decoded.splats.len()
+                    "output buffer too small: need {n} splats, got {out_cap_count}"
                 ));
                 return SUB_WSP_ERR_BUFFER_TOO_SMALL;
             }
-            for (i, g) in decoded.splats.iter().enumerate() {
-                // SAFETY: `out_splats` has capacity for at least `decoded.splats.len()` elements.
-                unsafe {
-                    out_splats.add(i).write(SubWspAtlasGaussian::from(g));
-                }
+            // SAFETY: `out_splats` is non-null, aligned, disjoint, and writable for `n` elements.
+            let dst_slice = unsafe {
+                std::slice::from_raw_parts_mut(
+                    out_splats.cast::<std::mem::MaybeUninit<SubWspAtlasGaussian>>(),
+                    n,
+                )
+            };
+            for (dst, g) in dst_slice.iter_mut().zip(decoded.splats.iter()) {
+                dst.write(SubWspAtlasGaussian::from(g));
             }
             SUB_WSP_OK
         }

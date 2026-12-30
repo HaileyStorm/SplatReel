@@ -923,8 +923,9 @@ mod atlas_cli {
     use std::time::Instant;
 
     use sub_windsplat_core::atlas::{
-        decode_atlas, decode_atlas_planes, decode_atlas_planes_ruzstd, decode_atlas_ruzstd,
-        encode_atlas, evaluate_boundary_retention, generate_synthetic_canopy_asset, inspect_atlas,
+        decode_atlas, decode_atlas_no_zstd, decode_atlas_planes, decode_atlas_planes_ruzstd,
+        decode_atlas_ruzstd, encode_atlas, encode_atlas_no_zstd, evaluate_boundary_retention,
+        generate_synthetic_canopy_asset, inspect_atlas, pack_ordered_atlas,
         prune_global_top_k_opacity, prune_local_competition, quaternion_dot_abs,
         quaternion_to_rotation_matrix, rotation_matrix_det, spherical_sort_2d, AtlasOptions,
         AtlasPredictor, Gaussian3D, PlaneCodec, RAW_3DGS_PLY_BYTES_PER_SPLAT,
@@ -1146,29 +1147,113 @@ mod atlas_cli {
                         payload.len()
                     )));
                 }
-                for v in 0..n {
-                    let row = &payload[v * stride..(v + 1) * stride];
-                    let mut g = Gaussian3D::default();
-                    let mut sh_rest = [[0.0f32; 3]; 3];
+                let all_f32 = props.iter().all(|(s, _)| matches!(s, PlyScalar::F32));
+                if all_f32 {
+                    // Fast path for standard all-f32 binary 3DGS PLY: precompute fixed byte
+                    // offsets so ignored properties (normals, higher SH bands) incur zero work.
+                    let mut pos_off = [None; 3];
+                    let mut scale_off = [None; 3];
+                    let mut rot_off = [None; 4];
+                    let mut opacity_off = None;
+                    let mut sh_dc_off = [None; 3];
+                    let mut sh_rest_off = [None; 9];
                     let mut off = 0usize;
-                    for &(scalar, field) in &props {
-                        let sz = scalar.byte_size();
-                        let val = scalar.read_le_f32(&row[off..off + sz]);
-                        off += sz;
+                    for &(_, field) in &props {
                         match field {
-                            PlyField::Pos(a) => g.pos[a] = val,
-                            PlyField::Scale(a) => g.scale[a] = val,
-                            PlyField::Rot(a) => g.rot[a] = val,
-                            PlyField::Opacity => g.opacity = val,
-                            PlyField::ShDc(a) => g.sh_dc[a] = val,
-                            PlyField::ShRest(idx) => sh_rest[idx / 3][idx % 3] = val,
+                            PlyField::Pos(a) => pos_off[a] = Some(off),
+                            PlyField::Scale(a) => scale_off[a] = Some(off),
+                            PlyField::Rot(a) => rot_off[a] = Some(off),
+                            PlyField::Opacity => opacity_off = Some(off),
+                            PlyField::ShDc(a) => sh_dc_off[a] = Some(off),
+                            PlyField::ShRest(idx) => sh_rest_off[idx] = Some(off),
                             PlyField::Ignore => {}
                         }
+                        off += 4;
                     }
-                    if has_any_sh1 {
-                        g.sh_rest = Some(sh_rest);
+                    #[inline]
+                    fn read_f32_opt(row: &[u8], off: Option<usize>, default: f32) -> f32 {
+                        match off {
+                            Some(o) => f32::from_le_bytes([
+                                row[o],
+                                row[o + 1],
+                                row[o + 2],
+                                row[o + 3],
+                            ]),
+                            None => default,
+                        }
                     }
-                    out.push(g);
+                    for row in payload[..needed].chunks_exact(stride) {
+                        let sh_rest = if has_any_sh1 {
+                            Some([
+                                [
+                                    read_f32_opt(row, sh_rest_off[0], 0.0),
+                                    read_f32_opt(row, sh_rest_off[1], 0.0),
+                                    read_f32_opt(row, sh_rest_off[2], 0.0),
+                                ],
+                                [
+                                    read_f32_opt(row, sh_rest_off[3], 0.0),
+                                    read_f32_opt(row, sh_rest_off[4], 0.0),
+                                    read_f32_opt(row, sh_rest_off[5], 0.0),
+                                ],
+                                [
+                                    read_f32_opt(row, sh_rest_off[6], 0.0),
+                                    read_f32_opt(row, sh_rest_off[7], 0.0),
+                                    read_f32_opt(row, sh_rest_off[8], 0.0),
+                                ],
+                            ])
+                        } else {
+                            None
+                        };
+                        out.push(Gaussian3D {
+                            pos: [
+                                read_f32_opt(row, pos_off[0], 0.0),
+                                read_f32_opt(row, pos_off[1], 0.0),
+                                read_f32_opt(row, pos_off[2], 0.0),
+                            ],
+                            scale: [
+                                read_f32_opt(row, scale_off[0], -4.0),
+                                read_f32_opt(row, scale_off[1], -4.0),
+                                read_f32_opt(row, scale_off[2], -4.0),
+                            ],
+                            rot: [
+                                read_f32_opt(row, rot_off[0], 1.0),
+                                read_f32_opt(row, rot_off[1], 0.0),
+                                read_f32_opt(row, rot_off[2], 0.0),
+                                read_f32_opt(row, rot_off[3], 0.0),
+                            ],
+                            opacity: read_f32_opt(row, opacity_off, 0.0),
+                            sh_dc: [
+                                read_f32_opt(row, sh_dc_off[0], 0.0),
+                                read_f32_opt(row, sh_dc_off[1], 0.0),
+                                read_f32_opt(row, sh_dc_off[2], 0.0),
+                            ],
+                            sh_rest,
+                        });
+                    }
+                } else {
+                    for row in payload[..needed].chunks_exact(stride) {
+                        let mut g = Gaussian3D::default();
+                        let mut sh_rest = [[0.0f32; 3]; 3];
+                        let mut off = 0usize;
+                        for &(scalar, field) in &props {
+                            let sz = scalar.byte_size();
+                            let val = scalar.read_le_f32(&row[off..off + sz]);
+                            off += sz;
+                            match field {
+                                PlyField::Pos(a) => g.pos[a] = val,
+                                PlyField::Scale(a) => g.scale[a] = val,
+                                PlyField::Rot(a) => g.rot[a] = val,
+                                PlyField::Opacity => g.opacity = val,
+                                PlyField::ShDc(a) => g.sh_dc[a] = val,
+                                PlyField::ShRest(idx) => sh_rest[idx / 3][idx % 3] = val,
+                                PlyField::Ignore => {}
+                            }
+                        }
+                        if has_any_sh1 {
+                            g.sh_rest = Some(sh_rest);
+                        }
+                        out.push(g);
+                    }
                 }
             }
             PlyFormat::Ascii => {
@@ -1224,7 +1309,7 @@ mod atlas_cli {
         has_sh1: bool,
         ascii: bool,
     ) -> Result<()> {
-        let mut w = BufWriter::new(file);
+        let mut w = BufWriter::with_capacity(256 * 1024, file);
         writeln!(w, "ply")?;
         if ascii {
             writeln!(w, "format ascii 1.0")?;
@@ -1276,28 +1361,35 @@ mod atlas_cli {
                 )?;
             }
         } else {
-            for s in splats {
-                for &v in &s.pos {
-                    w.write_all(&v.to_le_bytes())?;
-                }
-                for &v in &s.sh_dc {
-                    w.write_all(&v.to_le_bytes())?;
-                }
-                if has_sh1 {
-                    let sh = s.sh_rest.unwrap_or([[0.0; 3]; 3]);
-                    for row in &sh {
-                        for &v in row {
-                            w.write_all(&v.to_le_bytes())?;
+            const BATCH: usize = 1024;
+            let row_bytes = if has_sh1 { 92 } else { 56 };
+            let mut buf = Vec::with_capacity(BATCH * row_bytes);
+            for chunk in splats.chunks(BATCH) {
+                buf.clear();
+                for s in chunk {
+                    for &v in &s.pos {
+                        buf.extend_from_slice(&v.to_le_bytes());
+                    }
+                    for &v in &s.sh_dc {
+                        buf.extend_from_slice(&v.to_le_bytes());
+                    }
+                    if has_sh1 {
+                        let sh = s.sh_rest.unwrap_or([[0.0; 3]; 3]);
+                        for row in &sh {
+                            for &v in row {
+                                buf.extend_from_slice(&v.to_le_bytes());
+                            }
                         }
                     }
+                    buf.extend_from_slice(&s.opacity.to_le_bytes());
+                    for &v in &s.scale {
+                        buf.extend_from_slice(&v.to_le_bytes());
+                    }
+                    for &v in &s.rot {
+                        buf.extend_from_slice(&v.to_le_bytes());
+                    }
                 }
-                w.write_all(&s.opacity.to_le_bytes())?;
-                for &v in &s.scale {
-                    w.write_all(&v.to_le_bytes())?;
-                }
-                for &v in &s.rot {
-                    w.write_all(&v.to_le_bytes())?;
-                }
+                w.write_all(&buf)?;
             }
         }
         w.flush()?;
@@ -1893,23 +1985,37 @@ mod atlas_cli {
                 RAW_SH0_BYTES_PER_SPLAT
             };
 
-        // Measure Stage 1 + Stage 2 map prep and verify collision-free 1-to-1 bijection.
+        // Granular Stage 1 (prune), Stage 2 (spherical sort), and Stage 3 (pack/predict/compress)
+        // timing + collision-free 1-to-1 bijection verification.
+        let mut prune_samples = Vec::with_capacity(iters);
+        let mut sort_samples = Vec::with_capacity(iters);
         let mut map_prep_samples = Vec::with_capacity(iters);
+        let mut stage3_samples = Vec::with_capacity(iters);
         let mut kept_len = 0usize;
         let mut boundary_retained = 0u32;
         let mut boundary_total = 0u32;
         let mut ordered_ref: Vec<Gaussian3D> = Vec::new();
+        let mut atlas_w = 0u32;
+        let mut atlas_h = 0u32;
         for run in 0..iters {
-            let t = Instant::now();
+            let t_prep = Instant::now();
+            let t_prune = Instant::now();
             let pruned = prune_local_competition(&cloud, &opts);
             let kept: Vec<Gaussian3D> = pruned.kept_indices.iter().map(|&idx| cloud[idx]).collect();
+            prune_samples.push(t_prune.elapsed().as_secs_f64() * 1000.0);
+
+            let t_sort = Instant::now();
             let layout = spherical_sort_2d(&kept);
-            map_prep_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+            let ordered: Vec<Gaussian3D> = layout.order.iter().map(|&idx| kept[idx]).collect();
+            sort_samples.push(t_sort.elapsed().as_secs_f64() * 1000.0);
+            map_prep_samples.push(t_prep.elapsed().as_secs_f64() * 1000.0);
 
             if run == 0 {
                 kept_len = kept.len();
                 boundary_retained = pruned.boundary_cells_retained;
                 boundary_total = pruned.boundary_cells_total;
+                atlas_w = layout.width;
+                atlas_h = layout.height;
 
                 let mut seen = vec![false; kept.len()];
                 for &idx in &layout.order {
@@ -1921,10 +2027,19 @@ mod atlas_cli {
                 if !seen.into_iter().all(|v| v) {
                     return Err(err("Spherical sort bijection missing index"));
                 }
-                ordered_ref = layout.order.iter().map(|&idx| kept[idx]).collect();
+                ordered_ref = ordered;
             }
         }
+        let prune_ms = median_ms(&mut prune_samples);
+        let sort_ms = median_ms(&mut sort_samples);
         let map_prep_ms = median_ms(&mut map_prep_samples);
+
+        for _ in 0..iters {
+            let t = Instant::now();
+            let _ = pack_ordered_atlas(&ordered_ref, atlas_w, atlas_h, &opts)?;
+            stage3_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let pack_predict_compress_ms = median_ms(&mut stage3_samples);
 
         // Compare boundary retention against global top-k opacity baseline.
         let global_kept = prune_global_top_k_opacity(&cloud, kept_len);
@@ -1941,7 +2056,7 @@ mod atlas_cli {
             100.0
         };
 
-        // Measure full encode.
+        // Measure full end-to-end encode.
         let mut encode_samples = Vec::with_capacity(iters);
         let mut encoded = Vec::new();
         let mut enc_info = None;
@@ -1954,7 +2069,7 @@ mod atlas_cli {
                 enc_info = Some(info);
             }
         }
-        let encode_ms = median_ms(&mut encode_samples);
+        let total_encode_ms = median_ms(&mut encode_samples);
         let info = enc_info.unwrap();
 
         // Measure native decode.
@@ -1988,6 +2103,45 @@ mod atlas_cli {
             return Err(err("Native vs ruzstd decode parity mismatch"));
         }
 
+        // Measure CPU GPU-splat packing (`DecodedAtlasPlanes::pack_gpu_splats_flat`).
+        let decoded_planes = decode_atlas_planes(&encoded)?;
+        let mut gpu_pack_samples = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t = Instant::now();
+            let packed = decoded_planes.pack_gpu_splats_flat();
+            std::hint::black_box(packed.len());
+            gpu_pack_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let gpu_pack_ms = median_ms(&mut gpu_pack_samples);
+
+        // Measure pure-Rust `#![no_std]` rANS plane-codec comparison on identical asset/options.
+        let rans_opts = AtlasOptions {
+            plane_codec: PlaneCodec::Rans,
+            ..opts
+        };
+        let mut rans_enc_samples = Vec::with_capacity(iters);
+        let mut rans_encoded = Vec::new();
+        for run in 0..iters {
+            let t = Instant::now();
+            let (bytes, _) = encode_atlas_no_zstd(&cloud, &rans_opts)?;
+            rans_enc_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+            if run == 0 {
+                rans_encoded = bytes;
+            }
+        }
+        let rans_encode_ms = median_ms(&mut rans_enc_samples);
+        let mut rans_dec_samples = Vec::with_capacity(iters);
+        for _ in 0..iters {
+            let t = Instant::now();
+            let dec = decode_atlas_no_zstd(&rans_encoded)?;
+            if dec.splat_count() != kept_len {
+                return Err(err("rANS decoded splat count mismatch"));
+            }
+            rans_dec_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let rans_decode_ms = median_ms(&mut rans_dec_samples);
+        let rans_ratio_ply = (raw_ply_bytes as f64) / (rans_encoded.len().max(1) as f64);
+
         // Quantization bounds on the full asset + 4-landmark asymmetric orientation check.
         let extent = decoded_native.header.extent_xyz_m();
         let max_extent = extent[0].max(extent[1]).max(extent[2]);
@@ -2020,7 +2174,7 @@ mod atlas_cli {
             opts.include_sh1
         );
         println!(
-            "  raw_ply_bytes          {} ({:.3} MB)  [active SH{}: {} B ({:.3} MB)]",
+            "  raw_bytes              {} ({:.3} MB PLY)  [active SH{}: {} B ({:.3} MB)]",
             raw_ply_bytes,
             (raw_ply_bytes as f64) / 1e6,
             if opts.include_sh1 { 1 } else { 0 },
@@ -2036,8 +2190,20 @@ mod atlas_cli {
             if opts.include_sh1 { 1 } else { 0 }
         );
         println!(
-            "  timing (median/{iters})      map_prep {:.2} ms | encode {:.2} ms | decode_native {:.2} ms | decode_ruzstd {:.2} ms",
-            map_prep_ms, encode_ms, native_decode_ms, ruzstd_decode_ms
+            "  stages (median/{iters})      prune_ms {:.2} | sort_ms {:.2} | map_prep_ms {:.2} | pack_predict_compress_ms {:.2} | total_encode_ms {:.2}",
+            prune_ms, sort_ms, map_prep_ms, pack_predict_compress_ms, total_encode_ms
+        );
+        println!(
+            "  decode (median/{iters})      decode_native_ms {:.2} | decode_ruzstd_ms {:.2} | gpu_pack_ms {:.2}",
+            native_decode_ms, ruzstd_decode_ms, gpu_pack_ms
+        );
+        println!(
+            "  rans_codec             {} B ({:.3} MB, {:.2}x vs PLY) | encode_ms {:.2} | decode_no_zstd_ms {:.2}",
+            rans_encoded.len(),
+            (rans_encoded.len() as f64) / 1e6,
+            rans_ratio_ply,
+            rans_encode_ms,
+            rans_decode_ms
         );
         println!(
             "  silhouette_retention   {:.2}% ({}/{}) vs global_top_k {:.2}% ({}/{})",

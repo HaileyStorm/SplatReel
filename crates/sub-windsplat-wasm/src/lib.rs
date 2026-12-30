@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use sub_windsplat_core::atlas::{
-    decode_atlas_planes_ruzstd, decode_atlas_ruzstd, inspect_atlas, AtlasHeader, DecodedAtlasPlanes,
+    decode_atlas_planes_ruzstd, inspect_atlas, AtlasHeader, DecodedAtlasPlanes,
 };
 use sub_windsplat_core::{Decoder, Error, RuzstdDecoder};
 use wasm_bindgen::prelude::*;
@@ -175,7 +175,8 @@ impl AtlasDecoder {
     }
 
     fn decode_packed_splats_inner(&self) -> Result<Vec<u32>, Error> {
-        Ok(self.decode_planes_inner()?.pack_gpu_splats_flat())
+        let planes = self.decode_planes_inner()?;
+        Ok(pack_planes_to_flat_u32(&planes))
     }
 
     fn decode_gpu_plane_words_inner(&self) -> Result<Vec<u32>, Error> {
@@ -183,23 +184,101 @@ impl AtlasDecoder {
     }
 
     fn decode_positions_inner(&self) -> Result<Vec<f32>, Error> {
-        let decoded = decode_atlas_ruzstd(&self.bytes)?;
-        let mut out = Vec::with_capacity(decoded.splats.len() * 3);
-        for s in &decoded.splats {
-            out.extend_from_slice(&s.pos);
-        }
-        Ok(out)
+        Ok(self.decode_planes_inner()?.unpack_positions_f32())
     }
 
     fn decode_attributes_inner(&self) -> Result<Vec<f32>, Error> {
-        let decoded = decode_atlas_ruzstd(&self.bytes)?;
-        Ok(decoded.to_flat_f32())
+        Ok(self.decode_planes_inner()?.unpack_attributes_f32())
     }
 
     fn verify_inner(&self) -> Result<(), Error> {
         let _ = self.decode_planes_inner()?;
         Ok(())
     }
+}
+
+/// Pack decoded quantized planes directly into a flat `4 * splat_count` `Vec<u32>`
+/// (bit-identical to `DecodedAtlasPlanes::pack_gpu_splats_flat()` and `atlas_unpack.wgsl`)
+/// without allocating an intermediate `Vec<GpuPackedSplat>`.
+fn pack_planes_to_flat_u32(planes: &DecodedAtlasPlanes) -> Vec<u32> {
+    let n = planes.header.splat_count as usize;
+    let pos_bits = u32::from(planes.header.pos_bits);
+    let is_pos16 = pos_bits == 16;
+    let qmax = (1u32 << pos_bits) - 1;
+    let half = qmax >> 1;
+    let compact_rot = planes.header.compact_rot();
+    let rot3 = planes.rot_3.as_deref();
+
+    let px_hi = &planes.pos_x_hi[..n];
+    let px_lo = &planes.pos_x_lo[..n];
+    let py_hi = &planes.pos_y_hi[..n];
+    let py_lo = &planes.pos_y_lo[..n];
+    let pz_hi = &planes.pos_z_hi[..n];
+    let pz_lo = &planes.pos_z_lo[..n];
+    let sx_p = &planes.scale_x[..n];
+    let sy_p = &planes.scale_y[..n];
+    let sz_p = &planes.scale_z[..n];
+    let r0_p = &planes.rot_0[..n];
+    let r1_p = &planes.rot_1[..n];
+    let r2_p = &planes.rot_2[..n];
+    let op_p = &planes.opacity[..n];
+    let dc_r_p = &planes.sh_dc_r[..n];
+    let dc_g_p = &planes.sh_dc_g[..n];
+    let dc_b_p = &planes.sh_dc_b[..n];
+
+    let mut out = Vec::with_capacity(n * 4);
+    for i in 0..n {
+        let px_raw = (u32::from(px_hi[i]) << 8) | u32::from(px_lo[i]);
+        let py_raw = (u32::from(py_hi[i]) << 8) | u32::from(py_lo[i]);
+        let pz_raw = (u32::from(pz_hi[i]) << 8) | u32::from(pz_lo[i]);
+
+        let (px16, py16, pz16) = if is_pos16 {
+            (px_raw, py_raw, pz_raw)
+        } else {
+            (
+                (px_raw * 65535 + half) / qmax,
+                (py_raw * 65535 + half) / qmax,
+                (pz_raw * 65535 + half) / qmax,
+            )
+        };
+
+        let sx = u32::from(sx_p[i]);
+        let sy = u32::from(sy_p[i]);
+        let sz = u32::from(sz_p[i]);
+
+        let r0 = u32::from(r0_p[i]);
+        let r1 = u32::from(r1_p[i]);
+        let r2 = u32::from(r2_p[i]);
+
+        let (k, c0, c1, c2) = if compact_rot {
+            let k = (r0 & 1) | ((r1 & 1) << 1);
+            (k, r0 >> 1, r1 >> 1, r2 & 0x7f)
+        } else {
+            let r3 = u32::from(rot3.map_or(0, |p| p[i]));
+            let k = r3 & 3;
+            let u0 = (r0 << 2) | ((r3 >> 2) & 3);
+            let u1 = (r1 << 2) | ((r3 >> 4) & 3);
+            let u2 = (r2 << 2) | ((r3 >> 6) & 3);
+            (
+                k,
+                (u0 * 127 + 511) / 1023,
+                (u1 * 127 + 511) / 1023,
+                (u2 * 127 + 511) / 1023,
+            )
+        };
+        let rot24 = k | (c0 << 2) | (c1 << 9) | (c2 << 16);
+
+        let dc_r = u32::from(dc_r_p[i]);
+        let dc_g = u32::from(dc_g_p[i]);
+        let dc_b = u32::from(dc_b_p[i]);
+        let op = u32::from(op_p[i]);
+
+        out.push(px16 | (py16 << 16));
+        out.push(pz16 | (sx << 16) | (sy << 24));
+        out.push(sz | (rot24 << 8));
+        out.push(dc_r | (dc_g << 8) | (dc_b << 16) | (op << 24));
+    }
+    out
 }
 
 #[wasm_bindgen]
@@ -465,13 +544,14 @@ mod tests {
 
         let splats = generate_synthetic_canopy_asset(256, 42, false);
 
-        for (codec, compact_rot, expected_flag) in [
-            (PlaneCodec::Zstd, false, FLAG_ZSTD_PLANES),
-            (PlaneCodec::Rans, true, FLAG_RANS_PLANES | FLAG_COMPACT_ROT_8BIT),
+        for (codec, compact_rot, pos_bits, expected_flag) in [
+            (PlaneCodec::Zstd, false, 16u8, FLAG_ZSTD_PLANES),
+            (PlaneCodec::Rans, true, 14u8, FLAG_RANS_PLANES | FLAG_COMPACT_ROT_8BIT),
         ] {
             let opts = AtlasOptions {
                 plane_codec: codec,
                 compact_rot,
+                pos_bits,
                 retention_ratio: 1.0,
                 ..AtlasOptions::default()
             };
@@ -485,7 +565,7 @@ mod tests {
             assert_eq!(dec.atlas_height(), info.header.atlas_height);
             assert_eq!(dec.format_version(), 1);
             assert_eq!(dec.flags(), expected_flag);
-            assert_eq!(dec.pos_bits(), 16);
+            assert_eq!(dec.pos_bits(), pos_bits);
             assert!(!dec.has_sh1());
             assert_eq!(dec.compact_rot(), compact_rot);
 

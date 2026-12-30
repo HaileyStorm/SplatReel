@@ -9,10 +9,18 @@ use std::mem::size_of;
 use std::num::NonZeroU64;
 
 use bytemuck::{Pod, Zeroable};
-use sub_windsplat_core::atlas::{AtlasHeader, DecodedAtlasPlanes, GpuPackedSplat};
+use sub_windsplat_core::atlas::{
+    AtlasHeader, DecodedAtlasPlanes, GpuPackedSplat, GPU_PLANE_OPACITY, GPU_PLANE_POS_X_HI,
+    GPU_PLANE_POS_X_LO, GPU_PLANE_POS_Y_HI, GPU_PLANE_POS_Y_LO, GPU_PLANE_POS_Z_HI,
+    GPU_PLANE_POS_Z_LO, GPU_PLANE_ROT_0, GPU_PLANE_ROT_1, GPU_PLANE_ROT_2, GPU_PLANE_ROT_3,
+    GPU_PLANE_SCALE_X, GPU_PLANE_SCALE_Y, GPU_PLANE_SCALE_Z, GPU_PLANE_SH_DC_B, GPU_PLANE_SH_DC_G,
+    GPU_PLANE_SH_DC_R,
+};
 use sub_windsplat_core::MAX_RECORDS;
 
-use crate::{checked_buf_bytes, clamp_capacity, create_storage_buf, next_clamped_capacity, WgpuError};
+use crate::{
+    checked_buf_bytes, clamp_capacity, create_storage_buf, next_clamped_capacity, WgpuError,
+};
 
 /// WGSL compute shader source for unpacking `WSA1` quantized attribute planes into `array<vec4<u32>>`.
 pub const ATLAS_UNPACK_WGSL: &str = include_str!("shaders/atlas_unpack.wgsl");
@@ -39,9 +47,11 @@ const _: () = {
     assert!(size_of::<GpuPackedSplat>() == 16);
 };
 
+/// Compute a 2D compute dispatch grid covering `word_count` packed `u32` words
+/// (each invocation unpacks up to 4 splats) within WebGPU's `65535` per-dimension limit.
 #[inline]
-fn compute_dispatch_grid(splat_count: u32) -> (u32, u32, u32) {
-    let total_wg = splat_count.div_ceil(ATLAS_WG_SIZE).max(1);
+fn compute_dispatch_grid(word_count: u32) -> (u32, u32, u32) {
+    let total_wg = word_count.div_ceil(ATLAS_WG_SIZE).max(1);
     let wg_x = total_wg.min(MAX_WG_PER_DIM);
     let wg_y = total_wg.div_ceil(wg_x);
     let row_stride = wg_x.saturating_mul(ATLAS_WG_SIZE);
@@ -109,10 +119,55 @@ fn validate_decoded_planes(planes: &DecodedAtlasPlanes) -> Result<(), WgpuError>
     Ok(())
 }
 
+/// Pack decoded byte planes directly into a reusable `Vec<u32>` scratch buffer without
+/// per-call heap reallocation when capacity suffices.
+fn pack_planes_into_words(planes: &DecodedAtlasPlanes, out: &mut Vec<u32>) {
+    let n = planes.header.splat_count as usize;
+    let stride = planes.gpu_plane_stride_words() as usize;
+    let total_words = planes.gpu_plane_count() * stride;
+    out.resize(total_words, 0);
+
+    let mut pack_one = |plane_idx: usize, src: &[u8]| {
+        let dst = &mut out[plane_idx * stride..(plane_idx + 1) * stride];
+        let src = &src[..n];
+        let chunks = src.chunks_exact(4);
+        let rem = chunks.remainder();
+        for (slot, c) in dst.iter_mut().zip(chunks) {
+            *slot = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        }
+        if !rem.is_empty() {
+            let mut tail = [0u8; 4];
+            tail[..rem.len()].copy_from_slice(rem);
+            dst[n / 4] = u32::from_le_bytes(tail);
+        }
+    };
+
+    pack_one(GPU_PLANE_POS_X_HI, &planes.pos_x_hi);
+    pack_one(GPU_PLANE_POS_X_LO, &planes.pos_x_lo);
+    pack_one(GPU_PLANE_POS_Y_HI, &planes.pos_y_hi);
+    pack_one(GPU_PLANE_POS_Y_LO, &planes.pos_y_lo);
+    pack_one(GPU_PLANE_POS_Z_HI, &planes.pos_z_hi);
+    pack_one(GPU_PLANE_POS_Z_LO, &planes.pos_z_lo);
+    pack_one(GPU_PLANE_SCALE_X, &planes.scale_x);
+    pack_one(GPU_PLANE_SCALE_Y, &planes.scale_y);
+    pack_one(GPU_PLANE_SCALE_Z, &planes.scale_z);
+    pack_one(GPU_PLANE_ROT_0, &planes.rot_0);
+    pack_one(GPU_PLANE_ROT_1, &planes.rot_1);
+    pack_one(GPU_PLANE_ROT_2, &planes.rot_2);
+    pack_one(GPU_PLANE_OPACITY, &planes.opacity);
+    pack_one(GPU_PLANE_SH_DC_R, &planes.sh_dc_r);
+    pack_one(GPU_PLANE_SH_DC_G, &planes.sh_dc_g);
+    pack_one(GPU_PLANE_SH_DC_B, &planes.sh_dc_b);
+    if let Some(ref rot3) = planes.rot_3 {
+        pack_one(GPU_PLANE_ROT_3, rot3);
+    }
+}
+
 /// Reusable `wgpu` GPU compute unpacker for AtlasLC (`WSA1`) 2D attribute atlases.
 ///
-/// Pre-compiles `atlas_unpack.wgsl` once in [`Self::new`] and reuses GPU storage buffers
-/// across unpack calls with zero per-call shader compilation.
+/// Pre-compiles `atlas_unpack.wgsl` once in [`Self::new`] and reuses GPU storage buffers,
+/// bind groups, and host packing scratch across calls with zero reallocations or bind-group
+/// rebuilds while `splat_count <= capacity`.
 pub struct AtlasReconstructor {
     device: wgpu::Device,
     bgl: wgpu::BindGroupLayout,
@@ -123,6 +178,8 @@ pub struct AtlasReconstructor {
     output_buf: wgpu::Buffer,
     output_cap_splats: usize,
     bg: wgpu::BindGroup,
+    buffer_generation: u64,
+    plane_scratch: Vec<u32>,
     #[cfg(not(target_arch = "wasm32"))]
     readback_buf: Option<wgpu::Buffer>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -232,6 +289,8 @@ impl AtlasReconstructor {
             output_buf,
             output_cap_splats,
             bg,
+            buffer_generation: 0,
+            plane_scratch: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             readback_buf: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -279,19 +338,6 @@ impl AtlasReconstructor {
 
     fn ensure_capacity(&mut self, device: &wgpu::Device, splat_count: usize, plane_words: usize) {
         let mut rebuilt = false;
-        if plane_words > self.planes_cap_words {
-            let new_cap = plane_words
-                .checked_next_power_of_two()
-                .unwrap_or(plane_words);
-            self.planes_buf = create_storage_buf(
-                device,
-                "subwsp-atlas-planes",
-                checked_buf_bytes(new_cap, size_of::<u32>()),
-                wgpu::BufferUsages::COPY_DST,
-            );
-            self.planes_cap_words = new_cap;
-            rebuilt = true;
-        }
         if splat_count > self.output_cap_splats {
             let new_cap = next_clamped_capacity(splat_count);
             self.output_buf = create_storage_buf(
@@ -303,6 +349,23 @@ impl AtlasReconstructor {
             self.output_cap_splats = new_cap;
             rebuilt = true;
         }
+        // Size `planes_buf` alongside `output_cap_splats` so switching between 16-plane
+        // compact-rot and 17-plane full-rot at `<= output_cap_splats` never forces a second
+        // reallocation or bind-group rebuild.
+        let required_plane_words = plane_words.max(17usize.saturating_mul(self.output_cap_splats.div_ceil(4)));
+        if plane_words > self.planes_cap_words {
+            let new_cap = required_plane_words
+                .checked_next_power_of_two()
+                .unwrap_or(required_plane_words);
+            self.planes_buf = create_storage_buf(
+                device,
+                "subwsp-atlas-planes",
+                checked_buf_bytes(new_cap, size_of::<u32>()),
+                wgpu::BufferUsages::COPY_DST,
+            );
+            self.planes_cap_words = new_cap;
+            rebuilt = true;
+        }
         if rebuilt {
             self.bg = Self::build_bind_group(
                 device,
@@ -311,6 +374,7 @@ impl AtlasReconstructor {
                 &self.planes_buf,
                 &self.output_buf,
             );
+            self.buffer_generation += 1;
         }
     }
 
@@ -339,7 +403,8 @@ impl AtlasReconstructor {
         self.ensure_capacity(device, count as usize, expected_words);
 
         #[cfg(not(target_arch = "wasm32"))]
-        if copy_to_readback && (self.readback_buf.is_none() || count as usize > self.readback_cap_splats)
+        if copy_to_readback
+            && (self.readback_buf.is_none() || count as usize > self.readback_cap_splats)
         {
             let new_cap = next_clamped_capacity(count as usize);
             self.readback_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
@@ -351,7 +416,7 @@ impl AtlasReconstructor {
             self.readback_cap_splats = new_cap;
         }
 
-        let (wg_x, wg_y, row_stride) = compute_dispatch_grid(count);
+        let (wg_x, wg_y, row_stride) = compute_dispatch_grid(stride);
         let params = AtlasUnpackParams {
             splat_count: count,
             plane_stride_words: stride,
@@ -396,6 +461,28 @@ impl AtlasReconstructor {
         Ok(Some(sub))
     }
 
+    fn submit_decoded_planes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        planes: &DecodedAtlasPlanes,
+        #[cfg(not(target_arch = "wasm32"))] copy_to_readback: bool,
+    ) -> Result<Option<wgpu::SubmissionIndex>, WgpuError> {
+        validate_decoded_planes(planes)?;
+        let mut scratch = std::mem::take(&mut self.plane_scratch);
+        pack_planes_into_words(planes, &mut scratch);
+        let res = self.submit_raw_planes(
+            device,
+            queue,
+            &planes.header,
+            &scratch,
+            #[cfg(not(target_arch = "wasm32"))]
+            copy_to_readback,
+        );
+        self.plane_scratch = scratch;
+        res
+    }
+
     /// Unpack decoded `WSA1` quantized attribute planes on the GPU into the zero-copy
     /// GPU-resident storage buffer (`array<vec4<u32>>`, 16 bytes per splat).
     pub fn unpack(
@@ -404,9 +491,14 @@ impl AtlasReconstructor {
         queue: &wgpu::Queue,
         planes: &DecodedAtlasPlanes,
     ) -> Result<&wgpu::Buffer, WgpuError> {
-        validate_decoded_planes(planes)?;
-        let words = planes.to_gpu_plane_words();
-        self.unpack_raw_planes(device, queue, &planes.header, &words)
+        let _ = self.submit_decoded_planes(
+            device,
+            queue,
+            planes,
+            #[cfg(not(target_arch = "wasm32"))]
+            false,
+        )?;
+        Ok(&self.output_buf)
     }
 
     /// Unpack pre-packed contiguous GPU plane words (produced by
@@ -429,25 +521,13 @@ impl AtlasReconstructor {
         Ok(&self.output_buf)
     }
 
-    /// Unpack decoded `WSA1` planes on the GPU and synchronously read back the
-    /// `splat_count * 4` packed `u32` words (`array<vec4<u32>>`) into host memory.
-    ///
-    /// Native-only (`#[cfg(not(target_arch = "wasm32"))]`).
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn unpack_to_u32_vec(
+    fn readback_mapped<T>(
         &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        planes: &DecodedAtlasPlanes,
-    ) -> Result<Vec<u32>, WgpuError> {
-        validate_decoded_planes(planes)?;
-        let words = planes.to_gpu_plane_words();
-        let sub = self.submit_raw_planes(device, queue, &planes.header, &words, true)?;
-        let count = planes.header.splat_count as usize;
-        if count == 0 {
-            return Ok(Vec::new());
-        }
-
+        count: usize,
+        sub: Option<wgpu::SubmissionIndex>,
+        map_words: impl FnOnce(&[u32]) -> T,
+    ) -> Result<T, WgpuError> {
         let byte_len = checked_buf_bytes(count, size_of::<GpuPackedSplat>());
         let readback = self.readback_buf.take().ok_or(WgpuError::ReadbackFailed(
             "atlas readback staging buffer missing",
@@ -492,7 +572,7 @@ impl AtlasReconstructor {
                     let _unmap_guard = UnmapGuard { buf: &readback };
                     let data = slice.get_mapped_range();
                     let u32_words: &[u32] = bytemuck::cast_slice(&data);
-                    let out = u32_words[..count * 4].to_vec();
+                    let out = map_words(&u32_words[..count * 4]);
                     drop(data);
                     out
                 };
@@ -512,8 +592,27 @@ impl AtlasReconstructor {
         }
     }
 
+    /// Unpack decoded `WSA1` planes on the GPU and synchronously read back the
+    /// `splat_count * 4` packed `u32` words (`array<vec4<u32>>`) into host memory.
+    ///
+    /// Native-only (`#[cfg(not(target_arch = "wasm32"))]`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn unpack_to_u32_vec(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        planes: &DecodedAtlasPlanes,
+    ) -> Result<Vec<u32>, WgpuError> {
+        let sub = self.submit_decoded_planes(device, queue, planes, true)?;
+        let count = planes.header.splat_count as usize;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        self.readback_mapped(count, sub, |words| words.to_vec())
+    }
+
     /// Unpack decoded `WSA1` planes on the GPU and synchronously read back
-    /// `splat_count` [`GpuPackedSplat`] records into host memory.
+    /// `splat_count` [`GpuPackedSplat`] records directly from mapped staging memory.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn unpack_to_vec(
         &mut self,
@@ -521,14 +620,20 @@ impl AtlasReconstructor {
         queue: &wgpu::Queue,
         planes: &DecodedAtlasPlanes,
     ) -> Result<Vec<GpuPackedSplat>, WgpuError> {
-        let flat = self.unpack_to_u32_vec(device, queue, planes)?;
-        let mut out = Vec::with_capacity(flat.len() / 4);
-        for chunk in flat.chunks_exact(4) {
-            out.push(GpuPackedSplat {
-                words: [chunk[0], chunk[1], chunk[2], chunk[3]],
-            });
+        let sub = self.submit_decoded_planes(device, queue, planes, true)?;
+        let count = planes.header.splat_count as usize;
+        if count == 0 {
+            return Ok(Vec::new());
         }
-        Ok(out)
+        self.readback_mapped(count, sub, |words| {
+            let mut out = Vec::with_capacity(count);
+            for c in words.chunks_exact(4) {
+                out.push(GpuPackedSplat {
+                    words: [c[0], c[1], c[2], c[3]],
+                });
+            }
+            out
+        })
     }
 
     /// GPU-resident packed output buffer (`array<vec4<u32>>`, 16 bytes per splat).
@@ -541,6 +646,19 @@ impl AtlasReconstructor {
     #[inline]
     pub fn last_count(&self) -> u32 {
         self.last_count
+    }
+
+    /// Current allocated output splat capacity before GPU buffer growth is required.
+    #[inline]
+    pub fn capacity_splats(&self) -> usize {
+        self.output_cap_splats
+    }
+
+    /// Monotonic counter incremented only when GPU storage buffers grow and the bind group
+    /// is rebuilt (`0` after construction; stays constant across repeated calls at `<= capacity`).
+    #[inline]
+    pub fn buffer_generation(&self) -> u64 {
+        self.buffer_generation
     }
 }
 
@@ -571,12 +689,34 @@ mod tests {
 
     #[test]
     fn dispatch_grid_covers_small_and_large_counts_within_webgpu_limits() {
-        for count in [1u32, 255, 256, 257, 100_000, 16_776_960, 16_776_961, 20_000_000] {
-            let (wg_x, wg_y, row_stride) = compute_dispatch_grid(count);
+        for count in [
+            1u32,
+            2,
+            3,
+            4,
+            5,
+            255,
+            256,
+            257,
+            100_000,
+            16_776_960,
+            67_107_840,
+            67_107_841,
+            80_000_000,
+        ] {
+            let word_count = count.div_ceil(4);
+            let (wg_x, wg_y, row_stride) = compute_dispatch_grid(word_count);
             assert!((1..=MAX_WG_PER_DIM).contains(&wg_x));
             assert!((1..=MAX_WG_PER_DIM).contains(&wg_y));
             assert_eq!(row_stride, wg_x * ATLAS_WG_SIZE);
-            assert!(u64::from(wg_x) * u64::from(wg_y) * u64::from(ATLAS_WG_SIZE) >= u64::from(count));
+            assert!(
+                u64::from(wg_x) * u64::from(wg_y) * u64::from(ATLAS_WG_SIZE)
+                    >= u64::from(word_count)
+            );
+            assert!(
+                u64::from(wg_x) * u64::from(wg_y) * u64::from(ATLAS_WG_SIZE) * 4
+                    >= u64::from(count)
+            );
         }
     }
 

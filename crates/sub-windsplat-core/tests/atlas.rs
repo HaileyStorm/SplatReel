@@ -1,11 +1,12 @@
 use sub_windsplat_core::atlas::{
     crc32c, decode_atlas, decode_atlas_no_zstd, decode_atlas_planes, decode_atlas_planes_no_zstd,
     encode_atlas, encode_atlas_no_zstd, evaluate_boundary_retention,
-    generate_synthetic_canopy_asset, inspect_atlas, prune_global_top_k_opacity,
-    prune_local_competition, quaternion_dot_abs, quaternion_to_rotation_matrix, read_atlas_header,
-    rotation_matrix_det, spherical_sort_2d, AtlasOptions, AtlasPredictor, Gaussian3D, PlaneCodec,
-    ATLAS_HEADER_SIZE, FLAG_COMPACT_ROT_8BIT, FLAG_HAS_SH1, FLAG_RANS_PLANES, FLAG_ZSTD_PLANES,
-    MAX_ATLAS_DIM, RAW_3DGS_PLY_BYTES_PER_SPLAT,
+    generate_synthetic_canopy_asset, inspect_atlas, pack_ordered_atlas,
+    pack_ordered_atlas_no_zstd, prune_global_top_k_opacity, prune_local_competition,
+    quaternion_dot_abs, quaternion_to_rotation_matrix, read_atlas_header, rotation_matrix_det,
+    spherical_sort_2d, AtlasOptions, AtlasPredictor, Gaussian3D, PlaneCodec, ATLAS_HEADER_SIZE,
+    FLAG_COMPACT_ROT_8BIT, FLAG_HAS_SH1, FLAG_RANS_PLANES, FLAG_ZSTD_PLANES, MAX_ATLAS_DIM,
+    RAW_3DGS_PLY_BYTES_PER_SPLAT,
 };
 use sub_windsplat_core::MAX_RECORDS;
 
@@ -274,6 +275,13 @@ fn zstd_ruzstd_rans_and_predictors_roundtrip() {
             let native_planes = decode_atlas_planes(&blob).unwrap();
             let native_dec = decode_atlas(&blob).unwrap();
             assert_eq!(native_dec.splats, native_planes.unpack_to_gaussians());
+            assert_eq!(native_dec.to_flat_f32(), native_planes.unpack_attributes_f32());
+            let expected_pos: Vec<f32> = native_dec
+                .splats
+                .iter()
+                .flat_map(|s| s.pos)
+                .collect();
+            assert_eq!(expected_pos, native_planes.unpack_positions_f32());
 
             #[cfg(feature = "ruzstd")]
             {
@@ -343,23 +351,35 @@ fn compression_ratio_meets_target_on_synthetic_canopy() {
     let (zstd_blob, zstd_info) = encode_atlas(&cloud, &zstd_opts).unwrap();
     let zstd_ratio = (raw_ply_bytes as f64) / (zstd_blob.len() as f64);
     assert!(
-        zstd_ratio >= 25.0,
-        "expected >=25x Zstd compression ratio vs raw 3DGS PLY, got {:.2}x ({} -> {} B)",
+        zstd_ratio >= 30.0,
+        "expected >=30x Zstd compression ratio vs raw 3DGS PLY, got {:.2}x ({} -> {} B)",
         zstd_ratio,
         raw_ply_bytes,
         zstd_blob.len()
     );
     assert_eq!(zstd_info.kept_splat_count, 10_000);
 
+    // Verify standalone Stage 3 pack_ordered_atlas matches encode_atlas bit-for-bit.
+    let pruned = prune_local_competition(&cloud, &zstd_opts);
+    let kept: Vec<Gaussian3D> = pruned.kept_indices.iter().map(|&i| cloud[i]).collect();
+    let layout = spherical_sort_2d(&kept);
+    let ordered: Vec<Gaussian3D> = layout.order.iter().map(|&i| kept[i]).collect();
+    let (stage3_blob, _) =
+        pack_ordered_atlas(&ordered, layout.width, layout.height, &zstd_opts).unwrap();
+    assert_eq!(stage3_blob, zstd_blob);
+
     let rans_opts = AtlasOptions {
         plane_codec: PlaneCodec::Rans,
         ..zstd_opts
     };
     let (rans_blob, _) = encode_atlas_no_zstd(&cloud, &rans_opts).unwrap();
+    let (stage3_rans, _) =
+        pack_ordered_atlas_no_zstd(&ordered, layout.width, layout.height, &rans_opts).unwrap();
+    assert_eq!(stage3_rans, rans_blob);
     let rans_ratio = (raw_ply_bytes as f64) / (rans_blob.len() as f64);
     assert!(
-        rans_ratio >= 25.0,
-        "expected >=25x rANS compression ratio vs raw 3DGS PLY, got {:.2}x ({} -> {} B)",
+        rans_ratio >= 30.0,
+        "expected >=30x rANS compression ratio vs raw 3DGS PLY, got {:.2}x ({} -> {} B)",
         rans_ratio,
         raw_ply_bytes,
         rans_blob.len()

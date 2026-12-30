@@ -153,14 +153,21 @@ fn gpu_atlas_unpack_bit_exact_parity_and_landmark_orientation() {
     let landmarks = asymmetric_landmarks();
     let mut reconstructor = AtlasReconstructor::new(&device);
 
-    // Exercise multi-workgroup (> 256) and non-multiple-of-4 counts, full 10-bit & compact 8-bit
-    // rotations, 12-bit & 16-bit position precision, and both Zstd & rANS plane codecs.
+    // Exercise multi-workgroup (> 1024 splats = > 256 words) and all tail mod-4 remainders
+    // (0, 1, 2, 3), full 10-bit & compact 8-bit rotations, 12/14/16-bit positions, and
+    // Zstd/rANS/Raw plane codecs.
     let configs = [
+        (1103usize, 16u8, false, PlaneCodec::Zstd),
+        (1024usize, 16u8, true, PlaneCodec::Zstd),
         (777usize, 16u8, false, PlaneCodec::Zstd),
         (515usize, 14u8, true, PlaneCodec::Rans),
+        (4usize, 16u8, false, PlaneCodec::Raw),
         (3usize, 12u8, false, PlaneCodec::Raw),
+        (2usize, 16u8, true, PlaneCodec::Zstd),
         (1usize, 16u8, true, PlaneCodec::Zstd),
     ];
+
+    let mut settled_gen: Option<u64> = None;
 
     for (base_count, pos_bits, compact_rot, plane_codec) in configs {
         let mut splats = if base_count <= 3 {
@@ -205,6 +212,20 @@ fn gpu_atlas_unpack_bit_exact_parity_and_landmark_orientation() {
         // Also verify zero-copy GPU-resident `unpack()` path succeeds without readback.
         let buf = reconstructor.unpack(&device, &queue, &planes).unwrap();
         assert!(buf.size() >= (splats.len() as u64) * 16);
+
+        // After the largest config (1103 splats) allocates capacity, all subsequent unpacks
+        // at <= capacity (including full-rot <-> compact-rot switches) must perform zero
+        // GPU buffer reallocations and zero bind-group rebuilds.
+        if let Some(expected_gen) = settled_gen {
+            assert_eq!(
+                reconstructor.buffer_generation(),
+                expected_gen,
+                "unexpected GPU buffer reallocation / bind-group rebuild for count <= capacity"
+            );
+        } else {
+            assert!(reconstructor.capacity_splats() >= base_count);
+            settled_gen = Some(reconstructor.buffer_generation());
+        }
         splats.clear();
     }
 }

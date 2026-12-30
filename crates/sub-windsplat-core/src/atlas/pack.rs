@@ -1,21 +1,33 @@
-//! Stage 3: Collision-free 2D attribute atlas packing, quantization, 2D spatial prediction,
-//! Zstd/rANS plane compression, and bit-exact GPU `vec4<u32>` splat packing.
+//! Stage 3: Collision-free 2D attribute atlas packing, quantization, adaptive 2D spatial
+//! prediction, Zstd/rANS plane compression (parallelized across planes under `rayon`), and
+//! bit-exact GPU `vec4<u32>` splat packing.
 
 use alloc::vec;
 use alloc::vec::Vec;
 use core::f32::consts::{FRAC_1_SQRT_2, SQRT_2};
 
+#[cfg(feature = "rayon")]
+use rayon::prelude::*;
+
+#[cfg(all(feature = "rayon", feature = "ruzstd"))]
+use crate::codec::RuzstdDecoder;
+#[cfg(all(feature = "rayon", feature = "zstd"))]
+use crate::codec::ZstdCodec;
 use crate::codec::{FrameDecoder, FrameEncoder};
 use crate::error::{check, Error, Result};
 use crate::rans;
 
-use super::math::{round_f32, sqrt_f32};
+use super::math::{fast_inv_sqrt_f32, fast_sqrt_f32, ln_f32};
 use super::wire::{
     parse_atlas_container, AtlasHeader, AtlasPredictor, PlaneCodec, PlaneId, PlaneTableEntry,
     ATLAS_HEADER_SIZE, ATLAS_VERSION, FLAG_COMPACT_ROT_8BIT, FLAG_HAS_SH1, FLAG_RANS_PLANES,
     FLAG_ZSTD_PLANES, PLANE_ENTRY_SIZE,
 };
 use super::{AtlasInfo, AtlasOptions, DecodedAtlas, Gaussian3D};
+
+/// Minimum pixel count before fanning plane codecs across `rayon` threads.
+#[cfg(feature = "rayon")]
+const PARALLEL_PLANE_MIN_PIXELS: usize = 2048;
 
 /// GPU plane index constants for [`DecodedAtlasPlanes::to_gpu_plane_words`] and `atlas_unpack.wgsl`.
 pub const GPU_PLANE_POS_X_HI: usize = 0;
@@ -164,17 +176,16 @@ impl DecodedAtlasPlanes {
 
         let mut pack_one = |plane_idx: usize, src: &[u8]| {
             let dst = &mut out[plane_idx * stride..(plane_idx + 1) * stride];
-            let full = n / 4;
-            for (w, slot) in dst.iter_mut().enumerate().take(full) {
-                let b = w * 4;
-                *slot = u32::from_le_bytes([src[b], src[b + 1], src[b + 2], src[b + 3]]);
+            let src_n = &src[..n];
+            let chunks = src_n.chunks_exact(4);
+            let rem = chunks.remainder();
+            for (slot, chunk) in dst.iter_mut().zip(chunks) {
+                *slot = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             }
-            let rem = n % 4;
-            if rem != 0 {
-                let b = full * 4;
+            if !rem.is_empty() {
                 let mut bytes = [0u8; 4];
-                bytes[..rem].copy_from_slice(&src[b..b + rem]);
-                dst[full] = u32::from_le_bytes(bytes);
+                bytes[..rem.len()].copy_from_slice(rem);
+                dst[n / 4] = u32::from_le_bytes(bytes);
             }
         };
 
@@ -206,69 +217,125 @@ impl DecodedAtlasPlanes {
         let n = self.header.splat_count as usize;
         let pos_bits = u32::from(self.header.pos_bits);
         let qmax = (1u32 << pos_bits) - 1;
-        let compact_rot = self.header.compact_rot();
-        let rot3 = self.rot_3.as_deref();
+        let half = qmax >> 1;
+        let px_hi = &self.pos_x_hi[..n];
+        let px_lo = &self.pos_x_lo[..n];
+        let py_hi = &self.pos_y_hi[..n];
+        let py_lo = &self.pos_y_lo[..n];
+        let pz_hi = &self.pos_z_hi[..n];
+        let pz_lo = &self.pos_z_lo[..n];
+        let sx = &self.scale_x[..n];
+        let sy = &self.scale_y[..n];
+        let sz = &self.scale_z[..n];
+        let r0 = &self.rot_0[..n];
+        let r1 = &self.rot_1[..n];
+        let r2 = &self.rot_2[..n];
+        let op = &self.opacity[..n];
+        let dc_r = &self.sh_dc_r[..n];
+        let dc_g = &self.sh_dc_g[..n];
+        let dc_b = &self.sh_dc_b[..n];
+
         let mut out = Vec::with_capacity(n);
-
-        for i in 0..n {
-            let px_raw = (u32::from(self.pos_x_hi[i]) << 8) | u32::from(self.pos_x_lo[i]);
-            let py_raw = (u32::from(self.pos_y_hi[i]) << 8) | u32::from(self.pos_y_lo[i]);
-            let pz_raw = (u32::from(self.pos_z_hi[i]) << 8) | u32::from(self.pos_z_lo[i]);
-
-            let (px16, py16, pz16) = if pos_bits == 16 {
-                (px_raw, py_raw, pz_raw)
+        if self.header.compact_rot() {
+            if pos_bits == 16 {
+                for i in 0..n {
+                    let px16 = (u32::from(px_hi[i]) << 8) | u32::from(px_lo[i]);
+                    let py16 = (u32::from(py_hi[i]) << 8) | u32::from(py_lo[i]);
+                    let pz16 = (u32::from(pz_hi[i]) << 8) | u32::from(pz_lo[i]);
+                    let b0 = u32::from(r0[i]);
+                    let b1 = u32::from(r1[i]);
+                    let b2 = u32::from(r2[i]);
+                    let rot24 = (b0 & 1)
+                        | ((b1 & 1) << 1)
+                        | ((b0 >> 1) << 2)
+                        | ((b1 >> 1) << 9)
+                        | ((b2 & 0x7f) << 16);
+                    out.push(GpuPackedSplat {
+                        words: [
+                            px16 | (py16 << 16),
+                            pz16 | (u32::from(sx[i]) << 16) | (u32::from(sy[i]) << 24),
+                            u32::from(sz[i]) | (rot24 << 8),
+                            u32::from(dc_r[i])
+                                | (u32::from(dc_g[i]) << 8)
+                                | (u32::from(dc_b[i]) << 16)
+                                | (u32::from(op[i]) << 24),
+                        ],
+                    });
+                }
             } else {
-                let half = qmax >> 1;
-                (
-                    (px_raw * 65535 + half) / qmax,
-                    (py_raw * 65535 + half) / qmax,
-                    (pz_raw * 65535 + half) / qmax,
-                )
-            };
-
-            let sx = u32::from(self.scale_x[i]);
-            let sy = u32::from(self.scale_y[i]);
-            let sz = u32::from(self.scale_z[i]);
-
-            let r0 = u32::from(self.rot_0[i]);
-            let r1 = u32::from(self.rot_1[i]);
-            let r2 = u32::from(self.rot_2[i]);
-
-            let (k, c0, c1, c2) = if compact_rot {
-                let k = (r0 & 1) | ((r1 & 1) << 1);
-                (k, r0 >> 1, r1 >> 1, r2 & 0x7f)
-            } else {
-                let r3 = u32::from(rot3.map_or(0, |p| p[i]));
-                let k = r3 & 3;
-                let u0 = (r0 << 2) | ((r3 >> 2) & 3);
-                let u1 = (r1 << 2) | ((r3 >> 4) & 3);
-                let u2 = (r2 << 2) | ((r3 >> 6) & 3);
-                (
-                    k,
-                    (u0 * 127 + 511) / 1023,
-                    (u1 * 127 + 511) / 1023,
-                    (u2 * 127 + 511) / 1023,
-                )
-            };
-            let rot24 = k | (c0 << 2) | (c1 << 9) | (c2 << 16);
-
-            let dc_r = u32::from(self.sh_dc_r[i]);
-            let dc_g = u32::from(self.sh_dc_g[i]);
-            let dc_b = u32::from(self.sh_dc_b[i]);
-            let op = u32::from(self.opacity[i]);
-
-            let w0 = px16 | (py16 << 16);
-            let w1 = pz16 | (sx << 16) | (sy << 24);
-            let w2 = sz | (rot24 << 8);
-            let w3 = dc_r | (dc_g << 8) | (dc_b << 16) | (op << 24);
-            out.push(GpuPackedSplat {
-                words: [w0, w1, w2, w3],
-            });
+                for i in 0..n {
+                    let px16 = (((u32::from(px_hi[i]) << 8) | u32::from(px_lo[i])) * 65535 + half)
+                        / qmax;
+                    let py16 = (((u32::from(py_hi[i]) << 8) | u32::from(py_lo[i])) * 65535 + half)
+                        / qmax;
+                    let pz16 = (((u32::from(pz_hi[i]) << 8) | u32::from(pz_lo[i])) * 65535 + half)
+                        / qmax;
+                    let b0 = u32::from(r0[i]);
+                    let b1 = u32::from(r1[i]);
+                    let b2 = u32::from(r2[i]);
+                    let rot24 = (b0 & 1)
+                        | ((b1 & 1) << 1)
+                        | ((b0 >> 1) << 2)
+                        | ((b1 >> 1) << 9)
+                        | ((b2 & 0x7f) << 16);
+                    out.push(GpuPackedSplat {
+                        words: [
+                            px16 | (py16 << 16),
+                            pz16 | (u32::from(sx[i]) << 16) | (u32::from(sy[i]) << 24),
+                            u32::from(sz[i]) | (rot24 << 8),
+                            u32::from(dc_r[i])
+                                | (u32::from(dc_g[i]) << 8)
+                                | (u32::from(dc_b[i]) << 16)
+                                | (u32::from(op[i]) << 24),
+                        ],
+                    });
+                }
+            }
+        } else {
+            let r3 = self.rot_3.as_deref().map(|p| &p[..n]);
+            for i in 0..n {
+                let px_raw = (u32::from(px_hi[i]) << 8) | u32::from(px_lo[i]);
+                let py_raw = (u32::from(py_hi[i]) << 8) | u32::from(py_lo[i]);
+                let pz_raw = (u32::from(pz_hi[i]) << 8) | u32::from(pz_lo[i]);
+                let (px16, py16, pz16) = if pos_bits == 16 {
+                    (px_raw, py_raw, pz_raw)
+                } else {
+                    (
+                        (px_raw * 65535 + half) / qmax,
+                        (py_raw * 65535 + half) / qmax,
+                        (pz_raw * 65535 + half) / qmax,
+                    )
+                };
+                let b0 = u32::from(r0[i]);
+                let b1 = u32::from(r1[i]);
+                let b2 = u32::from(r2[i]);
+                let b3 = u32::from(r3.map_or(0, |p| p[i]));
+                let k = b3 & 3;
+                let u0 = (b0 << 2) | ((b3 >> 2) & 3);
+                let u1 = (b1 << 2) | ((b3 >> 4) & 3);
+                let u2 = (b2 << 2) | ((b3 >> 6) & 3);
+                let c0 = (u0 * 127 + 511) / 1023;
+                let c1 = (u1 * 127 + 511) / 1023;
+                let c2 = (u2 * 127 + 511) / 1023;
+                let rot24 = k | (c0 << 2) | (c1 << 9) | (c2 << 16);
+                out.push(GpuPackedSplat {
+                    words: [
+                        px16 | (py16 << 16),
+                        pz16 | (u32::from(sx[i]) << 16) | (u32::from(sy[i]) << 24),
+                        u32::from(sz[i]) | (rot24 << 8),
+                        u32::from(dc_r[i])
+                            | (u32::from(dc_g[i]) << 8)
+                            | (u32::from(dc_b[i]) << 16)
+                            | (u32::from(op[i]) << 24),
+                    ],
+                });
+            }
         }
         out
     }
 
-    /// Flat `4 * splat_count` `u32` words matching [`Self::pack_gpu_splats`].
+    /// Flat `4 * splat_count` `u32` words matching [`Self::pack_gpu_splats`] directly (zero
+    /// intermediate `Vec<GpuPackedSplat>`).
     pub fn pack_gpu_splats_flat(&self) -> Vec<u32> {
         let packed = self.pack_gpu_splats();
         let mut flat = Vec::with_capacity(packed.len() * 4);
@@ -278,59 +345,189 @@ impl DecodedAtlasPlanes {
         flat
     }
 
+    /// Dequantize positions directly into a flat `3 * splat_count` `Vec<f32>` (`[x, y, z, ...]`)
+    /// without allocating an intermediate `Vec<Gaussian3D>`.
+    pub fn unpack_positions_f32(&self) -> Vec<f32> {
+        let n = self.header.splat_count as usize;
+        let h = &self.header;
+        let inv_q = 1.0 / (((1u32 << h.pos_bits) - 1) as f32);
+        let sx = (h.pos_max_m[0] - h.pos_min_m[0]) * inv_q;
+        let sy = (h.pos_max_m[1] - h.pos_min_m[1]) * inv_q;
+        let sz = (h.pos_max_m[2] - h.pos_min_m[2]) * inv_q;
+        let ox = h.pos_min_m[0];
+        let oy = h.pos_min_m[1];
+        let oz = h.pos_min_m[2];
+
+        let px_hi = &self.pos_x_hi[..n];
+        let px_lo = &self.pos_x_lo[..n];
+        let py_hi = &self.pos_y_hi[..n];
+        let py_lo = &self.pos_y_lo[..n];
+        let pz_hi = &self.pos_z_hi[..n];
+        let pz_lo = &self.pos_z_lo[..n];
+
+        let mut out = Vec::with_capacity(n * 3);
+        for i in 0..n {
+            let qx = f32::from((u16::from(px_hi[i]) << 8) | u16::from(px_lo[i]));
+            let qy = f32::from((u16::from(py_hi[i]) << 8) | u16::from(py_lo[i]));
+            let qz = f32::from((u16::from(pz_hi[i]) << 8) | u16::from(pz_lo[i]));
+            out.push(ox + qx * sx);
+            out.push(oy + qy * sy);
+            out.push(oz + qz * sz);
+        }
+        out
+    }
+
+    /// Dequantize SH0 attributes directly into a flat `14 * splat_count` `Vec<f32>`:
+    /// `[px, py, pz, sx, sy, sz, rw, rx, ry, rz, opacity, dc_r, dc_g, dc_b]` per splat,
+    /// avoiding an intermediate `Vec<Gaussian3D>` allocation.
+    pub fn unpack_attributes_f32(&self) -> Vec<f32> {
+        let n = self.header.splat_count as usize;
+        let h = &self.header;
+        let inv_q = 1.0 / (((1u32 << h.pos_bits) - 1) as f32);
+        let pos_step = [
+            (h.pos_max_m[0] - h.pos_min_m[0]) * inv_q,
+            (h.pos_max_m[1] - h.pos_min_m[1]) * inv_q,
+            (h.pos_max_m[2] - h.pos_min_m[2]) * inv_q,
+        ];
+        let scale_step = (h.scale_log_max - h.scale_log_min) * (1.0 / 255.0);
+        let sh_step = (h.sh_max - h.sh_min) * (1.0 / 255.0);
+        let op_step = (h.opacity_max - h.opacity_min) * (1.0 / 255.0);
+
+        let px_hi = &self.pos_x_hi[..n];
+        let px_lo = &self.pos_x_lo[..n];
+        let py_hi = &self.pos_y_hi[..n];
+        let py_lo = &self.pos_y_lo[..n];
+        let pz_hi = &self.pos_z_hi[..n];
+        let pz_lo = &self.pos_z_lo[..n];
+        let sx = &self.scale_x[..n];
+        let sy = &self.scale_y[..n];
+        let sz = &self.scale_z[..n];
+        let r0 = &self.rot_0[..n];
+        let r1 = &self.rot_1[..n];
+        let r2 = &self.rot_2[..n];
+        let r3 = self.rot_3.as_deref().map(|p| &p[..n]);
+        let op = &self.opacity[..n];
+        let dc_r = &self.sh_dc_r[..n];
+        let dc_g = &self.sh_dc_g[..n];
+        let dc_b = &self.sh_dc_b[..n];
+        let compact_rot = h.compact_rot();
+
+        let mut out = Vec::with_capacity(n * 14);
+        for i in 0..n {
+            let qx = f32::from((u16::from(px_hi[i]) << 8) | u16::from(px_lo[i]));
+            let qy = f32::from((u16::from(py_hi[i]) << 8) | u16::from(py_lo[i]));
+            let qz = f32::from((u16::from(pz_hi[i]) << 8) | u16::from(pz_lo[i]));
+            let rot = if compact_rot {
+                let b0 = r0[i];
+                let b1 = r1[i];
+                let k = usize::from((b0 & 1) | ((b1 & 1) << 1));
+                unpack_quat_7bit(k, b0 >> 1, b1 >> 1, r2[i] & 0x7f)
+            } else {
+                let b3 = r3.map_or(0, |p| p[i]);
+                let k = usize::from(b3 & 3);
+                let u0 = (u16::from(r0[i]) << 2) | u16::from((b3 >> 2) & 3);
+                let u1 = (u16::from(r1[i]) << 2) | u16::from((b3 >> 4) & 3);
+                let u2 = (u16::from(r2[i]) << 2) | u16::from((b3 >> 6) & 3);
+                unpack_quat_10bit(k, u0, u1, u2)
+            };
+            out.extend_from_slice(&[
+                h.pos_min_m[0] + qx * pos_step[0],
+                h.pos_min_m[1] + qy * pos_step[1],
+                h.pos_min_m[2] + qz * pos_step[2],
+                h.scale_log_min + f32::from(sx[i]) * scale_step,
+                h.scale_log_min + f32::from(sy[i]) * scale_step,
+                h.scale_log_min + f32::from(sz[i]) * scale_step,
+                rot[0],
+                rot[1],
+                rot[2],
+                rot[3],
+                h.opacity_min + f32::from(op[i]) * op_step,
+                h.sh_min + f32::from(dc_r[i]) * sh_step,
+                h.sh_min + f32::from(dc_g[i]) * sh_step,
+                h.sh_min + f32::from(dc_b[i]) * sh_step,
+            ]);
+        }
+        out
+    }
+
     /// Full-precision CPU dequantization of all decoded planes into [`Gaussian3D`] records
     /// (preserving 10-bit quaternion precision and optional degree-1 spherical harmonics).
     pub fn unpack_to_gaussians(&self) -> Vec<Gaussian3D> {
         let n = self.header.splat_count as usize;
         let h = &self.header;
-        let qmax = (1u32 << h.pos_bits) - 1;
-        let compact_rot = h.compact_rot();
-        let rot3 = self.rot_3.as_deref();
-        let mut out = Vec::with_capacity(n);
+        let inv_q = 1.0 / (((1u32 << h.pos_bits) - 1) as f32);
+        let pos_step = [
+            (h.pos_max_m[0] - h.pos_min_m[0]) * inv_q,
+            (h.pos_max_m[1] - h.pos_min_m[1]) * inv_q,
+            (h.pos_max_m[2] - h.pos_min_m[2]) * inv_q,
+        ];
+        let scale_step = (h.scale_log_max - h.scale_log_min) * (1.0 / 255.0);
+        let sh_step = (h.sh_max - h.sh_min) * (1.0 / 255.0);
+        let op_step = (h.opacity_max - h.opacity_min) * (1.0 / 255.0);
 
+        let px_hi = &self.pos_x_hi[..n];
+        let px_lo = &self.pos_x_lo[..n];
+        let py_hi = &self.pos_y_hi[..n];
+        let py_lo = &self.pos_y_lo[..n];
+        let pz_hi = &self.pos_z_hi[..n];
+        let pz_lo = &self.pos_z_lo[..n];
+        let sx = &self.scale_x[..n];
+        let sy = &self.scale_y[..n];
+        let sz = &self.scale_z[..n];
+        let r0 = &self.rot_0[..n];
+        let r1 = &self.rot_1[..n];
+        let r2 = &self.rot_2[..n];
+        let r3 = self.rot_3.as_deref().map(|p| &p[..n]);
+        let op = &self.opacity[..n];
+        let dc_r = &self.sh_dc_r[..n];
+        let dc_g = &self.sh_dc_g[..n];
+        let dc_b = &self.sh_dc_b[..n];
+        let compact_rot = h.compact_rot();
+        let sh1_ref = self.sh1.as_ref();
+
+        let mut out = Vec::with_capacity(n);
         for i in 0..n {
-            let px = (u16::from(self.pos_x_hi[i]) << 8) | u16::from(self.pos_x_lo[i]);
-            let py = (u16::from(self.pos_y_hi[i]) << 8) | u16::from(self.pos_y_lo[i]);
-            let pz = (u16::from(self.pos_z_hi[i]) << 8) | u16::from(self.pos_z_lo[i]);
+            let qx = f32::from((u16::from(px_hi[i]) << 8) | u16::from(px_lo[i]));
+            let qy = f32::from((u16::from(py_hi[i]) << 8) | u16::from(py_lo[i]));
+            let qz = f32::from((u16::from(pz_hi[i]) << 8) | u16::from(pz_lo[i]));
 
             let pos = [
-                dequantize_u16(px, h.pos_min_m[0], h.pos_max_m[0], qmax),
-                dequantize_u16(py, h.pos_min_m[1], h.pos_max_m[1], qmax),
-                dequantize_u16(pz, h.pos_min_m[2], h.pos_max_m[2], qmax),
+                h.pos_min_m[0] + qx * pos_step[0],
+                h.pos_min_m[1] + qy * pos_step[1],
+                h.pos_min_m[2] + qz * pos_step[2],
             ];
             let scale = [
-                dequantize_u8(self.scale_x[i], h.scale_log_min, h.scale_log_max),
-                dequantize_u8(self.scale_y[i], h.scale_log_min, h.scale_log_max),
-                dequantize_u8(self.scale_z[i], h.scale_log_min, h.scale_log_max),
+                h.scale_log_min + f32::from(sx[i]) * scale_step,
+                h.scale_log_min + f32::from(sy[i]) * scale_step,
+                h.scale_log_min + f32::from(sz[i]) * scale_step,
             ];
 
-            let r0 = self.rot_0[i];
-            let r1 = self.rot_1[i];
-            let r2 = self.rot_2[i];
+            let b0 = r0[i];
+            let b1 = r1[i];
+            let b2 = r2[i];
             let rot = if compact_rot {
-                let k = usize::from((r0 & 1) | ((r1 & 1) << 1));
-                unpack_quat_7bit(k, r0 >> 1, r1 >> 1, r2 & 0x7f)
+                let k = usize::from((b0 & 1) | ((b1 & 1) << 1));
+                unpack_quat_7bit(k, b0 >> 1, b1 >> 1, b2 & 0x7f)
             } else {
-                let r3 = rot3.map_or(0, |p| p[i]);
-                let k = usize::from(r3 & 3);
-                let u0 = (u16::from(r0) << 2) | u16::from((r3 >> 2) & 3);
-                let u1 = (u16::from(r1) << 2) | u16::from((r3 >> 4) & 3);
-                let u2 = (u16::from(r2) << 2) | u16::from((r3 >> 6) & 3);
+                let b3 = r3.map_or(0, |p| p[i]);
+                let k = usize::from(b3 & 3);
+                let u0 = (u16::from(b0) << 2) | u16::from((b3 >> 2) & 3);
+                let u1 = (u16::from(b1) << 2) | u16::from((b3 >> 4) & 3);
+                let u2 = (u16::from(b2) << 2) | u16::from((b3 >> 6) & 3);
                 unpack_quat_10bit(k, u0, u1, u2)
             };
 
-            let opacity = dequantize_u8(self.opacity[i], h.opacity_min, h.opacity_max);
+            let opacity = h.opacity_min + f32::from(op[i]) * op_step;
             let sh_dc = [
-                dequantize_u8(self.sh_dc_r[i], h.sh_min, h.sh_max),
-                dequantize_u8(self.sh_dc_g[i], h.sh_min, h.sh_max),
-                dequantize_u8(self.sh_dc_b[i], h.sh_min, h.sh_max),
+                h.sh_min + f32::from(dc_r[i]) * sh_step,
+                h.sh_min + f32::from(dc_g[i]) * sh_step,
+                h.sh_min + f32::from(dc_b[i]) * sh_step,
             ];
-            let sh_rest = self.sh1.as_ref().map(|planes| {
+            let sh_rest = sh1_ref.map(|planes| {
                 let mut rest = [[0.0f32; 3]; 3];
                 for c in 0..3 {
                     for ch in 0..3 {
-                        rest[c][ch] =
-                            dequantize_u8(planes[c * 3 + ch][i], h.sh_min, h.sh_max);
+                        rest[c][ch] = h.sh_min + f32::from(planes[c * 3 + ch][i]) * sh_step;
                     }
                 }
                 rest
@@ -349,16 +546,20 @@ impl DecodedAtlasPlanes {
     }
 }
 
-#[inline]
-fn quantize_u16(val: f32, lo: f32, hi: f32, qmax: u32) -> u16 {
-    if !val.is_finite() || hi <= lo || qmax == 0 {
+#[inline(always)]
+fn quantize_u16_scaled(val: f32, lo: f32, scale_qmax: f32, qmax: u32) -> u16 {
+    if !val.is_finite() || scale_qmax == 0.0 {
         return 0;
     }
-    let t = ((val - lo) / (hi - lo)).clamp(0.0, 1.0);
-    (round_f32(t * (qmax as f32)) as u32).min(qmax) as u16
+    let t = (val - lo) * scale_qmax;
+    if t <= 0.0 {
+        0
+    } else {
+        ((t + 0.5) as u32).min(qmax) as u16
+    }
 }
 
-#[inline]
+#[inline(always)]
 fn dequantize_u16(q: u16, lo: f32, hi: f32, qmax: u32) -> f32 {
     if hi <= lo || qmax == 0 {
         return lo;
@@ -366,49 +567,46 @@ fn dequantize_u16(q: u16, lo: f32, hi: f32, qmax: u32) -> f32 {
     lo + (f32::from(q) / (qmax as f32)) * (hi - lo)
 }
 
-#[inline]
-fn quantize_u8(val: f32, lo: f32, hi: f32) -> u8 {
-    if !val.is_finite() || hi <= lo {
+#[inline(always)]
+fn quantize_u8_scaled(val: f32, lo: f32, scale_255: f32) -> u8 {
+    if !val.is_finite() || scale_255 == 0.0 {
         return 0;
     }
-    let t = ((val - lo) / (hi - lo)).clamp(0.0, 1.0);
-    (round_f32(t * 255.0) as u32).min(255) as u8
+    let t = (val - lo) * scale_255;
+    if t <= 0.0 {
+        0
+    } else {
+        ((t + 0.5) as u32).min(255) as u8
+    }
 }
 
-#[inline]
+#[inline(always)]
 fn dequantize_u8(q: u8, lo: f32, hi: f32) -> f32 {
     if hi <= lo {
         return lo;
     }
-    lo + (f32::from(q) / 255.0) * (hi - lo)
+    lo + (f32::from(q) * (1.0 / 255.0)) * (hi - lo)
 }
 
 /// Normalize a quaternion `(w, x, y, z)` and canonicalize `w >= 0.0`.
-#[inline]
+#[inline(always)]
 pub(crate) fn canonicalize_quat(q: [f32; 4]) -> [f32; 4] {
-    let mut c = [
+    let c = [
         if q[0].is_finite() { q[0] } else { 0.0 },
         if q[1].is_finite() { q[1] } else { 0.0 },
         if q[2].is_finite() { q[2] } else { 0.0 },
         if q[3].is_finite() { q[3] } else { 0.0 },
     ];
-    let norm = sqrt_f32(c[0] * c[0] + c[1] * c[1] + c[2] * c[2] + c[3] * c[3]);
-    if norm < 1e-12 {
+    let n2 = c[0] * c[0] + c[1] * c[1] + c[2] * c[2] + c[3] * c[3];
+    if n2 < 1e-24 {
         return [1.0, 0.0, 0.0, 0.0];
     }
-    let inv = 1.0 / norm;
-    for v in &mut c {
-        *v *= inv;
-    }
-    if c[0] < 0.0 {
-        for v in &mut c {
-            *v = -*v;
-        }
-    }
-    c
+    let inv = fast_inv_sqrt_f32(n2);
+    let sign = if c[0] < 0.0 { -inv } else { inv };
+    [c[0] * sign, c[1] * sign, c[2] * sign, c[3] * sign]
 }
 
-#[inline]
+#[inline(always)]
 fn smallest_three_components(q: [f32; 4]) -> (usize, [f32; 3]) {
     let mut qn = canonicalize_quat(q);
     let mut k = 0usize;
@@ -425,101 +623,95 @@ fn smallest_three_components(q: [f32; 4]) -> (usize, [f32; 3]) {
             *v = -*v;
         }
     }
-    let mut comps = [0.0f32; 3];
-    let mut dst = 0usize;
-    for (i, &v) in qn.iter().enumerate() {
-        if i != k {
-            comps[dst] = v;
-            dst += 1;
-        }
-    }
+    let comps = match k {
+        0 => [qn[1], qn[2], qn[3]],
+        1 => [qn[0], qn[2], qn[3]],
+        2 => [qn[0], qn[1], qn[3]],
+        _ => [qn[0], qn[1], qn[2]],
+    };
     (k, comps)
 }
 
-#[inline]
+#[inline(always)]
 fn pack_quat_10bit(q: [f32; 4]) -> (u8, u8, u8, u8) {
+    const SCALE_10: f32 = 0.5 * SQRT_2 * 1023.0;
+    const BIAS_10: f32 = 511.5;
     let (k, c) = smallest_three_components(q);
-    let mut u = [0u16; 3];
-    for i in 0..3 {
-        let t = ((c[i] * SQRT_2 + 1.0) * 0.5).clamp(0.0, 1.0);
-        u[i] = (round_f32(t * 1023.0) as u32).min(1023) as u16;
-    }
-    let r0 = (u[0] >> 2) as u8;
-    let r1 = (u[1] >> 2) as u8;
-    let r2 = (u[2] >> 2) as u8;
+    let u0 = ((c[0] * SCALE_10 + BIAS_10).clamp(0.0, 1023.0) + 0.5) as u16;
+    let u1 = ((c[1] * SCALE_10 + BIAS_10).clamp(0.0, 1023.0) + 0.5) as u16;
+    let u2 = ((c[2] * SCALE_10 + BIAS_10).clamp(0.0, 1023.0) + 0.5) as u16;
+    let u0 = u0.min(1023);
+    let u1 = u1.min(1023);
+    let u2 = u2.min(1023);
+    let r0 = (u0 >> 2) as u8;
+    let r1 = (u1 >> 2) as u8;
+    let r2 = (u2 >> 2) as u8;
     let r3 = (k as u8)
-        | (((u[0] & 3) as u8) << 2)
-        | (((u[1] & 3) as u8) << 4)
-        | (((u[2] & 3) as u8) << 6);
+        | (((u0 & 3) as u8) << 2)
+        | (((u1 & 3) as u8) << 4)
+        | (((u2 & 3) as u8) << 6);
     (r0, r1, r2, r3)
 }
 
-#[inline]
+#[inline(always)]
 fn unpack_quat_10bit(k: usize, u0: u16, u1: u16, u2: u16) -> [f32; 4] {
+    const STEP_10: f32 = (2.0 / 1023.0) * FRAC_1_SQRT_2;
     let c = [
-        ((f32::from(u0) / 1023.0) * 2.0 - 1.0) * FRAC_1_SQRT_2,
-        ((f32::from(u1) / 1023.0) * 2.0 - 1.0) * FRAC_1_SQRT_2,
-        ((f32::from(u2) / 1023.0) * 2.0 - 1.0) * FRAC_1_SQRT_2,
+        f32::from(u0) * STEP_10 - FRAC_1_SQRT_2,
+        f32::from(u1) * STEP_10 - FRAC_1_SQRT_2,
+        f32::from(u2) * STEP_10 - FRAC_1_SQRT_2,
     ];
     reassemble_quat(k, c)
 }
 
-#[inline]
+#[inline(always)]
 fn pack_quat_7bit(q: [f32; 4]) -> (u8, u8, u8) {
+    const SCALE_7: f32 = 0.5 * SQRT_2 * 127.0;
+    const BIAS_7: f32 = 63.5;
     let (k, c) = smallest_three_components(q);
-    let mut u = [0u8; 3];
-    for i in 0..3 {
-        let t = ((c[i] * SQRT_2 + 1.0) * 0.5).clamp(0.0, 1.0);
-        u[i] = (round_f32(t * 127.0) as u32).min(127) as u8;
-    }
-    let r0 = (u[0] << 1) | ((k as u8) & 1);
-    let r1 = (u[1] << 1) | (((k as u8) >> 1) & 1);
-    let r2 = u[2];
+    let u0 = (((c[0] * SCALE_7 + BIAS_7).clamp(0.0, 127.0) + 0.5) as u8).min(127);
+    let u1 = (((c[1] * SCALE_7 + BIAS_7).clamp(0.0, 127.0) + 0.5) as u8).min(127);
+    let u2 = (((c[2] * SCALE_7 + BIAS_7).clamp(0.0, 127.0) + 0.5) as u8).min(127);
+    let r0 = (u0 << 1) | ((k as u8) & 1);
+    let r1 = (u1 << 1) | (((k as u8) >> 1) & 1);
+    let r2 = u2;
     (r0, r1, r2)
 }
 
-#[inline]
+#[inline(always)]
 fn unpack_quat_7bit(k: usize, u0: u8, u1: u8, u2: u8) -> [f32; 4] {
+    const STEP_7: f32 = (2.0 / 127.0) * FRAC_1_SQRT_2;
     let c = [
-        ((f32::from(u0) / 127.0) * 2.0 - 1.0) * FRAC_1_SQRT_2,
-        ((f32::from(u1) / 127.0) * 2.0 - 1.0) * FRAC_1_SQRT_2,
-        ((f32::from(u2) / 127.0) * 2.0 - 1.0) * FRAC_1_SQRT_2,
+        f32::from(u0) * STEP_7 - FRAC_1_SQRT_2,
+        f32::from(u1) * STEP_7 - FRAC_1_SQRT_2,
+        f32::from(u2) * STEP_7 - FRAC_1_SQRT_2,
     ];
     reassemble_quat(k, c)
 }
 
-#[inline]
+#[inline(always)]
 fn reassemble_quat(k: usize, c: [f32; 3]) -> [f32; 4] {
-    let largest = sqrt_f32((1.0 - (c[0] * c[0] + c[1] * c[1] + c[2] * c[2])).max(0.0));
-    let mut q = [0.0f32; 4];
-    let mut src = 0usize;
-    for (i, slot) in q.iter_mut().enumerate() {
-        if i == k {
-            *slot = largest;
-        } else {
-            *slot = c[src];
-            src += 1;
-        }
-    }
+    let largest = fast_sqrt_f32((1.0 - (c[0] * c[0] + c[1] * c[1] + c[2] * c[2])).max(0.0));
+    let q = match k {
+        0 => [largest, c[0], c[1], c[2]],
+        1 => [c[0], largest, c[1], c[2]],
+        2 => [c[0], c[1], largest, c[2]],
+        _ => [c[0], c[1], c[2], largest],
+    };
     canonicalize_quat(q)
 }
 
-// --- 2D spatial predictors (8-bit and 16-bit) ---
+// --- Optimized branchless slice-based 2D spatial predictors (8-bit and 16-bit) ---
 
-#[inline]
+#[inline(always)]
 fn med_pred(a: i32, b: i32, c: i32) -> i32 {
     let lo = a.min(b);
     let hi = a.max(b);
-    if c >= hi {
-        lo
-    } else if c <= lo {
-        hi
-    } else {
-        a + b - c
-    }
+    // Equivalent to: if c >= hi { lo } else if c <= lo { hi } else { a + b - c }
+    (a + b - c).clamp(lo, hi)
 }
 
-#[inline]
+#[inline(always)]
 fn paeth_pred(a: i32, b: i32, c: i32) -> i32 {
     let p = a + b - c;
     let pa = (p - a).abs();
@@ -534,68 +726,261 @@ fn paeth_pred(a: i32, b: i32, c: i32) -> i32 {
     }
 }
 
+/// Fast order-0 Shannon entropy proxy (in nats) over a 256-bin histogram.
+fn histogram_entropy_cost(hist: &[u32; 256], total: u32) -> f32 {
+    if total == 0 {
+        return 0.0;
+    }
+    let ln_total = ln_f32(total as f32);
+    let mut bits = 0.0f32;
+    for &c in hist {
+        if c != 0 {
+            let cf = c as f32;
+            bits += cf * (ln_total - ln_f32(cf));
+        }
+    }
+    bits
+}
+
+/// Select the lowest-entropy predictor (`Raw`, `LeftDelta`, `Med2d`) for an 8-bit 2D plane
+/// in a single strided sample pass (with a small 1.5% preference for `Raw` so decode skips
+/// sequential 2D unprediction when spatial correlation is negligible).
+fn choose_predictor_u8(src: &[u8], w: usize, h: usize) -> AtlasPredictor {
+    if w == 0 || h == 0 {
+        return AtlasPredictor::Raw;
+    }
+    let row_step = if h >= 32 { 4 } else { 1 };
+    let mut h_raw = [0u32; 256];
+    let mut h_left = [0u32; 256];
+    let mut h_med = [0u32; 256];
+    let mut total = 0u32;
+
+    let start_r = usize::from(h > 1);
+    let mut r = start_r;
+    while r < h {
+        let cur = &src[r * w..(r + 1) * w];
+        let prev = if r > 0 { &src[(r - 1) * w..r * w] } else { cur };
+        for c in 1..w {
+            let v = cur[c];
+            let a = cur[c - 1];
+            let b = prev[c];
+            let d = prev[c - 1];
+            h_raw[v as usize] += 1;
+            h_left[v.wrapping_sub(a) as usize] += 1;
+            let mp = med_pred(i32::from(a), i32::from(b), i32::from(d)) as u8;
+            h_med[v.wrapping_sub(mp) as usize] += 1;
+            total += 1;
+        }
+        r += row_step;
+    }
+
+    if total == 0 {
+        return AtlasPredictor::Raw;
+    }
+    let c_raw = histogram_entropy_cost(&h_raw, total) * 0.985;
+    let c_left = histogram_entropy_cost(&h_left, total);
+    let c_med = histogram_entropy_cost(&h_med, total);
+
+    if c_raw <= c_left && c_raw <= c_med {
+        AtlasPredictor::Raw
+    } else if c_left <= c_med {
+        AtlasPredictor::LeftDelta
+    } else {
+        AtlasPredictor::Med2d
+    }
+}
+
+/// Select the lowest-entropy predictor (`Raw`, `LeftDelta`, `Med2d`) for a 16-bit `(Hi, Lo)`
+/// position plane pair in a single strided sample pass.
+fn choose_predictor_u16_pair(vals: &[u16], w: usize, h: usize) -> AtlasPredictor {
+    if w == 0 || h == 0 {
+        return AtlasPredictor::Raw;
+    }
+    let row_step = if h >= 32 { 4 } else { 1 };
+    let mut raw_hi = [0u32; 256];
+    let mut raw_lo = [0u32; 256];
+    let mut left_hi = [0u32; 256];
+    let mut left_lo = [0u32; 256];
+    let mut med_hi = [0u32; 256];
+    let mut med_lo = [0u32; 256];
+    let mut total = 0u32;
+
+    let start_r = usize::from(h > 1);
+    let mut r = start_r;
+    while r < h {
+        let cur = &vals[r * w..(r + 1) * w];
+        let prev = if r > 0 { &vals[(r - 1) * w..r * w] } else { cur };
+        for c in 1..w {
+            let v = cur[c];
+            let a = cur[c - 1];
+            let b = prev[c];
+            let d = prev[c - 1];
+
+            raw_hi[(v >> 8) as usize] += 1;
+            raw_lo[(v & 0xff) as usize] += 1;
+
+            let zl = zigzag_encode_i16(v.wrapping_sub(a) as i16);
+            left_hi[(zl >> 8) as usize] += 1;
+            left_lo[(zl & 0xff) as usize] += 1;
+
+            let mp = med_pred(i32::from(a), i32::from(b), i32::from(d)) as u16;
+            let zm = zigzag_encode_i16(v.wrapping_sub(mp) as i16);
+            med_hi[(zm >> 8) as usize] += 1;
+            med_lo[(zm & 0xff) as usize] += 1;
+
+            total += 1;
+        }
+        r += row_step;
+    }
+
+    if total == 0 {
+        return AtlasPredictor::Raw;
+    }
+    let c_raw = (histogram_entropy_cost(&raw_hi, total) + histogram_entropy_cost(&raw_lo, total)) * 0.985;
+    let c_left = histogram_entropy_cost(&left_hi, total) + histogram_entropy_cost(&left_lo, total);
+    let c_med = histogram_entropy_cost(&med_hi, total) + histogram_entropy_cost(&med_lo, total);
+
+    if c_raw <= c_left && c_raw <= c_med {
+        AtlasPredictor::Raw
+    } else if c_left <= c_med {
+        AtlasPredictor::LeftDelta
+    } else {
+        AtlasPredictor::Med2d
+    }
+}
+
 fn predict_plane_u8(src: &[u8], w: usize, h: usize, pred: AtlasPredictor) -> Vec<u8> {
-    if pred == AtlasPredictor::Raw {
+    if pred == AtlasPredictor::Raw || w == 0 || h == 0 {
         return src.to_vec();
     }
     let mut out = vec![0u8; w * h];
-    for r in 0..h {
-        let row = r * w;
-        for c in 0..w {
-            let i = row + c;
-            let p = match (r, c, pred) {
-                (0, 0, _) => 0i32,
-                (0, _, _) => i32::from(src[i - 1]),
-                (_, 0, _) => i32::from(src[i - w]),
-                (_, _, AtlasPredictor::LeftDelta) => i32::from(src[i - 1]),
-                (_, _, AtlasPredictor::Med2d) => {
-                    med_pred(i32::from(src[i - 1]), i32::from(src[i - w]), i32::from(src[i - w - 1]))
+
+    // Row 0: col 0 is raw, cols 1..w subtract left neighbor.
+    {
+        let cur = &src[..w];
+        let dst = &mut out[..w];
+        dst[0] = cur[0];
+        for c in 1..w {
+            dst[c] = cur[c].wrapping_sub(cur[c - 1]);
+        }
+    }
+
+    match pred {
+        AtlasPredictor::Raw => unreachable!(),
+        AtlasPredictor::LeftDelta => {
+            for r in 1..h {
+                let prev = &src[(r - 1) * w..r * w];
+                let cur = &src[r * w..(r + 1) * w];
+                let dst = &mut out[r * w..(r + 1) * w];
+                dst[0] = cur[0].wrapping_sub(prev[0]);
+                for c in 1..w {
+                    dst[c] = cur[c].wrapping_sub(cur[c - 1]);
                 }
-                (_, _, AtlasPredictor::Paeth2d) => {
-                    paeth_pred(i32::from(src[i - 1]), i32::from(src[i - w]), i32::from(src[i - w - 1]))
+            }
+        }
+        AtlasPredictor::Med2d => {
+            for r in 1..h {
+                let prev = &src[(r - 1) * w..r * w];
+                let cur = &src[r * w..(r + 1) * w];
+                let dst = &mut out[r * w..(r + 1) * w];
+                dst[0] = cur[0].wrapping_sub(prev[0]);
+                for c in 1..w {
+                    let p = med_pred(i32::from(cur[c - 1]), i32::from(prev[c]), i32::from(prev[c - 1])) as u8;
+                    dst[c] = cur[c].wrapping_sub(p);
                 }
-                (_, _, AtlasPredictor::Raw) => 0,
-            };
-            out[i] = src[i].wrapping_sub(p as u8);
+            }
+        }
+        AtlasPredictor::Paeth2d => {
+            for r in 1..h {
+                let prev = &src[(r - 1) * w..r * w];
+                let cur = &src[r * w..(r + 1) * w];
+                let dst = &mut out[r * w..(r + 1) * w];
+                dst[0] = cur[0].wrapping_sub(prev[0]);
+                for c in 1..w {
+                    let p = paeth_pred(i32::from(cur[c - 1]), i32::from(prev[c]), i32::from(prev[c - 1])) as u8;
+                    dst[c] = cur[c].wrapping_sub(p);
+                }
+            }
         }
     }
     out
 }
 
-fn unpredict_plane_u8(res: &[u8], w: usize, h: usize, pred: AtlasPredictor) -> Vec<u8> {
-    if pred == AtlasPredictor::Raw {
-        return res.to_vec();
+fn unpredict_plane_u8(res: Vec<u8>, w: usize, h: usize, pred: AtlasPredictor) -> Vec<u8> {
+    if pred == AtlasPredictor::Raw || w == 0 || h == 0 {
+        return res;
     }
-    let mut out = vec![0u8; w * h];
-    for r in 0..h {
-        let row = r * w;
-        for c in 0..w {
-            let i = row + c;
-            let p = match (r, c, pred) {
-                (0, 0, _) => 0i32,
-                (0, _, _) => i32::from(out[i - 1]),
-                (_, 0, _) => i32::from(out[i - w]),
-                (_, _, AtlasPredictor::LeftDelta) => i32::from(out[i - 1]),
-                (_, _, AtlasPredictor::Med2d) => {
-                    med_pred(i32::from(out[i - 1]), i32::from(out[i - w]), i32::from(out[i - w - 1]))
+    let mut out = res;
+
+    // Row 0 in-place prefix sum.
+    {
+        let row0 = &mut out[..w];
+        let mut left = row0[0];
+        for slot in &mut row0[1..] {
+            left = slot.wrapping_add(left);
+            *slot = left;
+        }
+    }
+
+    match pred {
+        AtlasPredictor::Raw => unreachable!(),
+        AtlasPredictor::LeftDelta => {
+            for r in 1..h {
+                let (head, tail) = out.split_at_mut(r * w);
+                let prev = &head[(r - 1) * w..r * w];
+                let cur = &mut tail[..w];
+                let mut left = cur[0].wrapping_add(prev[0]);
+                cur[0] = left;
+                for slot in &mut cur[1..] {
+                    left = slot.wrapping_add(left);
+                    *slot = left;
                 }
-                (_, _, AtlasPredictor::Paeth2d) => {
-                    paeth_pred(i32::from(out[i - 1]), i32::from(out[i - w]), i32::from(out[i - w - 1]))
+            }
+        }
+        AtlasPredictor::Med2d => {
+            for r in 1..h {
+                let (head, tail) = out.split_at_mut(r * w);
+                let prev = &head[(r - 1) * w..r * w];
+                let cur = &mut tail[..w];
+                let mut up_left = i32::from(prev[0]);
+                let mut left = cur[0].wrapping_add(prev[0]);
+                cur[0] = left;
+                for c in 1..w {
+                    let up = i32::from(prev[c]);
+                    let p = med_pred(i32::from(left), up, up_left) as u8;
+                    left = cur[c].wrapping_add(p);
+                    cur[c] = left;
+                    up_left = up;
                 }
-                (_, _, AtlasPredictor::Raw) => 0,
-            };
-            out[i] = res[i].wrapping_add(p as u8);
+            }
+        }
+        AtlasPredictor::Paeth2d => {
+            for r in 1..h {
+                let (head, tail) = out.split_at_mut(r * w);
+                let prev = &head[(r - 1) * w..r * w];
+                let cur = &mut tail[..w];
+                let mut up_left = i32::from(prev[0]);
+                let mut left = cur[0].wrapping_add(prev[0]);
+                cur[0] = left;
+                for c in 1..w {
+                    let up = i32::from(prev[c]);
+                    let p = paeth_pred(i32::from(left), up, up_left) as u8;
+                    left = cur[c].wrapping_add(p);
+                    cur[c] = left;
+                    up_left = up;
+                }
+            }
         }
     }
     out
 }
 
-#[inline]
+#[inline(always)]
 fn zigzag_encode_i16(d: i16) -> u16 {
     ((d << 1) ^ (d >> 15)) as u16
 }
 
-#[inline]
+#[inline(always)]
 fn zigzag_decode_u16(z: u16) -> u16 {
     (z >> 1) ^ 0u16.wrapping_sub(z & 1)
 }
@@ -609,6 +994,9 @@ fn predict_plane_u16_split(
     let n = w * h;
     let mut hi = vec![0u8; n];
     let mut lo = vec![0u8; n];
+    if n == 0 {
+        return (hi, lo);
+    }
     if pred == AtlasPredictor::Raw {
         for i in 0..n {
             hi[i] = (vals[i] >> 8) as u8;
@@ -616,89 +1004,202 @@ fn predict_plane_u16_split(
         }
         return (hi, lo);
     }
-    for r in 0..h {
-        let row = r * w;
-        for c in 0..w {
-            let i = row + c;
-            let p = match (r, c, pred) {
-                (0, 0, _) => 0i32,
-                (0, _, _) => i32::from(vals[i - 1]),
-                (_, 0, _) => i32::from(vals[i - w]),
-                (_, _, AtlasPredictor::LeftDelta) => i32::from(vals[i - 1]),
-                (_, _, AtlasPredictor::Med2d) => med_pred(
-                    i32::from(vals[i - 1]),
-                    i32::from(vals[i - w]),
-                    i32::from(vals[i - w - 1]),
-                ),
-                (_, _, AtlasPredictor::Paeth2d) => paeth_pred(
-                    i32::from(vals[i - 1]),
-                    i32::from(vals[i - w]),
-                    i32::from(vals[i - w - 1]),
-                ),
-                (_, _, AtlasPredictor::Raw) => 0,
+
+    // Row 0
+    {
+        let cur = &vals[..w];
+        let z0 = zigzag_encode_i16(cur[0] as i16);
+        hi[0] = (z0 >> 8) as u8;
+        lo[0] = z0 as u8;
+        for c in 1..w {
+            let z = zigzag_encode_i16(cur[c].wrapping_sub(cur[c - 1]) as i16);
+            hi[c] = (z >> 8) as u8;
+            lo[c] = z as u8;
+        }
+    }
+
+    match pred {
+        AtlasPredictor::Raw => unreachable!(),
+        AtlasPredictor::LeftDelta => {
+            for r in 1..h {
+                let row = r * w;
+                let prev = &vals[row - w..row];
+                let cur = &vals[row..row + w];
+                let dhi = &mut hi[row..row + w];
+                let dlo = &mut lo[row..row + w];
+                let z0 = zigzag_encode_i16(cur[0].wrapping_sub(prev[0]) as i16);
+                dhi[0] = (z0 >> 8) as u8;
+                dlo[0] = z0 as u8;
+                for c in 1..w {
+                    let z = zigzag_encode_i16(cur[c].wrapping_sub(cur[c - 1]) as i16);
+                    dhi[c] = (z >> 8) as u8;
+                    dlo[c] = z as u8;
+                }
             }
-            .clamp(0, 65535) as u16;
-            let d = vals[i].wrapping_sub(p) as i16;
-            let z = zigzag_encode_i16(d);
-            hi[i] = (z >> 8) as u8;
-            lo[i] = z as u8;
+        }
+        AtlasPredictor::Med2d => {
+            for r in 1..h {
+                let row = r * w;
+                let prev = &vals[row - w..row];
+                let cur = &vals[row..row + w];
+                let dhi = &mut hi[row..row + w];
+                let dlo = &mut lo[row..row + w];
+                let z0 = zigzag_encode_i16(cur[0].wrapping_sub(prev[0]) as i16);
+                dhi[0] = (z0 >> 8) as u8;
+                dlo[0] = z0 as u8;
+                for c in 1..w {
+                    let p = med_pred(i32::from(cur[c - 1]), i32::from(prev[c]), i32::from(prev[c - 1])) as u16;
+                    let z = zigzag_encode_i16(cur[c].wrapping_sub(p) as i16);
+                    dhi[c] = (z >> 8) as u8;
+                    dlo[c] = z as u8;
+                }
+            }
+        }
+        AtlasPredictor::Paeth2d => {
+            for r in 1..h {
+                let row = r * w;
+                let prev = &vals[row - w..row];
+                let cur = &vals[row..row + w];
+                let dhi = &mut hi[row..row + w];
+                let dlo = &mut lo[row..row + w];
+                let z0 = zigzag_encode_i16(cur[0].wrapping_sub(prev[0]) as i16);
+                dhi[0] = (z0 >> 8) as u8;
+                dlo[0] = z0 as u8;
+                for c in 1..w {
+                    let p = paeth_pred(i32::from(cur[c - 1]), i32::from(prev[c]), i32::from(prev[c - 1]))
+                        .clamp(0, 65535) as u16;
+                    let z = zigzag_encode_i16(cur[c].wrapping_sub(p) as i16);
+                    dhi[c] = (z >> 8) as u8;
+                    dlo[c] = z as u8;
+                }
+            }
         }
     }
     (hi, lo)
 }
 
 fn unpredict_plane_u16_split(
-    hi_in: &[u8],
-    lo_in: &[u8],
+    mut hi: Vec<u8>,
+    mut lo: Vec<u8>,
     w: usize,
     h: usize,
     pred: AtlasPredictor,
     qmax: u16,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     let n = w * h;
+    if n == 0 {
+        return Ok((hi, lo));
+    }
     if pred == AtlasPredictor::Raw {
         if qmax < 65535 {
             for i in 0..n {
-                let v = (u16::from(hi_in[i]) << 8) | u16::from(lo_in[i]);
+                let v = (u16::from(hi[i]) << 8) | u16::from(lo[i]);
                 check(v <= qmax, "WSA1 quantized position exceeds pos_bits")?;
             }
         }
-        return Ok((hi_in.to_vec(), lo_in.to_vec()));
+        return Ok((hi, lo));
     }
-    let mut vals = vec![0u16; n];
-    let mut hi_out = vec![0u8; n];
-    let mut lo_out = vec![0u8; n];
-    for r in 0..h {
-        let row = r * w;
-        for c in 0..w {
-            let i = row + c;
-            let p = match (r, c, pred) {
-                (0, 0, _) => 0i32,
-                (0, _, _) => i32::from(vals[i - 1]),
-                (_, 0, _) => i32::from(vals[i - w]),
-                (_, _, AtlasPredictor::LeftDelta) => i32::from(vals[i - 1]),
-                (_, _, AtlasPredictor::Med2d) => med_pred(
-                    i32::from(vals[i - 1]),
-                    i32::from(vals[i - w]),
-                    i32::from(vals[i - w - 1]),
-                ),
-                (_, _, AtlasPredictor::Paeth2d) => paeth_pred(
-                    i32::from(vals[i - 1]),
-                    i32::from(vals[i - w]),
-                    i32::from(vals[i - w - 1]),
-                ),
-                (_, _, AtlasPredictor::Raw) => 0,
-            }
-            .clamp(0, 65535) as u16;
-            let z = (u16::from(hi_in[i]) << 8) | u16::from(lo_in[i]);
-            let v = p.wrapping_add(zigzag_decode_u16(z));
-            check(v <= qmax, "WSA1 quantized position exceeds pos_bits")?;
-            vals[i] = v;
-            hi_out[i] = (v >> 8) as u8;
-            lo_out[i] = v as u8;
+
+    let mut prev_row = vec![0u16; w];
+    let mut cur_row = vec![0u16; w];
+    let mut max_v = 0u16;
+
+    // Row 0
+    {
+        let mut left = zigzag_decode_u16((u16::from(hi[0]) << 8) | u16::from(lo[0]));
+        prev_row[0] = left;
+        hi[0] = (left >> 8) as u8;
+        lo[0] = left as u8;
+        max_v = max_v.max(left);
+        for c in 1..w {
+            let z = (u16::from(hi[c]) << 8) | u16::from(lo[c]);
+            left = left.wrapping_add(zigzag_decode_u16(z));
+            prev_row[c] = left;
+            hi[c] = (left >> 8) as u8;
+            lo[c] = left as u8;
+            max_v = max_v.max(left);
         }
     }
-    Ok((hi_out, lo_out))
+
+    match pred {
+        AtlasPredictor::Raw => unreachable!(),
+        AtlasPredictor::LeftDelta => {
+            for r in 1..h {
+                let row = r * w;
+                let rhi = &mut hi[row..row + w];
+                let rlo = &mut lo[row..row + w];
+                let z0 = (u16::from(rhi[0]) << 8) | u16::from(rlo[0]);
+                let mut left = prev_row[0].wrapping_add(zigzag_decode_u16(z0));
+                cur_row[0] = left;
+                rhi[0] = (left >> 8) as u8;
+                rlo[0] = left as u8;
+                max_v = max_v.max(left);
+                for c in 1..w {
+                    let z = (u16::from(rhi[c]) << 8) | u16::from(rlo[c]);
+                    left = left.wrapping_add(zigzag_decode_u16(z));
+                    cur_row[c] = left;
+                    rhi[c] = (left >> 8) as u8;
+                    rlo[c] = left as u8;
+                    max_v = max_v.max(left);
+                }
+                core::mem::swap(&mut prev_row, &mut cur_row);
+            }
+        }
+        AtlasPredictor::Med2d => {
+            for r in 1..h {
+                let row = r * w;
+                let rhi = &mut hi[row..row + w];
+                let rlo = &mut lo[row..row + w];
+                let mut up_left = i32::from(prev_row[0]);
+                let z0 = (u16::from(rhi[0]) << 8) | u16::from(rlo[0]);
+                let mut left = prev_row[0].wrapping_add(zigzag_decode_u16(z0));
+                cur_row[0] = left;
+                rhi[0] = (left >> 8) as u8;
+                rlo[0] = left as u8;
+                max_v = max_v.max(left);
+                for c in 1..w {
+                    let up = i32::from(prev_row[c]);
+                    let p = med_pred(i32::from(left), up, up_left) as u16;
+                    let z = (u16::from(rhi[c]) << 8) | u16::from(rlo[c]);
+                    left = p.wrapping_add(zigzag_decode_u16(z));
+                    cur_row[c] = left;
+                    rhi[c] = (left >> 8) as u8;
+                    rlo[c] = left as u8;
+                    max_v = max_v.max(left);
+                    up_left = up;
+                }
+                core::mem::swap(&mut prev_row, &mut cur_row);
+            }
+        }
+        AtlasPredictor::Paeth2d => {
+            for r in 1..h {
+                let row = r * w;
+                let rhi = &mut hi[row..row + w];
+                let rlo = &mut lo[row..row + w];
+                let mut up_left = i32::from(prev_row[0]);
+                let z0 = (u16::from(rhi[0]) << 8) | u16::from(rlo[0]);
+                let mut left = prev_row[0].wrapping_add(zigzag_decode_u16(z0));
+                cur_row[0] = left;
+                rhi[0] = (left >> 8) as u8;
+                rlo[0] = left as u8;
+                max_v = max_v.max(left);
+                for c in 1..w {
+                    let up = i32::from(prev_row[c]);
+                    let p = paeth_pred(i32::from(left), up, up_left).clamp(0, 65535) as u16;
+                    let z = (u16::from(rhi[c]) << 8) | u16::from(rlo[c]);
+                    left = p.wrapping_add(zigzag_decode_u16(z));
+                    cur_row[c] = left;
+                    rhi[c] = (left >> 8) as u8;
+                    rlo[c] = left as u8;
+                    max_v = max_v.max(left);
+                    up_left = up;
+                }
+                core::mem::swap(&mut prev_row, &mut cur_row);
+            }
+        }
+    }
+    check(max_v <= qmax, "WSA1 quantized position exceeds pos_bits")?;
+    Ok((hi, lo))
 }
 
 // --- Pure safe #![no_std] 4-state 12-bit rANS single-plane codec ---
@@ -748,7 +1249,6 @@ pub(crate) fn rans_encode_plane(src: &[u8]) -> Vec<u8> {
         return vec![0u8, first_sym];
     }
 
-    // Optimal 12-bit frequency normalization (safe helper reused from crate::rans::context).
     rans::context::refine(&mut freq);
 
     let mut base = [0u32; 256];
@@ -763,7 +1263,7 @@ pub(crate) fn rans_encode_plane(src: &[u8]) -> Vec<u8> {
     }
 
     let mut out = Vec::with_capacity(2 + active_syms.len() * 3 + n + 16);
-    out.push(1u8); // mode 1 = 4-state 12-bit rANS
+    out.push(1u8);
     out.push((active_syms.len() - 1) as u8);
     for (sym, w) in active_syms {
         out.push(sym);
@@ -914,22 +1414,14 @@ fn compute_attribute_bounds(splats: &[Gaussian3D], include_sh1: bool) -> Quantiz
             if p > pos_max[a] {
                 pos_max[a] = p;
             }
-            let sc = if s.scale[a].is_finite() {
-                s.scale[a]
-            } else {
-                0.0
-            };
+            let sc = if s.scale[a].is_finite() { s.scale[a] } else { 0.0 };
             if sc < scale_min {
                 scale_min = sc;
             }
             if sc > scale_max {
                 scale_max = sc;
             }
-            let dc = if s.sh_dc[a].is_finite() {
-                s.sh_dc[a]
-            } else {
-                0.0
-            };
+            let dc = if s.sh_dc[a].is_finite() { s.sh_dc[a] } else { 0.0 };
             if dc < sh_min {
                 sh_min = dc;
             }
@@ -959,11 +1451,7 @@ fn compute_attribute_bounds(splats: &[Gaussian3D], include_sh1: bool) -> Quantiz
                 }
             }
         }
-        let op = if s.opacity.is_finite() {
-            s.opacity
-        } else {
-            0.0
-        };
+        let op = if s.opacity.is_finite() { s.opacity } else { 0.0 };
         if op < op_min {
             op_min = op;
         }
@@ -984,37 +1472,40 @@ fn compute_attribute_bounds(splats: &[Gaussian3D], include_sh1: bool) -> Quantiz
     }
 }
 
-/// Pack ordered Gaussians into a `WSA1` byte stream using Stage 3 quantization, 2D prediction,
-/// and the configured plane codec (`Zstd`, `Rans`, or `Raw`).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn pack_ordered_atlas<E: FrameEncoder>(
+/// Logical pre-prediction plane job (allows deterministic parallel predict+compress).
+enum PlaneJob {
+    PosPair {
+        hi_id: PlaneId,
+        lo_id: PlaneId,
+        vals: Vec<u16>,
+    },
+    Byte {
+        id: PlaneId,
+        data: Vec<u8>,
+    },
+}
+
+struct PreparedAtlas {
+    bounds: QuantizedBounds,
+    jobs: Vec<PlaneJob>,
+    w: usize,
+    h: usize,
+    #[cfg(feature = "rayon")]
+    pixels: usize,
+}
+
+fn materialize_quantized_jobs(
     ordered: &[Gaussian3D],
     width: u32,
     height: u32,
     opts: &AtlasOptions,
-    input_splat_count: u32,
-    occupied_cells: u32,
-    boundary_cells_total: u32,
-    boundary_cells_retained: u32,
-    mut zstd_encoder: Option<&mut E>,
-) -> Result<(Vec<u8>, AtlasInfo)> {
+) -> Result<PreparedAtlas> {
     let n = ordered.len();
     check(n > 0, "Cannot pack empty atlas")?;
     check(
         (12..=16).contains(&opts.pos_bits),
         "Invalid pos_bits (expected 12..=16)",
     )?;
-    if opts.plane_codec == PlaneCodec::Zstd {
-        check(
-            (1..=19).contains(&opts.zstd_level),
-            "Invalid zstd_level (expected 1..=19)",
-        )?;
-        check(
-            zstd_encoder.is_some(),
-            "Zstd plane codec requires a FrameEncoder",
-        )?;
-    }
-
     let w = width as usize;
     let h = height as usize;
     let pixels = w
@@ -1024,8 +1515,40 @@ pub(crate) fn pack_ordered_atlas<E: FrameEncoder>(
 
     let bounds = compute_attribute_bounds(ordered, opts.include_sh1);
     let qmax = (1u32 << opts.pos_bits) - 1;
+    let qmax_f = qmax as f32;
+    let pos_scale = [
+        if bounds.pos_max[0] > bounds.pos_min[0] {
+            qmax_f / (bounds.pos_max[0] - bounds.pos_min[0])
+        } else {
+            0.0
+        },
+        if bounds.pos_max[1] > bounds.pos_min[1] {
+            qmax_f / (bounds.pos_max[1] - bounds.pos_min[1])
+        } else {
+            0.0
+        },
+        if bounds.pos_max[2] > bounds.pos_min[2] {
+            qmax_f / (bounds.pos_max[2] - bounds.pos_min[2])
+        } else {
+            0.0
+        },
+    ];
+    let scale_scale = if bounds.scale_max > bounds.scale_min {
+        255.0 / (bounds.scale_max - bounds.scale_min)
+    } else {
+        0.0
+    };
+    let sh_scale = if bounds.sh_max > bounds.sh_min {
+        255.0 / (bounds.sh_max - bounds.sh_min)
+    } else {
+        0.0
+    };
+    let op_scale = if bounds.op_max > bounds.op_min {
+        255.0 / (bounds.op_max - bounds.op_min)
+    } else {
+        0.0
+    };
 
-    // Materialize 2D planes with trailing neighbor replication for padded cells [n..pixels].
     let mut px = vec![0u16; pixels];
     let mut py = vec![0u16; pixels];
     let mut pz = vec![0u16; pixels];
@@ -1050,15 +1573,15 @@ pub(crate) fn pack_ordered_atlas<E: FrameEncoder>(
         None
     };
 
-    for i in 0..pixels {
-        let s = &ordered[i.min(n - 1)];
-        px[i] = quantize_u16(s.pos[0], bounds.pos_min[0], bounds.pos_max[0], qmax);
-        py[i] = quantize_u16(s.pos[1], bounds.pos_min[1], bounds.pos_max[1], qmax);
-        pz[i] = quantize_u16(s.pos[2], bounds.pos_min[2], bounds.pos_max[2], qmax);
+    // Quantize valid splats [0..n] with zero per-splat divisions.
+    for (i, s) in ordered.iter().enumerate() {
+        px[i] = quantize_u16_scaled(s.pos[0], bounds.pos_min[0], pos_scale[0], qmax);
+        py[i] = quantize_u16_scaled(s.pos[1], bounds.pos_min[1], pos_scale[1], qmax);
+        pz[i] = quantize_u16_scaled(s.pos[2], bounds.pos_min[2], pos_scale[2], qmax);
 
-        sx[i] = quantize_u8(s.scale[0], bounds.scale_min, bounds.scale_max);
-        sy[i] = quantize_u8(s.scale[1], bounds.scale_min, bounds.scale_max);
-        sz[i] = quantize_u8(s.scale[2], bounds.scale_min, bounds.scale_max);
+        sx[i] = quantize_u8_scaled(s.scale[0], bounds.scale_min, scale_scale);
+        sy[i] = quantize_u8_scaled(s.scale[1], bounds.scale_min, scale_scale);
+        sz[i] = quantize_u8_scaled(s.scale[2], bounds.scale_min, scale_scale);
 
         if opts.compact_rot {
             let (b0, b1, b2) = pack_quat_7bit(s.rot);
@@ -1073,49 +1596,82 @@ pub(crate) fn pack_ordered_atlas<E: FrameEncoder>(
             r3[i] = b3;
         }
 
-        op[i] = quantize_u8(s.opacity, bounds.op_min, bounds.op_max);
-        dc_r[i] = quantize_u8(s.sh_dc[0], bounds.sh_min, bounds.sh_max);
-        dc_g[i] = quantize_u8(s.sh_dc[1], bounds.sh_min, bounds.sh_max);
-        dc_b[i] = quantize_u8(s.sh_dc[2], bounds.sh_min, bounds.sh_max);
+        op[i] = quantize_u8_scaled(s.opacity, bounds.op_min, op_scale);
+        dc_r[i] = quantize_u8_scaled(s.sh_dc[0], bounds.sh_min, sh_scale);
+        dc_g[i] = quantize_u8_scaled(s.sh_dc[1], bounds.sh_min, sh_scale);
+        dc_b[i] = quantize_u8_scaled(s.sh_dc[2], bounds.sh_min, sh_scale);
 
         if let Some(ref mut sh1) = sh1_planes {
             let rest = s.sh_rest.unwrap_or([[0.0; 3]; 3]);
             for c in 0..3 {
                 for ch in 0..3 {
-                    sh1[c * 3 + ch][i] = quantize_u8(rest[c][ch], bounds.sh_min, bounds.sh_max);
+                    sh1[c * 3 + ch][i] = quantize_u8_scaled(rest[c][ch], bounds.sh_min, sh_scale);
                 }
             }
         }
     }
 
-    let smooth_pred = opts.predictor.unwrap_or(AtlasPredictor::Med2d);
-    let rot3_pred = opts.predictor.unwrap_or(AtlasPredictor::Raw);
-
-    // Apply 2D prediction to every plane.
-    let (px_hi, px_lo) = predict_plane_u16_split(&px, w, h, smooth_pred);
-    let (py_hi, py_lo) = predict_plane_u16_split(&py, w, h, smooth_pred);
-    let (pz_hi, pz_lo) = predict_plane_u16_split(&pz, w, h, smooth_pred);
-
-    let mut raw_planes: Vec<(PlaneId, AtlasPredictor, Vec<u8>)> = Vec::with_capacity(26);
-    raw_planes.push((PlaneId::PosXHi, smooth_pred, px_hi));
-    raw_planes.push((PlaneId::PosXLo, smooth_pred, px_lo));
-    raw_planes.push((PlaneId::PosYHi, smooth_pred, py_hi));
-    raw_planes.push((PlaneId::PosYLo, smooth_pred, py_lo));
-    raw_planes.push((PlaneId::PosZHi, smooth_pred, pz_hi));
-    raw_planes.push((PlaneId::PosZLo, smooth_pred, pz_lo));
-    raw_planes.push((PlaneId::ScaleX, smooth_pred, predict_plane_u8(&sx, w, h, smooth_pred)));
-    raw_planes.push((PlaneId::ScaleY, smooth_pred, predict_plane_u8(&sy, w, h, smooth_pred)));
-    raw_planes.push((PlaneId::ScaleZ, smooth_pred, predict_plane_u8(&sz, w, h, smooth_pred)));
-    raw_planes.push((PlaneId::Rot0, smooth_pred, predict_plane_u8(&r0, w, h, smooth_pred)));
-    raw_planes.push((PlaneId::Rot1, smooth_pred, predict_plane_u8(&r1, w, h, smooth_pred)));
-    raw_planes.push((PlaneId::Rot2, smooth_pred, predict_plane_u8(&r2, w, h, smooth_pred)));
-    if !opts.compact_rot {
-        raw_planes.push((PlaneId::Rot3, rot3_pred, predict_plane_u8(&r3, w, h, rot3_pred)));
+    // Replicate last valid splat into trailing padded cells [n..pixels].
+    if n < pixels {
+        let last = n - 1;
+        macro_rules! pad_tail {
+            ($buf:expr) => {{
+                let v = $buf[last];
+                $buf[n..].fill(v);
+            }};
+        }
+        pad_tail!(px);
+        pad_tail!(py);
+        pad_tail!(pz);
+        pad_tail!(sx);
+        pad_tail!(sy);
+        pad_tail!(sz);
+        pad_tail!(r0);
+        pad_tail!(r1);
+        pad_tail!(r2);
+        if !opts.compact_rot {
+            pad_tail!(r3);
+        }
+        pad_tail!(op);
+        pad_tail!(dc_r);
+        pad_tail!(dc_g);
+        pad_tail!(dc_b);
+        if let Some(ref mut sh1) = sh1_planes {
+            for plane in sh1.iter_mut() {
+                pad_tail!(plane);
+            }
+        }
     }
-    raw_planes.push((PlaneId::Opacity, smooth_pred, predict_plane_u8(&op, w, h, smooth_pred)));
-    raw_planes.push((PlaneId::ShDcR, smooth_pred, predict_plane_u8(&dc_r, w, h, smooth_pred)));
-    raw_planes.push((PlaneId::ShDcG, smooth_pred, predict_plane_u8(&dc_g, w, h, smooth_pred)));
-    raw_planes.push((PlaneId::ShDcB, smooth_pred, predict_plane_u8(&dc_b, w, h, smooth_pred)));
+
+    let mut jobs = Vec::with_capacity(23);
+    jobs.push(PlaneJob::PosPair {
+        hi_id: PlaneId::PosXHi,
+        lo_id: PlaneId::PosXLo,
+        vals: px,
+    });
+    jobs.push(PlaneJob::PosPair {
+        hi_id: PlaneId::PosYHi,
+        lo_id: PlaneId::PosYLo,
+        vals: py,
+    });
+    jobs.push(PlaneJob::PosPair {
+        hi_id: PlaneId::PosZHi,
+        lo_id: PlaneId::PosZLo,
+        vals: pz,
+    });
+    jobs.push(PlaneJob::Byte { id: PlaneId::ScaleX, data: sx });
+    jobs.push(PlaneJob::Byte { id: PlaneId::ScaleY, data: sy });
+    jobs.push(PlaneJob::Byte { id: PlaneId::ScaleZ, data: sz });
+    jobs.push(PlaneJob::Byte { id: PlaneId::Rot0, data: r0 });
+    jobs.push(PlaneJob::Byte { id: PlaneId::Rot1, data: r1 });
+    jobs.push(PlaneJob::Byte { id: PlaneId::Rot2, data: r2 });
+    if !opts.compact_rot {
+        jobs.push(PlaneJob::Byte { id: PlaneId::Rot3, data: r3 });
+    }
+    jobs.push(PlaneJob::Byte { id: PlaneId::Opacity, data: op });
+    jobs.push(PlaneJob::Byte { id: PlaneId::ShDcR, data: dc_r });
+    jobs.push(PlaneJob::Byte { id: PlaneId::ShDcG, data: dc_g });
+    jobs.push(PlaneJob::Byte { id: PlaneId::ShDcB, data: dc_b });
     if let Some(sh1) = sh1_planes {
         let sh1_ids = [
             PlaneId::Sh1_0,
@@ -1128,40 +1684,71 @@ pub(crate) fn pack_ordered_atlas<E: FrameEncoder>(
             PlaneId::Sh1_7,
             PlaneId::Sh1_8,
         ];
-        for (pid, plane) in sh1_ids.into_iter().zip(sh1) {
-            raw_planes.push((pid, smooth_pred, predict_plane_u8(&plane, w, h, smooth_pred)));
+        for (id, data) in sh1_ids.into_iter().zip(sh1) {
+            jobs.push(PlaneJob::Byte { id, data });
         }
     }
 
-    // Compress each plane with the selected entropy codec.
-    let mut table = Vec::with_capacity(raw_planes.len());
-    let mut compressed_payloads: Vec<Vec<u8>> = Vec::with_capacity(raw_planes.len());
+    Ok(PreparedAtlas {
+        bounds,
+        jobs,
+        w,
+        h,
+        #[cfg(feature = "rayon")]
+        pixels,
+    })
+}
+
+fn predict_job(
+    job: PlaneJob,
+    w: usize,
+    h: usize,
+    forced_pred: Option<AtlasPredictor>,
+) -> Vec<(PlaneId, AtlasPredictor, Vec<u8>)> {
+    match job {
+        PlaneJob::PosPair { hi_id, lo_id, vals } => {
+            let pred = forced_pred.unwrap_or_else(|| choose_predictor_u16_pair(&vals, w, h));
+            let (hi, lo) = predict_plane_u16_split(&vals, w, h, pred);
+            vec![(hi_id, pred, hi), (lo_id, pred, lo)]
+        }
+        PlaneJob::Byte { id, data } => {
+            let pred = forced_pred.unwrap_or_else(|| {
+                if id == PlaneId::Rot3 {
+                    AtlasPredictor::Raw
+                } else {
+                    choose_predictor_u8(&data, w, h)
+                }
+            });
+            let out = if pred == AtlasPredictor::Raw {
+                data
+            } else {
+                predict_plane_u8(&data, w, h, pred)
+            };
+            vec![(id, pred, out)]
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_wsa1_container(
+    bounds: QuantizedBounds,
+    width: u32,
+    height: u32,
+    splat_count: usize,
+    opts: &AtlasOptions,
+    input_splat_count: u32,
+    occupied_cells: u32,
+    boundary_cells_total: u32,
+    boundary_cells_retained: u32,
+    encoded_planes: Vec<(PlaneTableEntry, Vec<u8>)>,
+) -> Result<(Vec<u8>, AtlasInfo)> {
+    let mut table = Vec::with_capacity(encoded_planes.len());
     let mut total_uncompressed = 0usize;
     let mut total_compressed = 0usize;
-
-    for (plane_id, predictor, raw) in raw_planes {
-        let raw_len = raw.len();
-        total_uncompressed += raw_len;
-        let payload = match opts.plane_codec {
-            PlaneCodec::Raw => raw,
-            PlaneCodec::Zstd => {
-                let enc = zstd_encoder
-                    .as_deref_mut()
-                    .ok_or(Error::Invalid("Zstd plane codec requires a FrameEncoder"))?;
-                enc.compress(&raw, opts.zstd_level)?
-            }
-            PlaneCodec::Rans => rans_encode_plane(&raw),
-        };
-        total_compressed += payload.len();
-        table.push(PlaneTableEntry {
-            plane_id,
-            predictor,
-            uncompressed_len: u32::try_from(raw_len)
-                .map_err(|_| Error::Invalid("WSA1 plane length overflow"))?,
-            compressed_len: u32::try_from(payload.len())
-                .map_err(|_| Error::Invalid("WSA1 compressed plane overflow"))?,
-        });
-        compressed_payloads.push(payload);
+    for (entry, _) in &encoded_planes {
+        total_uncompressed += entry.uncompressed_len as usize;
+        total_compressed += entry.compressed_len as usize;
+        table.push(*entry);
     }
 
     let mut flags = 0u8;
@@ -1181,7 +1768,7 @@ pub(crate) fn pack_ordered_atlas<E: FrameEncoder>(
         version: ATLAS_VERSION,
         flags,
         pos_bits: opts.pos_bits,
-        splat_count: n as u32,
+        splat_count: splat_count as u32,
         atlas_width: width,
         atlas_height: height,
         pos_min_m: bounds.pos_min,
@@ -1203,14 +1790,14 @@ pub(crate) fn pack_ordered_atlas<E: FrameEncoder>(
     for entry in &table {
         entry.write_le(&mut out);
     }
-    for payload in compressed_payloads {
+    for (_, payload) in encoded_planes {
         out.extend_from_slice(&payload);
     }
 
     let info = AtlasInfo {
         header,
         input_splat_count,
-        kept_splat_count: n as u32,
+        kept_splat_count: splat_count as u32,
         occupied_cells,
         boundary_cells_total,
         boundary_cells_retained,
@@ -1222,30 +1809,228 @@ pub(crate) fn pack_ordered_atlas<E: FrameEncoder>(
     Ok((out, info))
 }
 
-/// Decode a `WSA1` byte stream into decompressed, 2D-unpredicted quantized attribute planes.
-pub fn decode_atlas_planes_with<D: FrameDecoder>(
-    data: &[u8],
-    decoder: &mut D,
+/// Pack ordered Gaussians into a `WSA1` byte stream using a caller-supplied [`FrameEncoder`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pack_ordered_atlas<E: FrameEncoder>(
+    ordered: &[Gaussian3D],
+    width: u32,
+    height: u32,
+    opts: &AtlasOptions,
+    input_splat_count: u32,
+    occupied_cells: u32,
+    boundary_cells_total: u32,
+    boundary_cells_retained: u32,
+    mut zstd_encoder: Option<&mut E>,
+) -> Result<(Vec<u8>, AtlasInfo)> {
+    if opts.plane_codec == PlaneCodec::Zstd {
+        check(
+            (1..=19).contains(&opts.zstd_level),
+            "Invalid zstd_level (expected 1..=19)",
+        )?;
+        check(
+            zstd_encoder.is_some(),
+            "Zstd plane codec requires a FrameEncoder",
+        )?;
+    }
+
+    let prepared = materialize_quantized_jobs(ordered, width, height, opts)?;
+    let w = prepared.w;
+    let h = prepared.h;
+    let forced_pred = opts.predictor;
+    let codec = opts.plane_codec;
+
+    // Parallelize rANS/Raw planes when `rayon` is enabled.
+    #[cfg(feature = "rayon")]
+    if codec != PlaneCodec::Zstd && prepared.pixels >= PARALLEL_PLANE_MIN_PIXELS {
+        type EncodedPlaneGroup = Vec<(PlaneTableEntry, Vec<u8>)>;
+        let grouped: Vec<Result<EncodedPlaneGroup>> = prepared
+            .jobs
+            .into_par_iter()
+            .map(|job| {
+                let planes = predict_job(job, w, h, forced_pred);
+                let mut res = Vec::with_capacity(planes.len());
+                for (plane_id, predictor, raw) in planes {
+                    let raw_len = raw.len();
+                    let payload = match codec {
+                        PlaneCodec::Raw => raw,
+                        PlaneCodec::Rans => rans_encode_plane(&raw),
+                        PlaneCodec::Zstd => unreachable!(),
+                    };
+                    let entry = PlaneTableEntry {
+                        plane_id,
+                        predictor,
+                        uncompressed_len: u32::try_from(raw_len)
+                            .map_err(|_| Error::Invalid("WSA1 plane length overflow"))?,
+                        compressed_len: u32::try_from(payload.len())
+                            .map_err(|_| Error::Invalid("WSA1 compressed plane overflow"))?,
+                    };
+                    res.push((entry, payload));
+                }
+                Ok(res)
+            })
+            .collect();
+        let mut encoded_planes = Vec::with_capacity(26);
+        for chunk in grouped {
+            encoded_planes.extend(chunk?);
+        }
+        return finalize_wsa1_container(
+            prepared.bounds,
+            width,
+            height,
+            ordered.len(),
+            opts,
+            input_splat_count,
+            occupied_cells,
+            boundary_cells_total,
+            boundary_cells_retained,
+            encoded_planes,
+        );
+    }
+
+    let mut encoded_planes = Vec::with_capacity(26);
+    for job in prepared.jobs {
+        for (plane_id, predictor, raw) in predict_job(job, w, h, forced_pred) {
+            let raw_len = raw.len();
+            let payload = match codec {
+                PlaneCodec::Raw => raw,
+                PlaneCodec::Zstd => {
+                    let enc = zstd_encoder
+                        .as_deref_mut()
+                        .ok_or(Error::Invalid("Zstd plane codec requires a FrameEncoder"))?;
+                    enc.compress(&raw, opts.zstd_level)?
+                }
+                PlaneCodec::Rans => rans_encode_plane(&raw),
+            };
+            let entry = PlaneTableEntry {
+                plane_id,
+                predictor,
+                uncompressed_len: u32::try_from(raw_len)
+                    .map_err(|_| Error::Invalid("WSA1 plane length overflow"))?,
+                compressed_len: u32::try_from(payload.len())
+                    .map_err(|_| Error::Invalid("WSA1 compressed plane overflow"))?,
+            };
+            encoded_planes.push((entry, payload));
+        }
+    }
+
+    finalize_wsa1_container(
+        prepared.bounds,
+        width,
+        height,
+        ordered.len(),
+        opts,
+        input_splat_count,
+        occupied_cells,
+        boundary_cells_total,
+        boundary_cells_retained,
+        encoded_planes,
+    )
+}
+
+/// Parallel native-Zstd / rANS / Raw Stage 3 encoder using `rayon` across independent planes.
+#[cfg(all(feature = "rayon", feature = "zstd"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pack_ordered_atlas_parallel_zstd(
+    ordered: &[Gaussian3D],
+    width: u32,
+    height: u32,
+    opts: &AtlasOptions,
+    input_splat_count: u32,
+    occupied_cells: u32,
+    boundary_cells_total: u32,
+    boundary_cells_retained: u32,
+) -> Result<(Vec<u8>, AtlasInfo)> {
+    if opts.plane_codec != PlaneCodec::Zstd {
+        let mut none = super::NoZstdCodec;
+        return pack_ordered_atlas(
+            ordered,
+            width,
+            height,
+            opts,
+            input_splat_count,
+            occupied_cells,
+            boundary_cells_total,
+            boundary_cells_retained,
+            Some(&mut none),
+        );
+    }
+    check(
+        (1..=19).contains(&opts.zstd_level),
+        "Invalid zstd_level (expected 1..=19)",
+    )?;
+    let prepared = materialize_quantized_jobs(ordered, width, height, opts)?;
+    if prepared.pixels < PARALLEL_PLANE_MIN_PIXELS {
+        let mut z = ZstdCodec::new()?;
+        return pack_ordered_atlas(
+            ordered,
+            width,
+            height,
+            opts,
+            input_splat_count,
+            occupied_cells,
+            boundary_cells_total,
+            boundary_cells_retained,
+            Some(&mut z),
+        );
+    }
+
+    let w = prepared.w;
+    let h = prepared.h;
+    let forced_pred = opts.predictor;
+    let level = opts.zstd_level;
+
+    // First expand jobs into individual predicted planes in parallel, then compress each plane
+    // in parallel (each rayon worker thread lazily reuses its own ZstdCodec CCtx).
+    let predicted_groups: Vec<Vec<(PlaneId, AtlasPredictor, Vec<u8>)>> = prepared
+        .jobs
+        .into_par_iter()
+        .map(|job| predict_job(job, w, h, forced_pred))
+        .collect();
+    let flat_planes: Vec<(PlaneId, AtlasPredictor, Vec<u8>)> =
+        predicted_groups.into_iter().flatten().collect();
+
+    let encoded_res: Result<Vec<(PlaneTableEntry, Vec<u8>)>> = flat_planes
+        .into_par_iter()
+        .map_init(ZstdCodec::new, |codec_res, (plane_id, predictor, raw)| {
+            let codec = match codec_res.as_mut() {
+                Ok(c) => c,
+                Err(e) => return Err(e.clone()),
+            };
+            let raw_len = raw.len();
+            let payload = codec.compress(&raw, level)?;
+            let entry = PlaneTableEntry {
+                plane_id,
+                predictor,
+                uncompressed_len: u32::try_from(raw_len)
+                    .map_err(|_| Error::Invalid("WSA1 plane length overflow"))?,
+                compressed_len: u32::try_from(payload.len())
+                    .map_err(|_| Error::Invalid("WSA1 compressed plane overflow"))?,
+            };
+            Ok((entry, payload))
+        })
+        .collect();
+
+    finalize_wsa1_container(
+        prepared.bounds,
+        width,
+        height,
+        ordered.len(),
+        opts,
+        input_splat_count,
+        occupied_cells,
+        boundary_cells_total,
+        boundary_cells_retained,
+        encoded_res?,
+    )
+}
+
+fn assemble_decoded_planes(
+    header: AtlasHeader,
+    mut raw_slots: [Option<(AtlasPredictor, Vec<u8>)>; PlaneId::COUNT],
 ) -> Result<DecodedAtlasPlanes> {
-    let parsed = parse_atlas_container(data)?;
-    let header = parsed.header;
     let w = header.atlas_width as usize;
     let h = header.atlas_height as usize;
-    let pixels = header.atlas_pixels();
-    let codec = header.plane_codec();
-
-    let mut raw_slots: [Option<(AtlasPredictor, Vec<u8>)>; PlaneId::COUNT] =
-        core::array::from_fn(|_| None);
-
-    for (entry, payload) in parsed.entries {
-        let mut buf = vec![0u8; pixels];
-        match codec {
-            PlaneCodec::Raw => buf.copy_from_slice(payload),
-            PlaneCodec::Zstd => decoder.decompress_exact(payload, &mut buf)?,
-            PlaneCodec::Rans => rans_decode_plane(payload, &mut buf)?,
-        }
-        raw_slots[entry.plane_id as usize] = Some((entry.predictor, buf));
-    }
+    let qmax = ((1u32 << header.pos_bits) - 1) as u16;
 
     let take = |slots: &mut [Option<(AtlasPredictor, Vec<u8>)>; PlaneId::COUNT],
                 id: PlaneId|
@@ -1255,27 +2040,22 @@ pub fn decode_atlas_planes_with<D: FrameDecoder>(
             .ok_or(Error::Invalid("Missing required WSA1 plane"))
     };
 
-    let qmax = ((1u32 << header.pos_bits) - 1) as u16;
     let (px_pred, px_hi_raw) = take(&mut raw_slots, PlaneId::PosXHi)?;
     let (_, px_lo_raw) = take(&mut raw_slots, PlaneId::PosXLo)?;
-    let (pos_x_hi, pos_x_lo) =
-        unpredict_plane_u16_split(&px_hi_raw, &px_lo_raw, w, h, px_pred, qmax)?;
-
     let (py_pred, py_hi_raw) = take(&mut raw_slots, PlaneId::PosYHi)?;
     let (_, py_lo_raw) = take(&mut raw_slots, PlaneId::PosYLo)?;
-    let (pos_y_hi, pos_y_lo) =
-        unpredict_plane_u16_split(&py_hi_raw, &py_lo_raw, w, h, py_pred, qmax)?;
-
     let (pz_pred, pz_hi_raw) = take(&mut raw_slots, PlaneId::PosZHi)?;
     let (_, pz_lo_raw) = take(&mut raw_slots, PlaneId::PosZLo)?;
-    let (pos_z_hi, pos_z_lo) =
-        unpredict_plane_u16_split(&pz_hi_raw, &pz_lo_raw, w, h, pz_pred, qmax)?;
+
+    let (pos_x_hi, pos_x_lo) = unpredict_plane_u16_split(px_hi_raw, px_lo_raw, w, h, px_pred, qmax)?;
+    let (pos_y_hi, pos_y_lo) = unpredict_plane_u16_split(py_hi_raw, py_lo_raw, w, h, py_pred, qmax)?;
+    let (pos_z_hi, pos_z_lo) = unpredict_plane_u16_split(pz_hi_raw, pz_lo_raw, w, h, pz_pred, qmax)?;
 
     let take_u8 = |slots: &mut [Option<(AtlasPredictor, Vec<u8>)>; PlaneId::COUNT],
                    id: PlaneId|
      -> Result<Vec<u8>> {
         let (pred, buf) = take(slots, id)?;
-        Ok(unpredict_plane_u8(&buf, w, h, pred))
+        Ok(unpredict_plane_u8(buf, w, h, pred))
     };
 
     let scale_x = take_u8(&mut raw_slots, PlaneId::ScaleX)?;
@@ -1336,6 +2116,252 @@ pub fn decode_atlas_planes_with<D: FrameDecoder>(
         sh_dc_b,
         sh1,
     })
+}
+
+/// Parallel version of [`assemble_decoded_planes`] that runs independent 2D inverse predictors
+/// across `rayon` threads.
+#[cfg(feature = "rayon")]
+fn assemble_decoded_planes_parallel(
+    header: AtlasHeader,
+    mut raw_slots: [Option<(AtlasPredictor, Vec<u8>)>; PlaneId::COUNT],
+) -> Result<DecodedAtlasPlanes> {
+    let w = header.atlas_width as usize;
+    let h = header.atlas_height as usize;
+    let qmax = ((1u32 << header.pos_bits) - 1) as u16;
+
+    let take = |slots: &mut [Option<(AtlasPredictor, Vec<u8>)>; PlaneId::COUNT],
+                id: PlaneId|
+     -> Result<(AtlasPredictor, Vec<u8>)> {
+        slots[id as usize]
+            .take()
+            .ok_or(Error::Invalid("Missing required WSA1 plane"))
+    };
+
+    let (px_pred, px_hi_raw) = take(&mut raw_slots, PlaneId::PosXHi)?;
+    let (_, px_lo_raw) = take(&mut raw_slots, PlaneId::PosXLo)?;
+    let (py_pred, py_hi_raw) = take(&mut raw_slots, PlaneId::PosYHi)?;
+    let (_, py_lo_raw) = take(&mut raw_slots, PlaneId::PosYLo)?;
+    let (pz_pred, pz_hi_raw) = take(&mut raw_slots, PlaneId::PosZHi)?;
+    let (_, pz_lo_raw) = take(&mut raw_slots, PlaneId::PosZLo)?;
+
+    // Unpredict all 3 16-bit position pairs and all remaining 8-bit planes concurrently.
+    let mut byte_jobs: Vec<(PlaneId, AtlasPredictor, Vec<u8>)> = Vec::with_capacity(20);
+    for (idx, slot) in raw_slots.iter_mut().enumerate() {
+        if let Some((pred, buf)) = slot.take() {
+            byte_jobs.push((PlaneId::from_u8(idx as u8)?, pred, buf));
+        }
+    }
+
+    let pos_jobs = [
+        (px_pred, px_hi_raw, px_lo_raw),
+        (py_pred, py_hi_raw, py_lo_raw),
+        (pz_pred, pz_hi_raw, pz_lo_raw),
+    ];
+
+    let (pos_res, byte_res) = rayon::join(
+        || -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+            pos_jobs
+                .into_par_iter()
+                .map(|(pred, hi, lo)| unpredict_plane_u16_split(hi, lo, w, h, pred, qmax))
+                .collect()
+        },
+        || -> Vec<(PlaneId, Vec<u8>)> {
+            byte_jobs
+                .into_par_iter()
+                .map(|(id, pred, buf)| (id, unpredict_plane_u8(buf, w, h, pred)))
+                .collect()
+        },
+    );
+
+    let mut pos_iter = pos_res?.into_iter();
+    let (pos_x_hi, pos_x_lo) = pos_iter.next().ok_or(Error::Invalid("Missing PosX"))?;
+    let (pos_y_hi, pos_y_lo) = pos_iter.next().ok_or(Error::Invalid("Missing PosY"))?;
+    let (pos_z_hi, pos_z_lo) = pos_iter.next().ok_or(Error::Invalid("Missing PosZ"))?;
+
+    let mut out_slots: [Option<Vec<u8>>; PlaneId::COUNT] = core::array::from_fn(|_| None);
+    for (id, buf) in byte_res {
+        out_slots[id as usize] = Some(buf);
+    }
+
+    let take_done = |slots: &mut [Option<Vec<u8>>; PlaneId::COUNT], id: PlaneId| -> Result<Vec<u8>> {
+        slots[id as usize]
+            .take()
+            .ok_or(Error::Invalid("Missing required WSA1 plane"))
+    };
+
+    let scale_x = take_done(&mut out_slots, PlaneId::ScaleX)?;
+    let scale_y = take_done(&mut out_slots, PlaneId::ScaleY)?;
+    let scale_z = take_done(&mut out_slots, PlaneId::ScaleZ)?;
+    let rot_0 = take_done(&mut out_slots, PlaneId::Rot0)?;
+    let rot_1 = take_done(&mut out_slots, PlaneId::Rot1)?;
+    let rot_2 = take_done(&mut out_slots, PlaneId::Rot2)?;
+    let rot_3 = if header.compact_rot() {
+        None
+    } else {
+        Some(take_done(&mut out_slots, PlaneId::Rot3)?)
+    };
+    let opacity = take_done(&mut out_slots, PlaneId::Opacity)?;
+    let sh_dc_r = take_done(&mut out_slots, PlaneId::ShDcR)?;
+    let sh_dc_g = take_done(&mut out_slots, PlaneId::ShDcG)?;
+    let sh_dc_b = take_done(&mut out_slots, PlaneId::ShDcB)?;
+
+    let sh1 = if header.has_sh1() {
+        let sh1_ids = [
+            PlaneId::Sh1_0,
+            PlaneId::Sh1_1,
+            PlaneId::Sh1_2,
+            PlaneId::Sh1_3,
+            PlaneId::Sh1_4,
+            PlaneId::Sh1_5,
+            PlaneId::Sh1_6,
+            PlaneId::Sh1_7,
+            PlaneId::Sh1_8,
+        ];
+        let mut planes: [Vec<u8>; 9] = core::array::from_fn(|_| Vec::new());
+        for (dst, pid) in planes.iter_mut().zip(sh1_ids) {
+            *dst = take_done(&mut out_slots, pid)?;
+        }
+        Some(planes)
+    } else {
+        None
+    };
+
+    Ok(DecodedAtlasPlanes {
+        header,
+        pos_x_hi,
+        pos_x_lo,
+        pos_y_hi,
+        pos_y_lo,
+        pos_z_hi,
+        pos_z_lo,
+        scale_x,
+        scale_y,
+        scale_z,
+        rot_0,
+        rot_1,
+        rot_2,
+        rot_3,
+        opacity,
+        sh_dc_r,
+        sh_dc_g,
+        sh_dc_b,
+        sh1,
+    })
+}
+
+/// Decode a `WSA1` byte stream into decompressed, 2D-unpredicted quantized attribute planes.
+pub fn decode_atlas_planes_with<D: FrameDecoder>(
+    data: &[u8],
+    decoder: &mut D,
+) -> Result<DecodedAtlasPlanes> {
+    let parsed = parse_atlas_container(data)?;
+    let header = parsed.header;
+    let pixels = header.atlas_pixels();
+    let codec = header.plane_codec();
+
+    #[cfg(feature = "rayon")]
+    if codec != PlaneCodec::Zstd && pixels >= PARALLEL_PLANE_MIN_PIXELS {
+        let decoded: Result<Vec<(PlaneId, AtlasPredictor, Vec<u8>)>> = parsed
+            .entries
+            .into_par_iter()
+            .map(|(entry, payload)| {
+                let mut buf = vec![0u8; pixels];
+                match codec {
+                    PlaneCodec::Raw => buf.copy_from_slice(payload),
+                    PlaneCodec::Rans => rans_decode_plane(payload, &mut buf)?,
+                    PlaneCodec::Zstd => unreachable!(),
+                }
+                Ok((entry.plane_id, entry.predictor, buf))
+            })
+            .collect();
+        let mut raw_slots: [Option<(AtlasPredictor, Vec<u8>)>; PlaneId::COUNT] =
+            core::array::from_fn(|_| None);
+        for (id, pred, buf) in decoded? {
+            raw_slots[id as usize] = Some((pred, buf));
+        }
+        return assemble_decoded_planes_parallel(header, raw_slots);
+    }
+
+    let mut raw_slots: [Option<(AtlasPredictor, Vec<u8>)>; PlaneId::COUNT] =
+        core::array::from_fn(|_| None);
+
+    for (entry, payload) in parsed.entries {
+        let mut buf = vec![0u8; pixels];
+        match codec {
+            PlaneCodec::Raw => buf.copy_from_slice(payload),
+            PlaneCodec::Zstd => decoder.decompress_exact(payload, &mut buf)?,
+            PlaneCodec::Rans => rans_decode_plane(payload, &mut buf)?,
+        }
+        raw_slots[entry.plane_id as usize] = Some((entry.predictor, buf));
+    }
+
+    assemble_decoded_planes(header, raw_slots)
+}
+
+/// Parallel `libzstd` plane decoder under `rayon`.
+#[cfg(all(feature = "rayon", feature = "zstd"))]
+pub(crate) fn decode_atlas_planes_parallel_zstd(data: &[u8]) -> Result<DecodedAtlasPlanes> {
+    let parsed = parse_atlas_container(data)?;
+    let header = parsed.header;
+    let pixels = header.atlas_pixels();
+    let codec = header.plane_codec();
+
+    if pixels < PARALLEL_PLANE_MIN_PIXELS || codec != PlaneCodec::Zstd {
+        let mut z = ZstdCodec::new()?;
+        return decode_atlas_planes_with(data, &mut z);
+    }
+
+    let decoded: Result<Vec<(PlaneId, AtlasPredictor, Vec<u8>)>> = parsed
+        .entries
+        .into_par_iter()
+        .map_init(ZstdCodec::new, |dec_res, (entry, payload)| {
+            let dec = match dec_res.as_mut() {
+                Ok(d) => d,
+                Err(e) => return Err(e.clone()),
+            };
+            let mut buf = vec![0u8; pixels];
+            dec.decompress_exact(payload, &mut buf)?;
+            Ok((entry.plane_id, entry.predictor, buf))
+        })
+        .collect();
+
+    let mut raw_slots: [Option<(AtlasPredictor, Vec<u8>)>; PlaneId::COUNT] =
+        core::array::from_fn(|_| None);
+    for (id, pred, buf) in decoded? {
+        raw_slots[id as usize] = Some((pred, buf));
+    }
+    assemble_decoded_planes_parallel(header, raw_slots)
+}
+
+/// Parallel pure-Rust `ruzstd` plane decoder under `rayon`.
+#[cfg(all(feature = "rayon", feature = "ruzstd"))]
+pub(crate) fn decode_atlas_planes_parallel_ruzstd(data: &[u8]) -> Result<DecodedAtlasPlanes> {
+    let parsed = parse_atlas_container(data)?;
+    let header = parsed.header;
+    let pixels = header.atlas_pixels();
+    let codec = header.plane_codec();
+
+    if pixels < PARALLEL_PLANE_MIN_PIXELS || codec != PlaneCodec::Zstd {
+        let mut dec = RuzstdDecoder::new();
+        return decode_atlas_planes_with(data, &mut dec);
+    }
+
+    let decoded: Result<Vec<(PlaneId, AtlasPredictor, Vec<u8>)>> = parsed
+        .entries
+        .into_par_iter()
+        .map_init(RuzstdDecoder::new, |dec, (entry, payload)| {
+            let mut buf = vec![0u8; pixels];
+            dec.decompress_exact(payload, &mut buf)?;
+            Ok((entry.plane_id, entry.predictor, buf))
+        })
+        .collect();
+
+    let mut raw_slots: [Option<(AtlasPredictor, Vec<u8>)>; PlaneId::COUNT] =
+        core::array::from_fn(|_| None);
+    for (id, pred, buf) in decoded? {
+        raw_slots[id as usize] = Some((pred, buf));
+    }
+    assemble_decoded_planes_parallel(header, raw_slots)
 }
 
 /// Decode a `WSA1` container into [`DecodedAtlas`] using a caller-supplied [`FrameDecoder`].

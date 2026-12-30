@@ -6,9 +6,10 @@
 //!
 //! Pipeline stages (based on AtlasLC, `arxiv:2607.26525`):
 //! 1. [`prune`] — Coarse-cell local-competition pruning preserving 3D exterior silhouettes.
-//! 2. [`sort`] — Deterministic spherical sort-based conditional 2D rank ordering (`O(N log N)`).
-//! 3. [`pack`] — Collision-free 2D attribute atlas packing, quantization, 2D spatial prediction,
-//!    Zstd/rANS plane compression, and bit-exact 16-byte (`vec4<u32>`) GPU splat unpacking.
+//! 2. [`sort`] — Deterministic spherical sort-based conditional 2D rank ordering (`O(N)` radix
+//!    latitudinal partitioning + meridian-aligned azimuth band sorts).
+//! 3. [`pack`] — Collision-free 2D attribute atlas packing, quantization, adaptive 2D spatial
+//!    prediction, Zstd/rANS plane compression, and bit-exact 16-byte (`vec4<u32>`) GPU unpacking.
 //! 4. [`wire`] — `WSA1` 72-byte little-endian container framing with CRC32C and strict validation.
 
 mod math;
@@ -20,9 +21,9 @@ pub mod wire;
 use alloc::vec::Vec;
 use core::f32::consts::TAU;
 
-#[cfg(feature = "ruzstd")]
+#[cfg(all(feature = "ruzstd", not(feature = "rayon")))]
 use crate::codec::RuzstdDecoder;
-#[cfg(feature = "zstd")]
+#[cfg(all(feature = "zstd", not(feature = "rayon")))]
 use crate::codec::ZstdCodec;
 use crate::codec::{FrameDecoder, FrameEncoder};
 use crate::error::{check, Error, Result};
@@ -101,8 +102,8 @@ pub struct AtlasOptions {
     pub compact_rot: bool,
     /// Emit degree-1 spherical harmonics planes (`FLAG_HAS_SH1`, default `false`).
     pub include_sh1: bool,
-    /// Explicit 2D spatial predictor for all planes, or `None` for automatic defaults (`MED_2D`
-    /// on smooth planes, `RAW` on bit-packed `Rot3`).
+    /// Explicit 2D spatial predictor for all planes, or `None` for automatic entropy-guided
+    /// per-plane selection (`RAW` / `LEFT_DELTA` / `MED_2D`).
     pub predictor: Option<AtlasPredictor>,
     /// Plane entropy codec (`Zstd`, `Rans`, or `Raw`; default `Zstd`).
     pub plane_codec: PlaneCodec,
@@ -232,6 +233,67 @@ pub fn inspect_atlas(data: &[u8]) -> Result<AtlasInfo> {
     })
 }
 
+/// Stage 3 standalone entry point using a caller-supplied [`FrameEncoder`] (useful for granular
+/// stage benchmarking after [`prune_local_competition`] and [`spherical_sort_2d`]).
+pub fn pack_ordered_atlas_with<E: FrameEncoder>(
+    ordered: &[Gaussian3D],
+    width: u32,
+    height: u32,
+    opts: &AtlasOptions,
+    encoder: &mut E,
+) -> Result<(Vec<u8>, AtlasInfo)> {
+    pack::pack_ordered_atlas(
+        ordered,
+        width,
+        height,
+        opts,
+        ordered.len() as u32,
+        0,
+        0,
+        0,
+        Some(encoder),
+    )
+}
+
+/// Stage 3 standalone entry point for `PlaneCodec::Rans` / `PlaneCodec::Raw` (zero Zstd dep).
+pub fn pack_ordered_atlas_no_zstd(
+    ordered: &[Gaussian3D],
+    width: u32,
+    height: u32,
+    opts: &AtlasOptions,
+) -> Result<(Vec<u8>, AtlasInfo)> {
+    let mut codec = NoZstdCodec;
+    pack_ordered_atlas_with(ordered, width, height, opts, &mut codec)
+}
+
+/// Stage 3 standalone entry point using native `libzstd` (parallelized across planes under `rayon`).
+#[cfg(feature = "zstd")]
+pub fn pack_ordered_atlas(
+    ordered: &[Gaussian3D],
+    width: u32,
+    height: u32,
+    opts: &AtlasOptions,
+) -> Result<(Vec<u8>, AtlasInfo)> {
+    #[cfg(feature = "rayon")]
+    {
+        pack::pack_ordered_atlas_parallel_zstd(
+            ordered,
+            width,
+            height,
+            opts,
+            ordered.len() as u32,
+            0,
+            0,
+            0,
+        )
+    }
+    #[cfg(not(feature = "rayon"))]
+    {
+        let mut codec = ZstdCodec::new()?;
+        pack_ordered_atlas_with(ordered, width, height, opts, &mut codec)
+    }
+}
+
 /// Execute Stages 1 + 2 + 3 of the AtlasLC pipeline using a caller-supplied [`FrameEncoder`].
 pub fn encode_atlas_with<E: FrameEncoder>(
     splats: &[Gaussian3D],
@@ -292,42 +354,95 @@ pub fn decode_atlas_planes_no_zstd(data: &[u8]) -> Result<DecodedAtlasPlanes> {
 }
 
 /// Encode `splats` into a `WSA1` container using the native `libzstd` backend (or rANS/Raw when
-/// configured in `opts.plane_codec`).
+/// configured in `opts.plane_codec`). Parallelized across independent planes under `rayon`.
 #[cfg(feature = "zstd")]
 pub fn encode_atlas(splats: &[Gaussian3D], opts: &AtlasOptions) -> Result<(Vec<u8>, AtlasInfo)> {
-    let mut codec = ZstdCodec::new()?;
-    encode_atlas_with(splats, opts, &mut codec)
+    #[cfg(feature = "rayon")]
+    {
+        check(!splats.is_empty(), "Input splat cloud is empty")?;
+        check(
+            splats.len() <= MAX_RECORDS as usize,
+            "Input splat count exceeds MAX_RECORDS",
+        )?;
+        check(
+            opts.retention_ratio.is_finite()
+                && opts.retention_ratio > 0.0
+                && opts.retention_ratio <= 1.0,
+            "Invalid retention_ratio (expected in (0.0, 1.0])",
+        )?;
+        let pruned = prune::prune_local_competition(splats, opts);
+        let kept: Vec<Gaussian3D> = pruned.kept_indices.iter().map(|&i| splats[i]).collect();
+        let layout = sort::spherical_sort_2d(&kept);
+        let ordered: Vec<Gaussian3D> = layout.order.iter().map(|&i| kept[i]).collect();
+        pack::pack_ordered_atlas_parallel_zstd(
+            &ordered,
+            layout.width,
+            layout.height,
+            opts,
+            splats.len() as u32,
+            pruned.occupied_cells,
+            pruned.boundary_cells_total,
+            pruned.boundary_cells_retained,
+        )
+    }
+    #[cfg(not(feature = "rayon"))]
+    {
+        let mut codec = ZstdCodec::new()?;
+        encode_atlas_with(splats, opts, &mut codec)
+    }
 }
 
 /// Decode a `WSA1` container into [`DecodedAtlas`] using the native `libzstd` backend (and
-/// built-in safe rANS for `RANS_PLANES`).
+/// built-in safe rANS for `RANS_PLANES`). Parallelized across independent planes under `rayon`.
 #[cfg(feature = "zstd")]
 pub fn decode_atlas(data: &[u8]) -> Result<DecodedAtlas> {
-    let mut codec = ZstdCodec::new()?;
-    decode_atlas_with(data, &mut codec)
+    let planes = decode_atlas_planes(data)?;
+    let splats = planes.unpack_to_gaussians();
+    Ok(DecodedAtlas {
+        header: planes.header,
+        splats,
+    })
 }
 
 /// Decode a `WSA1` container into [`DecodedAtlasPlanes`] using the native `libzstd` backend.
 #[cfg(feature = "zstd")]
 pub fn decode_atlas_planes(data: &[u8]) -> Result<DecodedAtlasPlanes> {
-    let mut codec = ZstdCodec::new()?;
-    decode_atlas_planes_with(data, &mut codec)
+    #[cfg(feature = "rayon")]
+    {
+        pack::decode_atlas_planes_parallel_zstd(data)
+    }
+    #[cfg(not(feature = "rayon"))]
+    {
+        let mut codec = ZstdCodec::new()?;
+        decode_atlas_planes_with(data, &mut codec)
+    }
 }
 
 /// Decode a `WSA1` container into [`DecodedAtlas`] using the pure-Rust `#![no_std]` `ruzstd`
-/// backend (and built-in safe rANS for `RANS_PLANES`).
+/// backend (and built-in safe rANS for `RANS_PLANES`). Parallelized under `rayon`.
 #[cfg(feature = "ruzstd")]
 pub fn decode_atlas_ruzstd(data: &[u8]) -> Result<DecodedAtlas> {
-    let mut codec = RuzstdDecoder::new();
-    decode_atlas_with(data, &mut codec)
+    let planes = decode_atlas_planes_ruzstd(data)?;
+    let splats = planes.unpack_to_gaussians();
+    Ok(DecodedAtlas {
+        header: planes.header,
+        splats,
+    })
 }
 
 /// Decode a `WSA1` container into [`DecodedAtlasPlanes`] using the pure-Rust `#![no_std]` `ruzstd`
 /// backend (for `sub-windsplat-wasm` and `sub-windsplat-wgpu` consumers).
 #[cfg(feature = "ruzstd")]
 pub fn decode_atlas_planes_ruzstd(data: &[u8]) -> Result<DecodedAtlasPlanes> {
-    let mut codec = RuzstdDecoder::new();
-    decode_atlas_planes_with(data, &mut codec)
+    #[cfg(feature = "rayon")]
+    {
+        pack::decode_atlas_planes_parallel_ruzstd(data)
+    }
+    #[cfg(not(feature = "rayon"))]
+    {
+        let mut codec = RuzstdDecoder::new();
+        decode_atlas_planes_with(data, &mut codec)
+    }
 }
 
 // --- Orientation & quaternion verification utilities ---
@@ -442,7 +557,6 @@ pub fn generate_synthetic_canopy_asset(
         let sin_t = math::sqrt_f32((1.0 - cos_t * cos_t).max(0.0));
         let phi = rand_f32(&mut rng) * TAU;
         let (sp, cp) = math::sin_cos_f32(phi);
-        // Cube-root radius distribution for uniform interior ball r in [0.10, 0.85] m.
         let r = 0.10 + 0.75 * math::exp_f32(math::ln_f32(u.max(1e-6)) / 3.0);
         let pos = [
             center[0] + r * sin_t * cp,
@@ -483,7 +597,6 @@ pub fn generate_synthetic_canopy_asset(
         let (sp, cp) = math::sin_cos_f32(phi);
         let (s3, c3) = math::sin_cos_f32(3.0 * phi);
         let (s2, _) = math::sin_cos_f32(2.0 * cos_t);
-        // Asymmetric multi-lobe silhouette profile.
         let lobe = 1.25 + 0.24 * c3 * sin_t + 0.16 * s2 + 0.10 * s3 * cos_t;
         let shell_r = (lobe + 0.16 * (rand_f32(&mut rng) - 0.5)).clamp(0.92, 1.78);
         let pos = [
@@ -500,7 +613,6 @@ pub fn generate_synthetic_canopy_asset(
             0.25 * sin_t * sp,
             sh * 0.92,
         ]);
-        // Realistic semi-translucent boundary foliage logits (-0.8..+1.0).
         let opacity = -0.8 + 1.8 * rand_f32(&mut rng);
         let sun = 0.5 + 0.5 * cos_t;
         let sh_dc = [
