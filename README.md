@@ -18,7 +18,6 @@ A bit-exact, `#![no_std]` + `alloc` Rust implementation of the **WindSplat** (`W
 | `zstd` | yes | Native `libzstd` backend (`ZstdCodec`) via `zstd-safe` for fast encode & decode |
 | `ruzstd` | no | Pure-Rust `#![no_std]` Zstandard decoder (`RuzstdDecoder`, zero C code; compiles on `x86_64-unknown-none` and `wasm32-unknown-unknown`) |
 | `rayon` | no | Deterministic data-parallel offline encoding (`parallel::*`), bit-exact with single-threaded mode |
-| `zstd-pkg-config` | no | Link system `libzstd` via `pkg-config` instead of bundled `zstd-sys` |
 
 ## Usage
 

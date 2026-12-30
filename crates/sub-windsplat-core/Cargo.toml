@@ -12,7 +12,6 @@ authors.workspace = true
 default = ["std", "zstd"]
 std = ["crc32fast/std"]
 zstd = ["std", "dep:zstd-safe"]
-zstd-pkg-config = ["zstd", "zstd-safe/pkg-config"]
 ruzstd = ["dep:ruzstd"]
 rayon = ["std", "dep:rayon"]
 
