@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check core (no_std, no Zstd backend)
+        run: cargo check --no-default-features -p sub-windsplat-core
+      - name: Check core (no_std + ruzstd)
+        run: cargo check --no-default-features --features ruzstd -p sub-windsplat-core
+      - name: Check bare-metal & wasm32 no_std targets (when available)
+        run: |
+          targets="$(rustup target list --installed 2>/dev/null || true)"
+          if printf '%s\n' "$targets" | grep -Fx 'x86_64-unknown-none' >/dev/null; then
+            cargo check --no-default-features --features ruzstd -p sub-windsplat-core --target x86_64-unknown-none
+          fi
+          if printf '%s\n' "$targets" | grep -Fx 'wasm32-unknown-unknown' >/dev/null; then
+            cargo check --no-default-features --features ruzstd -p sub-windsplat-core --target wasm32-unknown-unknown
+          fi
+      - name: Check core (all features)
+        run: cargo check --all-features -p sub-windsplat-core
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Test (default features)
+        run: cargo test --workspace
+      - name: Test (all features)
+        run: cargo test --workspace --all-features

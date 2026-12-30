@@ -1,0 +1,856 @@
+use alloc::boxed::Box;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::codec::{FrameDecoder, FrameEncoder};
+use crate::decoder::Decoder;
+use crate::error::{check, Result};
+use crate::forest;
+use crate::grid::{unzig, Frame, Grid, Point, Site};
+use crate::lattice::{self, area, halfway, shift, Field, Residuals, PLANES};
+use crate::rans::{self, distance8};
+use crate::wire::{put_u32, read_u32, set_u32, Entry, Options, StreamSource, TreeOptions};
+
+/// 24-byte GPU-ready site descriptor produced by [`ComputeInput::prepare`].
+///
+/// Matches the `ComputeSite` bridge struct for Metal / `wgpu` WGSL reconstruction.
+/// All non-zero dependency indices (`link`, `reference`) are 1-based; zero `link` means previous site.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ComputeSite {
+    pub xy: u32,
+    pub shape: u32,
+    pub pigment: u32,
+    pub surface: u32,
+    pub link: u32,
+    pub reference: u32,
+}
+
+/// 8-byte tie-break painter-order replacement patch for GPU reconstruction.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ComputePatch {
+    pub to: u32,
+    pub from: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<ComputeSite>() == 24);
+    assert!(core::mem::size_of::<ComputePatch>() == 8);
+};
+
+/// Metadata returned by [`ComputeInput::prepare`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ComputeFrame {
+    pub count: u32,
+    pub split: u32,
+    pub patches: u32,
+    pub key: bool,
+}
+
+/// Repack a single WSP5 packet into a WSP6 interleaved-tree + refined-table packet.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn accelerate_packet<E: FrameEncoder>(
+    grid: Grid,
+    key: bool,
+    original_coding: u32,
+    n: usize,
+    raw: &[u8],
+    packet: &[u8],
+    sites: &[Site],
+    prior: Option<&forest::Map>,
+    opt: &TreeOptions,
+    z: &mut E,
+) -> Result<(Vec<u8>, u32, bool)> {
+    if (original_coding & 4) == 0 {
+        return Ok((packet.to_vec(), original_coding, false));
+    }
+
+    let split = read_u32(raw, 0) as usize;
+    let mut at = 8usize;
+    for _ in 0..5 {
+        at += 4 + 4 * read_u32(raw, at) as usize;
+    }
+    let mut field = Field::new(grid, if (original_coding & 2) != 0 { 16 } else { 32 });
+    if !key {
+        let flen = field.data.len();
+        field.data.copy_from_slice(&raw[at..at + flen]);
+        at += flen;
+    }
+
+    let tree_size = read_u32(raw, at) as usize;
+    let old_start = at + 4;
+    let data_start = old_start + tree_size;
+    let color_start = data_start + 2 * n;
+    let color_len = read_u32(raw, 4) as usize;
+    let end = color_start + color_len;
+    let base = original_coding & !8u32;
+
+    let mut residual = vec![0u8; PLANES * n];
+    {
+        let past_map = if (original_coding & 8) != 0 {
+            prior
+        } else {
+            None
+        };
+        let mut r = forest::Walker::new(
+            grid,
+            &field,
+            past_map,
+            None,
+            Some(&mut residual),
+            n,
+            split,
+            Vec::new(),
+        );
+        r.decode_range(&raw[old_start..old_start + tree_size])?;
+    }
+    residual[n * 4..n * 5].copy_from_slice(&raw[data_start..data_start + n]);
+    residual[n * 6..n * 7].copy_from_slice(&raw[data_start + n..data_start + 2 * n]);
+
+    if (original_coding & 16) != 0 {
+        rans::context::decode::<true>(&raw[color_start..end], &mut residual, n, split, None)?;
+    } else {
+        rans::context::decode::<false>(&raw[color_start..end], &mut residual, n, split, None)?;
+    }
+
+    let tuned = if (original_coding & 16) != 0 {
+        rans::context::encode::<true>(&residual, n, split, true)
+    } else {
+        rans::context::encode::<false>(&residual, n, split, true)
+    };
+
+    let mut fast = Vec::new();
+    let mut code = original_coding;
+    let max_level = z.max_level();
+
+    let mut try_packet = |key_tree: Option<&forest::Map>| -> Result<()> {
+        let mut current = forest::Walker::new(
+            grid,
+            &field,
+            key_tree,
+            Some(sites),
+            None,
+            n,
+            split,
+            Vec::new(),
+        );
+        let tree = current.encode_batch()?;
+        if tree.is_empty() || tree.len() > 3 * n {
+            return Ok(());
+        }
+        let mut b = Vec::with_capacity(raw.len() + 2560);
+        b.extend_from_slice(&raw[..at]);
+        set_u32(&mut b, 4, tuned.len() as u32);
+        put_u32(&mut b, tree.len() as u32);
+        b.extend_from_slice(&tree);
+        b.extend_from_slice(&raw[data_start..color_start]);
+        b.extend_from_slice(&tuned);
+        b.extend_from_slice(&raw[end..]);
+
+        let mut attempt = |level: i32| -> Result<()> {
+            let pack = z.compress(&b, level)?;
+            if fast.is_empty() || pack.len() < fast.len() {
+                fast = pack;
+                code = base | 32 | if key_tree.is_some() { 8 } else { 0 };
+            }
+            Ok(())
+        };
+        attempt(opt.level)?;
+        if opt.tight {
+            for level in [19, 22] {
+                if level != opt.level && level <= max_level {
+                    attempt(level)?;
+                }
+            }
+        }
+        Ok(())
+    };
+
+    try_packet(None)?;
+    if !key {
+        if let Some(pr) = prior {
+            try_packet(Some(pr))?;
+        }
+    }
+
+    if !fast.is_empty() {
+        Ok((fast, code, true))
+    } else {
+        Ok((packet.to_vec(), original_coding, false))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Samples {
+    base: [u32; 64],
+    refinement: [u32; 64],
+}
+
+impl Default for Samples {
+    fn default() -> Self {
+        Self {
+            base: [0; 64],
+            refinement: [0; 64],
+        }
+    }
+}
+
+#[derive(Default)]
+struct Directory {
+    pitch: u32,
+    head: u32,
+    offsets: Vec<u32>,
+    cells: Vec<Samples>,
+    row_ref: Vec<u32>,
+    row_y: Vec<u32>,
+}
+
+impl Directory {
+    fn begin_rows(&mut self, width: u32) {
+        self.row_ref.clear();
+        self.row_ref.resize(width as usize, 0);
+        self.row_y.clear();
+        self.row_y.resize(width as usize, 0);
+    }
+
+    fn reset(&mut self, g: Grid, count: u32) {
+        self.pitch = g.width / 8 + 2;
+        self.offsets.clear();
+        self.offsets
+            .resize(((g.height / 8 + 2) * self.pitch) as usize, 0);
+        self.cells.clear();
+        self.cells.push(Samples::default());
+        self.head = 0;
+        let est = (count / 24) as usize;
+        if self.cells.capacity() < est {
+            let cap = ((g.grid / 64 + 1) as usize).min((count / 20 + 1) as usize);
+            self.cells.reserve(cap.saturating_sub(self.cells.len()));
+        }
+    }
+
+    #[inline(always)]
+    fn tile(&self, x: i32, y: i32) -> usize {
+        ((((y + 8) as u32) >> 3) * self.pitch + (((x + 8) as u32) >> 3)) as usize
+    }
+
+    #[inline(always)]
+    fn touch(&mut self, t: usize) -> usize {
+        let mut i = self.offsets[t];
+        if i == 0 {
+            self.head += 1;
+            i = self.head;
+            self.offsets[t] = i;
+            self.cells.push(Samples::default());
+        }
+        i as usize
+    }
+
+    #[inline(always)]
+    fn at(x: i32, y: i32) -> usize {
+        (((y & 7) * 8) + (x & 7)) as usize
+    }
+
+    #[inline(always)]
+    fn get<const INK: bool>(&self, x: i32, y: i32) -> u32 {
+        let q = &self.cells[self.offsets[self.tile(x, y)] as usize];
+        let idx = Self::at(x, y);
+        if INK {
+            q.refinement[idx]
+        } else {
+            q.base[idx]
+        }
+    }
+
+    #[inline(always)]
+    fn put<const INK: bool>(&mut self, v: u32, x: i32, y: i32, length: i32) {
+        let t = self.tile(x, y);
+        let cell_idx = self.touch(t);
+        let q = &mut self.cells[cell_idx];
+        if INK {
+            q.refinement[Self::at(x, y)] = v;
+        } else {
+            let base = Self::at(x & -length, y & -length);
+            if length == 1 {
+                q.base[base] = v;
+                return;
+            }
+            if length == 2 {
+                q.base[base] = v;
+                q.base[base + 1] = v;
+                q.base[base + 8] = v;
+                q.base[base + 9] = v;
+                return;
+            }
+            let len = length as usize;
+            for row in 0..len {
+                for col in 0..len {
+                    q.base[base + row * 8 + col] = v;
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+const fn px(v: u32) -> i32 {
+    (v & 65535) as i32
+}
+
+#[inline(always)]
+const fn py(v: u32) -> i32 {
+    (v >> 16) as i32
+}
+
+#[inline(always)]
+const fn separation(a: u32, b: u32) -> i32 {
+    (px(a) - px(b)).abs() + (py(a) - py(b)).abs()
+}
+
+#[inline(always)]
+const fn scale_of(xy: u32) -> u32 {
+    if (xy & 8) != 0 {
+        0
+    } else if (xy & 16) != 0 {
+        1
+    } else if (xy & 32) != 0 {
+        2
+    } else {
+        3
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Tint {
+    r: u8,
+    g: u8,
+    b: u8,
+    angle: u8,
+}
+
+impl Tint {
+    #[inline(always)]
+    const fn from_bits(v: u32) -> Self {
+        Self {
+            r: v as u8,
+            g: (v >> 8) as u8,
+            b: (v >> 16) as u8,
+            angle: (v >> 24) as u8,
+        }
+    }
+
+    #[inline(always)]
+    const fn bits(self) -> u32 {
+        (self.r as u32)
+            | ((self.g as u32) << 8)
+            | ((self.b as u32) << 16)
+            | ((self.angle as u32) << 24)
+    }
+
+    #[inline(always)]
+    fn mix(&mut self, other: Self) {
+        self.r = halfway(self.r, other.r);
+        self.g = ((i32::from(self.g) + i32::from(other.g)) / 2) as u8;
+        self.b = halfway(self.b, other.b);
+    }
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    fn nudge(&mut self, other: Self) {
+        self.r = lattice::nudge(self.r, other.r);
+        self.g = (i32::from(self.g) + (i32::from(other.g) - i32::from(self.g)) / 3) as u8;
+        self.b = lattice::nudge(self.b, other.b);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rebuild<const INK: bool, const DELTA: bool, const DEVICE_DEPTH: bool>(
+    g: Grid,
+    in_res: &Residuals,
+    d: &[u8],
+    rgb: &[u8],
+    direct: Option<&[u32]>,
+    n: usize,
+    target: &mut Directory,
+    past: &Directory,
+    sites: &mut [ComputeSite],
+    anchor: &[ComputeSite],
+    mut tree: Option<&mut forest::Map>,
+) -> Result<()> {
+    let field = &in_res.field;
+    if INK {
+        target.begin_rows(g.width);
+    }
+    let mut prevxy = u32::MAX;
+    let mut left = 0u32;
+    let mut top = 0u32;
+    let mut next = 0u32;
+    let mut prior = 0u32;
+    let start = if INK { in_res.split } else { 0 };
+    let stop = if INK { n } else { in_res.split };
+    let mut last = if start != 0 {
+        sites[start - 1].pigment
+    } else {
+        0
+    };
+
+    for i in start..stop {
+        let k: u32;
+        let xy: u32;
+        let mut p = Point::default();
+        if let Some(dir) = direct {
+            xy = dir[i];
+            k = if INK { 4 } else { u32::from(d[i] & 3) };
+            p.x = xy as u16;
+            p.y = (xy >> 16) as u16;
+        } else {
+            let code = u32::from(d[i]) | (u32::from(d[n + i]) << 8) | (u32::from(d[2 * n + i]) << 16);
+            let id = if INK {
+                k = 4;
+                let pix = next.wrapping_add(code) & 0xffffff;
+                check(pix < g.grid, "Invalid refinement")?;
+                next = pix + 1;
+                4 * g.grid + pix
+            } else {
+                k = code & 3;
+                let a = next.wrapping_add(code >> 2) & 0x3fffff;
+                check(a < g.grid && (a & (area(k) - 1)) == 0, "Invalid leaf")?;
+                next = a + area(k);
+                4 * (a + shift(k)) + k
+            };
+            check(id >= prior, "Unsorted lattice")?;
+            prior = id;
+            g.center(id, &mut p);
+            xy = u32::from(p.x) | (u32::from(p.y) << 16);
+        }
+
+        let shape_idx = d[3 * n + i] as usize;
+        check(shape_idx < in_res.shapes[k as usize].len(), "Invalid shape index")?;
+        let shape_val = in_res.shapes[k as usize][shape_idx];
+        let x = i32::from(p.x / 16);
+        let y = i32::from(p.y / 16);
+        let len = if INK { 1i32 } else { 1i32 << k };
+        let parent = if INK { target.get::<false>(x, y) } else { 0 };
+
+        if INK {
+            if prevxy != xy {
+                left = if xy.wrapping_sub(16) == prevxy {
+                    i as u32
+                } else {
+                    0
+                };
+                top = if target.row_y[x as usize] == y as u32 {
+                    target.row_ref[x as usize]
+                } else {
+                    0
+                };
+                prevxy = xy;
+            }
+            target.row_y[x as usize] = (y + 1) as u32;
+            target.row_ref[x as usize] = (i + 1) as u32;
+        } else {
+            left = target.get::<false>(x - len, y);
+            top = target.get::<false>(x, y - len);
+        }
+
+        let first = if left != 0 { left } else { top };
+        let mut pred = Tint::from_bits(if first != 0 {
+            sites[(first - 1) as usize].pigment
+        } else {
+            last
+        });
+        if first == 0 || INK {
+            pred.angle = 0;
+        }
+        if left != 0 && top != 0 {
+            let second = Tint::from_bits(sites[(top - 1) as usize].pigment);
+            pred.mix(second);
+            if !INK && distance8(i32::from(pred.angle) - i32::from(second.angle)) < 50 {
+                pred.angle = halfway(pred.angle, second.angle);
+            }
+        }
+
+        let mut link = 0u32;
+        let mut ref_idx = 0u32;
+        if INK {
+            if parent != 0 {
+                let under = sites[(parent - 1) as usize];
+                pred.r = lattice::nudge(pred.r, (under.pigment) as u8);
+                pred.g = (i32::from(pred.g)
+                    + (i32::from((under.pigment >> 8) as u8) - i32::from(pred.g)) / 3)
+                    as u8;
+                pred.b = lattice::nudge(pred.b, (under.pigment >> 16) as u8);
+                if separation(xy, under.xy) <= separation(xy, sites[i - 1].xy) {
+                    link = parent;
+                }
+            }
+            if let Some(ref mut tr) = tree {
+                tr.ink[(y as usize) * (g.width as usize / 8) + (x as usize / 8)] |=
+                    1u8 << (x & 7);
+            }
+        }
+
+        if DELTA {
+            let block = field.tile(&p);
+            let mask = field.data[2 * field.count + block];
+            if mask != 0 {
+                let mv = field.get(block);
+                let rx = x + mv.x;
+                let ry = y + mv.y;
+                if (rx as u32) < g.width && (ry as u32) < g.height {
+                    let mut m = if INK { past.get::<true>(rx, ry) } else { 0 };
+                    if m == 0 {
+                        m = past.get::<false>(rx, ry);
+                    }
+                    if m != 0 {
+                        let a = anchor[(m - 1) as usize];
+                        let key_tint = Tint::from_bits(a.pigment);
+                        if (mask & 1) != 0 {
+                            pred.r = key_tint.r;
+                            pred.g = key_tint.g;
+                            pred.b = key_tint.b;
+                        } else if (mask & 2) != 0 {
+                            pred.mix(key_tint);
+                        }
+                        if !INK && (mask & 4) != 0 && k == scale_of(a.xy) {
+                            pred.angle = key_tint.angle;
+                        }
+                        if (mask & 8) != 0 {
+                            ref_idx = m;
+                        }
+                    }
+                }
+            }
+        }
+
+        pred.r = pred.r.wrapping_add(rgb[i]);
+        pred.g = pred.g.wrapping_add(rgb[n + i]);
+        pred.b = pred.b.wrapping_add(rgb[2 * n + i]);
+        pred.angle = pred.angle.wrapping_add(d[9 * n + i]);
+        let pigment = pred.bits();
+        last = pigment;
+
+        let dz = u32::from(d[5 * n + i]) | (u32::from(d[6 * n + i]) << 8);
+        let dx = d[7 * n + i];
+        let dy = d[8 * n + i];
+        let surface = if DEVICE_DEPTH {
+            dz | (u32::from(dx) << 16) | (u32::from(dy) << 24)
+        } else {
+            let j = if link != 0 { link as usize } else { i };
+            let (from, at) = if j != 0 {
+                (sites[j - 1].surface, sites[j - 1].xy)
+            } else {
+                (0u32, 0u32)
+            };
+            let dot = (px(xy) - px(at)) * (((from >> 16) & 255) as i32 - 128)
+                + (py(xy) - py(at)) * ((from >> 24) as i32 - 128);
+            let z = (from as u16)
+                .wrapping_add((dot * 3 / 50) as u16)
+                .wrapping_add(unzig(dz as u16));
+            let slope = if ref_idx != 0 {
+                anchor[(ref_idx - 1) as usize].surface
+            } else {
+                from
+            };
+            let out_dx = dx.wrapping_add((slope >> 16) as u8);
+            let out_dy = dy.wrapping_add((slope >> 24) as u8);
+            u32::from(z) | (u32::from(out_dx) << 16) | (u32::from(out_dy) << 24)
+        };
+
+        sites[i] = ComputeSite {
+            xy,
+            shape: shape_val,
+            pigment,
+            surface,
+            link: link | (u32::from(d[4 * n + i]) << 24),
+            reference: ref_idx,
+        };
+
+        if !INK || !DELTA {
+            target.put::<INK>((i + 1) as u32, x, y, len);
+        }
+    }
+    Ok(())
+}
+
+/// WSP6 CPU entropy & causal pigment/angle feeder for GPU (`wgpu` / Metal) reconstruction.
+pub struct ComputeInput<S: StreamSource, D: FrameDecoder> {
+    reader: Decoder<S, D>,
+    anchor_dir: Directory,
+    delta_dir: Directory,
+    centers: Vec<u32>,
+    key: u32,
+}
+
+impl<S: StreamSource, D: FrameDecoder> ComputeInput<S, D> {
+    pub fn new(source: S, zstd: D) -> Result<Self> {
+        let reader = Decoder::new(source, zstd)?;
+        check(
+            reader.version() == 6 && reader.options().stride == 16,
+            "Compute requires registered WSP6",
+        )?;
+        for e in reader.index() {
+            check(e.lattice, "Compute needs lattice packets")?;
+        }
+        Ok(Self {
+            reader,
+            anchor_dir: Directory::default(),
+            delta_dir: Directory::default(),
+            centers: Vec::new(),
+            key: u32::MAX,
+        })
+    }
+
+    pub fn index(&self) -> &[Entry] {
+        self.reader.index()
+    }
+
+    pub fn options(&self) -> &Options {
+        self.reader.options()
+    }
+
+    /// Decode entropy & causal pigment/angle taps for drawing `i` into caller-supplied
+    /// `sites` and `edits` buffers (ready for upload to a `wgpu` storage buffer).
+    ///
+    /// `before_writes` is invoked after Zstd + rANS decoding completes and before
+    /// touching `sites` or `edits` (matching Metal/GPU fence synchronization).
+    pub fn prepare<F: FnOnce()>(
+        &mut self,
+        i: usize,
+        sites: &mut [ComputeSite],
+        anchor: Option<&[ComputeSite]>,
+        edits: &mut [ComputePatch],
+        device_depth: bool,
+        before_writes: F,
+    ) -> Result<ComputeFrame> {
+        let e = *self
+            .reader
+            .index()
+            .get(i)
+            .ok_or(crate::Error::Invalid("Drawing index out of range"))?;
+        let key = e.key as usize == i;
+        if key {
+            self.key = u32::MAX;
+        } else {
+            let anchor_count = self.reader.index()[e.key as usize].count as usize;
+            check(
+                e.key == self.key && anchor.is_some_and(|a| a.len() >= anchor_count),
+                "Unprepared reference",
+            )?;
+        }
+        let n = e.count as usize;
+        check(sites.len() >= n, "ComputeSite buffer too small")?;
+
+        let grid = Grid::new(self.reader.options());
+        let mut preserve = false;
+        if key {
+            let toc = self.reader.index();
+            let mut j = i + 1;
+            while j < toc.len() && toc[j].key as usize == i {
+                preserve |= (toc[j].coding & 8) != 0;
+                j += 1;
+            }
+        }
+
+        self.reader.inflate(i)?;
+        self.centers.resize(n, 0);
+        if preserve {
+            core::mem::swap(&mut self.reader.scratch.nodes, &mut self.reader.scratch.key_nodes);
+        }
+        let in_res = lattice::read_planes(
+            &self.reader.raw,
+            n,
+            grid,
+            None,
+            key,
+            e.coding,
+            &mut self.reader.tree,
+            &mut self.reader.scratch,
+            preserve,
+            Some(&mut self.centers),
+        )?;
+        if preserve {
+            core::mem::swap(&mut self.reader.scratch.nodes, &mut self.reader.scratch.key_nodes);
+        }
+        let has_tree = preserve && self.reader.tree.is_some();
+        if let Some(ref mut tr) = self.reader.tree {
+            if preserve {
+                tr.ink.clear();
+                tr.ink.resize((grid.grid / 8) as usize, 0);
+            }
+        }
+
+        before_writes();
+
+        let patches = (self.reader.raw.len() - in_res.end) / 8;
+        check(edits.len() >= patches, "ComputePatch buffer too small")?;
+        for (j, slot) in edits.iter_mut().take(patches).enumerate() {
+            let off = in_res.end + j * 8;
+            let to = read_u32(&self.reader.raw, off);
+            let from = read_u32(&self.reader.raw, off + 4);
+            check(to < e.count && from < e.count, "Invalid permutation")?;
+            *slot = ComputePatch { to, from };
+        }
+
+        let d = in_res.lanes(&self.reader.raw, &self.reader.scratch);
+        let rgb = in_res.rgb(&self.reader.raw, &self.reader.scratch);
+        let direct = if in_res.has_direct {
+            Some(self.centers.as_slice())
+        } else {
+            None
+        };
+        let anchor_slice = anchor.unwrap_or(&[]);
+
+        if key {
+            self.anchor_dir.reset(grid, e.count);
+            let dummy = Directory::default();
+            let tree_ref = if has_tree {
+                self.reader.tree.as_deref_mut()
+            } else {
+                None
+            };
+            if device_depth {
+                rebuild::<false, false, true>(
+                    grid,
+                    &in_res,
+                    d,
+                    rgb,
+                    direct,
+                    n,
+                    &mut self.anchor_dir,
+                    &dummy,
+                    sites,
+                    anchor_slice,
+                    None,
+                )?;
+                rebuild::<true, false, true>(
+                    grid,
+                    &in_res,
+                    d,
+                    rgb,
+                    direct,
+                    n,
+                    &mut self.anchor_dir,
+                    &dummy,
+                    sites,
+                    anchor_slice,
+                    tree_ref,
+                )?;
+            } else {
+                rebuild::<false, false, false>(
+                    grid,
+                    &in_res,
+                    d,
+                    rgb,
+                    direct,
+                    n,
+                    &mut self.anchor_dir,
+                    &dummy,
+                    sites,
+                    anchor_slice,
+                    None,
+                )?;
+                rebuild::<true, false, false>(
+                    grid,
+                    &in_res,
+                    d,
+                    rgb,
+                    direct,
+                    n,
+                    &mut self.anchor_dir,
+                    &dummy,
+                    sites,
+                    anchor_slice,
+                    tree_ref,
+                )?;
+            }
+        } else {
+            self.delta_dir.reset(grid, e.count);
+            if device_depth {
+                rebuild::<false, true, true>(
+                    grid,
+                    &in_res,
+                    d,
+                    rgb,
+                    direct,
+                    n,
+                    &mut self.delta_dir,
+                    &self.anchor_dir,
+                    sites,
+                    anchor_slice,
+                    None,
+                )?;
+                rebuild::<true, true, true>(
+                    grid,
+                    &in_res,
+                    d,
+                    rgb,
+                    direct,
+                    n,
+                    &mut self.delta_dir,
+                    &self.anchor_dir,
+                    sites,
+                    anchor_slice,
+                    None,
+                )?;
+            } else {
+                rebuild::<false, true, false>(
+                    grid,
+                    &in_res,
+                    d,
+                    rgb,
+                    direct,
+                    n,
+                    &mut self.delta_dir,
+                    &self.anchor_dir,
+                    sites,
+                    anchor_slice,
+                    None,
+                )?;
+                rebuild::<true, true, false>(
+                    grid,
+                    &in_res,
+                    d,
+                    rgb,
+                    direct,
+                    n,
+                    &mut self.delta_dir,
+                    &self.anchor_dir,
+                    sites,
+                    anchor_slice,
+                    None,
+                )?;
+            }
+        }
+
+        if preserve && !has_tree {
+            let mut f = Frame::with_capacity(n);
+            for s in sites.iter().take(n) {
+                let mut p = Point {
+                    x: px(s.xy) as u16,
+                    y: py(s.xy) as u16,
+                    major: (s.shape >> 8) as u8,
+                    ..Point::default()
+                };
+                let id = grid.address(p);
+                p.z = 0;
+                f.push(Site { id, p, group: 0 });
+            }
+            let storage = core::mem::take(&mut self.reader.scratch.key_nodes);
+            let mut m = Box::new(forest::Map::new(grid, storage));
+            check(m.build(&f, in_res.split), "Overlapping key tree")?;
+            m.mark(&f, in_res.split);
+            self.reader.tree = Some(m);
+        }
+
+        if key {
+            self.key = i as u32;
+        }
+        Ok(ComputeFrame {
+            count: e.count,
+            split: in_res.split as u32,
+            patches: patches as u32,
+            key,
+        })
+    }
+}

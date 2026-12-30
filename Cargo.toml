@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/sub-windsplat-core",
+    "crates/sub-windsplat-cli",
+]
+
+[workspace.package]
+version = "0.6.0"
+edition = "2021"
+rust-version = "1.87"
+license = "MIT"
+repository = "https://git.exil.es/algo/SubWindSplat"
+authors = ["Sub-Net e.U. <info@sub-net.at>", "SubWindSplat contributors"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

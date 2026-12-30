@@ -1,0 +1,384 @@
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::error::{check, Result};
+use crate::wire::{put_u32, read_u32, Options};
+
+/// 16-byte registered splat record.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Point {
+    pub x: u16,
+    pub y: u16,
+    pub z: u16,
+    pub dx: u8,
+    pub dy: u8,
+    pub major: u8,
+    pub minor: u8,
+    pub angle: u8,
+    pub thickness: u8,
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Point {
+    #[inline]
+    pub fn from_le_bytes(b: &[u8; 16]) -> Self {
+        Self {
+            x: u16::from_le_bytes([b[0], b[1]]),
+            y: u16::from_le_bytes([b[2], b[3]]),
+            z: u16::from_le_bytes([b[4], b[5]]),
+            dx: b[6],
+            dy: b[7],
+            major: b[8],
+            minor: b[9],
+            angle: b[10],
+            thickness: b[11],
+            r: b[12],
+            g: b[13],
+            b: b[14],
+            a: b[15],
+        }
+    }
+
+    #[inline]
+    pub fn write_le_bytes(&self, out: &mut [u8; 16]) {
+        out[0..2].copy_from_slice(&self.x.to_le_bytes());
+        out[2..4].copy_from_slice(&self.y.to_le_bytes());
+        out[4..6].copy_from_slice(&self.z.to_le_bytes());
+        out[6] = self.dx;
+        out[7] = self.dy;
+        out[8] = self.major;
+        out[9] = self.minor;
+        out[10] = self.angle;
+        out[11] = self.thickness;
+        out[12] = self.r;
+        out[13] = self.g;
+        out[14] = self.b;
+        out[15] = self.a;
+    }
+
+    /// Access attribute byte `l` (`6..16`, matching `((uint8_t*)&p)[l]` in C++).
+    #[inline]
+    pub fn byte(&self, l: usize) -> u8 {
+        match l {
+            6 => self.dx,
+            7 => self.dy,
+            8 => self.major,
+            9 => self.minor,
+            10 => self.angle,
+            11 => self.thickness,
+            12 => self.r,
+            13 => self.g,
+            14 => self.b,
+            15 => self.a,
+            _ => unreachable!(),
+        }
+    }
+
+    /// Set attribute byte `l` (`6..16`).
+    #[inline]
+    pub fn set_byte(&mut self, l: usize, v: u8) {
+        match l {
+            6 => self.dx = v,
+            7 => self.dy = v,
+            8 => self.major = v,
+            9 => self.minor = v,
+            10 => self.angle = v,
+            11 => self.thickness = v,
+            12 => self.r = v,
+            13 => self.g = v,
+            14 => self.b = v,
+            15 => self.a = v,
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// Site in the spatially sorted registration grid.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Site {
+    pub id: u32,
+    pub p: Point,
+    pub group: u8,
+}
+
+pub type Frame = Vec<Site>;
+
+/// Decoded pose containing both spatially sorted sites and draw-order raw bytes.
+#[derive(Clone, Debug, Default)]
+pub struct Pose {
+    pub sites: Frame,
+    pub bytes: Vec<u8>,
+    pub spatial: bool,
+    pub unsorted_guide: Vec<u8>,
+    pub guide: Vec<u8>,
+}
+
+const CENTER_OFFSETS: [u16; 256] = {
+    let mut lut = [0u16; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let m = i >> 2;
+        let adjust = if (i & 3) != 0 { 0 } else { 8 };
+        let x = (m & 1) + ((m >> 1) & 2) + ((m >> 2) & 4);
+        let y = ((m >> 1) & 1) + ((m >> 2) & 2) + ((m >> 3) & 4);
+        lut[i] = (((y * 16 + adjust) << 8) | (x * 16 + adjust)) as u16;
+        i += 1;
+    }
+    lut
+};
+
+/// 8x8 Morton-tiled registration grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Grid {
+    pub width: u32,
+    pub height: u32,
+    pub grid: u32,
+}
+
+impl Grid {
+    #[inline]
+    pub const fn new(o: &Options) -> Self {
+        let width = (o.width + 7) & !7u32;
+        let height = (o.height + 7) & !7u32;
+        Self {
+            width,
+            height,
+            grid: width * height,
+        }
+    }
+
+    #[inline]
+    pub const fn address(&self, g: Point) -> u32 {
+        let x = (g.x / 16) as u32;
+        let y = (g.y / 16) as u32;
+        if g.major == 12 {
+            return self.grid * 4 + y * self.width + x;
+        }
+        let m = (x & 1)
+            + 2 * (y & 1)
+            + 2 * (x & 2)
+            + 4 * (y & 2)
+            + 4 * (x & 4)
+            + 8 * (y & 4);
+        let power = if (g.x & 8) != 0 {
+            0
+        } else if (g.x & 16) != 0 {
+            1
+        } else if (g.x & 32) != 0 {
+            2
+        } else {
+            3
+        };
+        ((y / 8 * (self.width / 8) + x / 8) * 64 + m) * 4 + power
+    }
+
+    #[inline]
+    pub fn center(&self, k: u32, g: &mut Point) {
+        if k >= self.grid * 4 {
+            let k = k - self.grid * 4;
+            g.x = ((k % self.width) * 16 + 8) as u16;
+            g.y = ((k / self.width) * 16 + 8) as u16;
+            return;
+        }
+        let t = k >> 8;
+        let cols = self.width / 8;
+        let off = CENTER_OFFSETS[(k & 255) as usize];
+        g.x = ((t % cols) * 128 + u32::from(off & 255)) as u16;
+        g.y = ((t / cols) * 128 + u32::from(off >> 8)) as u16;
+    }
+}
+
+#[inline]
+pub const fn bucket(s: &Site) -> u32 {
+    ((s.group as u32) << 16) + (65535 - s.p.z as u32)
+}
+
+#[inline]
+pub fn decorrelate(p: &mut Point) {
+    p.r = p.r.wrapping_sub(p.g);
+    p.b = p.b.wrapping_sub(p.g);
+}
+
+#[inline]
+pub fn correlate(p: &mut Point) {
+    p.r = p.r.wrapping_add(p.g);
+    p.b = p.b.wrapping_add(p.g);
+}
+
+/// Extrapolate depth from `prev` in 1/16 pixel units using truncating signed division.
+#[inline]
+pub const fn plane(p: &Point, prev: &Point) -> u16 {
+    let dot = (p.x as i32 - prev.x as i32) * (prev.dx as i32 - 128)
+        + (p.y as i32 - prev.y as i32) * (prev.dy as i32 - 128);
+    prev.z.wrapping_add((dot * 3 / 50) as u16)
+}
+
+#[inline]
+pub const fn zig(d: u16) -> u16 {
+    (d << 1) ^ if d >= 32768 { 0xFFFF } else { 0 }
+}
+
+#[inline]
+pub const fn unzig(d: u16) -> u16 {
+    (d >> 1) ^ 0u16.wrapping_sub(d & 1)
+}
+
+/// Stable counting sort into painter draw order.
+pub fn draw_order(a: &[Site], dst: &mut Vec<u32>) -> Result<()> {
+    let mut m = 0u32;
+    for s in a {
+        m = m.max(bucket(s));
+    }
+    check(m < 8 * 65536, "Depth groups")?;
+    let mut start = vec![0u32; m as usize + 1];
+    for s in a {
+        start[bucket(s) as usize] += 1;
+    }
+    let mut at = 0u32;
+    for v in &mut start {
+        let n = *v;
+        *v = at;
+        at += n;
+    }
+    dst.resize(a.len(), 0);
+    for (i, s) in a.iter().enumerate() {
+        let b = bucket(s) as usize;
+        dst[start[b] as usize] = i as u32;
+        start[b] += 1;
+    }
+    Ok(())
+}
+
+/// Stable counting sort directly into `pose.bytes`, applying tie-break patches.
+pub fn scatter(
+    pose: &mut Pose,
+    data: &[u8],
+    first: usize,
+    end: usize,
+    scratch: Option<&mut Vec<u32>>,
+) -> Result<()> {
+    let n = pose.sites.len();
+    let mut m = 0u32;
+    for q in &pose.sites {
+        m = m.max(bucket(q));
+    }
+    check(m < 8 * 65536, "Depth groups")?;
+
+    let mut local = Vec::new();
+    let start = match scratch {
+        Some(buf) => {
+            buf.clear();
+            buf.resize(m as usize + 1, 0);
+            buf
+        }
+        None => {
+            local.resize(m as usize + 1, 0);
+            &mut local
+        }
+    };
+    for q in &pose.sites {
+        start[bucket(q) as usize] += 1;
+    }
+    let mut base = 0u32;
+    for v in start.iter_mut() {
+        let count = *v;
+        *v = base;
+        base += count;
+    }
+
+    pose.bytes.resize(n * 16, 0);
+    let inspect = pose.unsorted_guide.len() == n * 4;
+    pose.guide.resize(if inspect { n * 4 } else { 0 }, 0);
+
+    for (idx, q) in pose.sites.iter().enumerate() {
+        let b = bucket(q) as usize;
+        let at = start[b] as usize;
+        start[b] += 1;
+        let mut p = q.p;
+        correlate(&mut p);
+        p.write_le_bytes((&mut pose.bytes[16 * at..16 * at + 16]).try_into().unwrap());
+        if inspect {
+            pose.guide[4 * at..4 * at + 4]
+                .copy_from_slice(&pose.unsorted_guide[4 * idx..4 * idx + 4]);
+        }
+    }
+
+    let mut i = first;
+    while i < end {
+        let at = read_u32(data, i) as usize;
+        let from = read_u32(data, i + 4) as usize;
+        check(at < n && from < n, "Invalid permutation")?;
+        let mut p = pose.sites[from].p;
+        correlate(&mut p);
+        p.write_le_bytes((&mut pose.bytes[16 * at..16 * at + 16]).try_into().unwrap());
+        if inspect {
+            pose.guide[4 * at..4 * at + 4]
+                .copy_from_slice(&pose.unsorted_guide[4 * from..4 * from + 4]);
+        }
+        i += 8;
+    }
+    Ok(())
+}
+
+/// Attempt reversible registration onto `grid`. Returns `false` if any record falls
+/// outside the grid, fails exact center recovery, exceeds 8 depth groups, or needs
+/// too many tie-break patches.
+pub fn register_pose(raw: &[u8], grid: Grid, f: &mut Frame, patches: &mut Vec<u8>) -> bool {
+    if u64::from(grid.grid) * 5 > (1u64 << 24) {
+        return false;
+    }
+    let n = raw.len() / 16;
+    f.resize(n, Site::default());
+    let mut group = 0u32;
+    for i in 0..n {
+        let mut p = Point::from_le_bytes(raw[16 * i..16 * i + 16].try_into().unwrap());
+        if u32::from(p.x / 16) >= grid.width || u32::from(p.y / 16) >= grid.height {
+            return false;
+        }
+        let id = grid.address(p);
+        let mut test = Point::default();
+        grid.center(id, &mut test);
+        if p.x != test.x || p.y != test.y {
+            return false;
+        }
+        if i > 0 && p.z > f[i - 1].p.z {
+            group += 1;
+        }
+        if group >= 8 {
+            return false;
+        }
+        decorrelate(&mut p);
+        f[i] = Site {
+            id,
+            p,
+            group: group as u8,
+        };
+    }
+
+    let mut indices: Vec<usize> = (0..n).collect();
+    indices.sort_by_key(|&idx| f[idx].id);
+
+    let mut temp = Vec::with_capacity(n);
+    let mut inverse = vec![0u32; n];
+    for (i, &orig) in indices.iter().enumerate() {
+        temp.push(f[orig]);
+        inverse[orig] = i as u32;
+    }
+    *f = temp;
+
+    let mut order = Vec::new();
+    if draw_order(f, &mut order).is_err() {
+        return false;
+    }
+    for i in 0..n {
+        if order[i] != inverse[i] {
+            put_u32(patches, i as u32);
+            put_u32(patches, inverse[i]);
+        }
+    }
+    patches.len() <= n * 2
+}

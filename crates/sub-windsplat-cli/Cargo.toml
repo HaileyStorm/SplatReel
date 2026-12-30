@@ -1,0 +1,17 @@
+[package]
+name = "sub-windsplat-cli"
+description = "SubWindSplat CLI tool for WindSplat (WSP2-WSP6) lossless animated splat streams"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "wsp"
+path = "src/main.rs"
+
+[dependencies]
+sub-windsplat-core = { version = "0.6.0", path = "../sub-windsplat-core", features = ["std", "zstd", "ruzstd", "rayon"] }
+zstd-safe = { version = "8", default-features = false, features = ["std"] }
