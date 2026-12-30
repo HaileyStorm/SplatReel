@@ -2,7 +2,7 @@
 
 **SubWindSplat** is a pure-Rust (`#![no_std]` + `alloc`), MIT-licensed, **100% SHA-256 bit-exact** re-implementation of [WindSplat](https://github.com/waltwildwest/wind-splat) (`WSP2`–`WSP6`), a lossless random-seek codec for animated Gaussian splat sequences.
 
-| Metric | Upstream C++17 `v0.6.0` | **SubWindSplat `v0.7.1`** | Speedup |
+| Metric | Upstream C++17 `v0.6.0` | **SubWindSplat `v0.8.0`** | Speedup |
 |---|---:|---:|---:|
 | `koi.wsp` decode (`WSP2`, `zstd`) | `2.20 ms` (`210.8 ms` pass) | **`0.20 ms`** (`20.4 ms` pass, `195.7× RT`) | **`10.31×`** |
 | `showa.wsp` decode (`WSP6`, `zstd`) | `6.30 ms` (`298.2 ms` pass) | **`2.81 ms`** (`132.8 ms` pass, `45.2× RT`) | **`2.25×`** |
@@ -71,6 +71,7 @@ Parallel encode (`parallel::*`, `rayon` feature) streams in bounded GOP windows 
 | **SubWindSplat `v0.6.2`** *(SIMD word-pred, L1 rANS, `DecodeLookup`, Amdahl-free)* | **`2.81 ms` / `132.8 ms` (`2.25×`)** | **`0.20 ms` / `20.4 ms` (`10.31×`)** | **`2.23 ms` / `107.0 ms` (`2.07×`)** | **`3.62 s` / `0.58 s` (`8.66×`)** |
 | **SubWindSplat `v0.7.0`** *(+ training-free `WSA1` AtlasLC 3DGS mode)* | **`2.81 ms` / `132.8 ms` (`2.25×`)** | **`0.20 ms` / `20.4 ms` (`10.31×`)** | **`2.23 ms` / `107.0 ms` (`2.07×`)** | **`3.62 s` / `0.58 s` (`8.66×`)** |
 | **SubWindSplat `v0.7.1`** *(zero-copy `WSA1` stages, radix sort, `40.30×` / `5.15 ms` dec, coalesced WGSL)* | **`2.81 ms` / `132.8 ms` (`2.25×`)** | **`0.20 ms` / `20.4 ms` (`10.31×`)** | **`2.23 ms` / `107.0 ms` (`2.07×`)** | **`3.62 s` / `0.58 s` (`8.66×`)** |
+| **SubWindSplat `v0.8.0`** *(runtime SIMD `AVX2`/`SSE2`/`NEON`/`wasm32+simd128`, `8.91 ms` map prep, `0.73 ms` GPU-feed dec, full WGSL unpredict→dequant)* | **`2.81 ms` / `132.8 ms` (`2.25×`)** | **`0.20 ms` / `20.4 ms` (`10.31×`)** | **`2.23 ms` / `107.0 ms` (`2.07×`)** | **`3.62 s` / `0.58 s` (`8.66×`)** |
 
 ### Portable WGSL GPU Compute (`sub-windsplat-wgpu`, RTX 4080 SUPER Vulkan)
 
@@ -181,26 +182,27 @@ const frame0 = dec.decode(0); // Uint8Array of packed 16-byte splats
 
 ### AtlasLC Object-Centric 3DGS Mode (`WSA1`)
 
-SubWindSplat (`v0.7.0+`, tuned in `v0.7.1`) adds a strictly **training-free, source-free** object-centric 3D Gaussian Splatting (3DGS) atlas mode (`sub_windsplat_core::atlas`, container magic `WSA1`) based on **AtlasLC** (`arxiv:2607.26525`, 2026). All existing lossless `WSP2`–`WSP6` streams, APIs, and bit-exact SHA-256 parity remain untouched.
+SubWindSplat (`v0.7.0+`, SIMD + GPU decode pipeline in `v0.8.0`) adds a strictly **training-free, source-free** object-centric 3D Gaussian Splatting (3DGS) atlas mode (`sub_windsplat_core::atlas`, container magic `WSA1`) based on **AtlasLC** (`arxiv:2607.26525`, 2026). All existing lossless `WSP2`–`WSP6` streams, APIs, and bit-exact SHA-256 parity remain untouched.
 
-1. **Stage 1 — Coarse-cell local-competition pruning:** voxelizes metric object space into a `G × G × G` grid (default `G = 32`) with a zero-padded occupancy grid for branchless 6-neighbor exterior detection, retains at least `min_per_boundary_cell` splats per occupied boundary cell, and allocates remaining budget deterministically via water-filling with lazy `O(cell_len)` selection (`100%` exterior silhouette retention at `50%` splat budget).
-2. **Stage 2 — Zero-trig spherical conditional 2D rank ordering:** partitions centered Gaussians across radial shells, polar bands (`-dz / r`), and branchless diamond azimuth via packed `u64` keys and `O(N)` 2-pass LSD radix sort into a collision-free `W × H` 1-to-1 bijection with zero `atan2`/`acos` calls.
-3. **Stage 3 — Zero-copy 2D attribute atlas packing (`WSA1`):** packs quantized positions (`12..=16` bits, `0.033 mm` max error on a `4–5 m` asset), 8-bit log-scales, smallest-three canonical (`w >= 0`, `det(R) = +1`) quaternions (32-bit or compact 24-bit), 8-bit opacity, SH DC, and optional SH1 planes with entropy-guided 2D spatial prediction (`RAW`, `LEFT_DELTA`, `MED_2D`, `PAETH_2D`) and Zstd (`zstd`/`ruzstd`) or `#![no_std]` 4-state rANS compression inside a 72-byte little-endian CRC-32C container.
+1. **Stage 1 — Coarse-cell local-competition pruning:** voxelizes metric object space into a `G × G × G` grid (default `G = 32`) with a zero-padded occupancy grid for branchless 6-neighbor exterior detection, coarse-chunk `rayon` histogramming & per-cell lazy `O(cell_len)` selection, retaining at least `min_per_boundary_cell` splats per occupied boundary cell (`100%` exterior silhouette retention at `50%` splat budget).
+2. **Stage 2 — Zero-trig spherical conditional 2D rank ordering:** partitions centered Gaussians across radial shells, polar bands (`-dz / r`), and branchless diamond azimuth via packed `u64` keys, coarse 4-shell `rayon` parallelism, and `O(N)` 2-pass LSD radix sort into a collision-free `W × H` 1-to-1 bijection with zero `atan2`/`acos` calls.
+3. **Stage 3 — Zero-copy 2D attribute atlas packing (`WSA1`):** packs quantized positions (`12..=16` bits, `0.033 mm` max error on a `4–5 m` asset), 8-bit log-scales, smallest-three canonical (`w >= 0`, `det(R) = +1`) quaternions (32-bit or compact 24-bit), 8-bit opacity, SH DC, and optional SH1 planes with isolated runtime-dispatched SIMD 2D prediction (`AVX2`, `SSE2`, `NEON`, `wasm32 +simd128` with safe `#![no_std]` scalar fallback in `atlas/simd.rs`) and Zstd (`zstd`/`ruzstd`) or `#![no_std]` 4-state rANS compression inside a 72-byte little-endian CRC-32C container.
 
-Verified `linux-amd64` release benchmark (`sub-windsplat atlas-bench --assert-gates`, 100,000 Gaussians → 50,000 kept, `224 × 224` atlas, median of 3 runs):
+Verified `linux-amd64` release benchmark (`sub-windsplat atlas-bench --assert-gates`, 100,000 Gaussians → 50,000 kept, `224 × 224` atlas, `simd_backend=avx2`, median of 3 runs):
 
-| Metric | `v0.7.0` (`linux-amd64`) | **`v0.7.1` (`linux-amd64`)** | Improvement |
-|---|---:|---:|---:|
-| Raw 3DGS PLY → `WSA1` (`zstd` level 6) | `23.600 → 0.712 MB` (`711,946 B`, `33.15×`) | **`23.600 → 0.586 MB` (`585,615 B`, `40.30×`)** | **`-17.7%` size (`+7.15×`)** |
-| Pure-Rust `#![no_std]` `rANS` (`WSA1`) | — | **`0.588 MB` (`588,035 B`, `40.13×`), `29.78 ms` enc / `4.98 ms` dec** | Zero C code |
-| Stage 1 + 2 map prep (`prune` + `sort`) | `29.06 ms` | **`20.46 ms`** (`14.30 ms` prune + `6.11 ms` sort) | **`1.42×` faster** |
-| Stage 3 pack + predict + compress | `~36 ms` | **`13.88 ms`** | **`~2.6×` faster** |
-| Full `WSA1` encode (`zstd` level 6) | `65.26 ms` | **`34.70 ms`** | **`1.88×` faster** |
-| Native `libzstd` decode | `17.42 ms` | **`5.15 ms`** | **`3.38×` faster** |
-| Pure-Rust `#![no_std]` `ruzstd` decode | `21.50 ms` | **`6.19 ms`** (bit-exact with `libzstd`) | **`3.47×` faster** |
-| CPU GPU-splat pack (`pack_gpu_splats_flat`) | — | **`1.10 ms`** | — |
-| Exterior silhouette retention (`50%` budget) | `100.00%` (`4,008 / 4,008`) | **`100.00%`** (`4,008 / 4,008`) vs `59.26%` global top-k | Maintained |
-| Quantization & handedness | `0.033 mm`, `min \|q·q̂\| = 0.999999` | **`0.033 mm`, `min \|q·q̂\| = 0.999990`, `\|det(R) - 1\| <= 3.50e-5`** | 4-landmark PASS |
+| Metric | `v0.7.0` | `v0.7.1` | **`v0.8.0`** | vs `v0.7.0` |
+|---|---:|---:|---:|---:|
+| Raw 3DGS PLY → `WSA1` (`zstd` level 6) | `711,946 B` (`33.15×`) | `585,615 B` (`40.30×`) | **`585,615 B` (`40.30×`)** | **`-17.7%` size (`+7.15×`)** |
+| Pure-Rust `#![no_std]` `rANS` (`WSA1`) | — | `588,035 B`, `29.78` / `4.98 ms` | **`588,035 B` (`40.13×`), `21.69` enc / `5.27 ms` dec** | Zero C code |
+| Stage 1 prune + Stage 2 sort (`map_prep`) | `29.06 ms` | `20.46 ms` (`14.30` + `6.11`) | **`8.91 ms`** (`6.04` prune + `2.87` sort) | **`3.26×` faster** |
+| Stage 3 pack + predict + compress | `~36 ms` | `13.88 ms` | **`10.78 ms`** | **`~3.3×` faster** |
+| Full `WSA1` encode (`zstd` level 6) | `65.26 ms` | `34.70 ms` | **`20.67 ms`** | **`3.16×` faster** |
+| Native `libzstd` full CPU decode | `17.42 ms` | `5.15 ms` | **`5.09 ms`** | **`3.42×` faster** |
+| Pure-Rust `#![no_std]` `ruzstd` full decode | `21.50 ms` | `6.19 ms` | **`5.23 ms`** (bit-exact with `libzstd`) | **`4.11×` faster** |
+| Entropy-only decode for GPU pipeline (`libzstd` / `ruzstd`) | — | — | **`0.73 ms` / `2.79 ms`** | Sub-ms native CPU feed |
+| CPU GPU-splat pack (`pack_gpu_splats_flat`) | — | `1.10 ms` | **`1.03 ms`** | — |
+| Exterior silhouette retention (`50%` budget) | `100.00%` | `100.00%` | **`100.00%`** (`4,008 / 4,008`) vs `59.26%` global top-k | Maintained |
+| Quantization & handedness | `0.033 mm` | `0.033 mm`, `0.999990` | **`0.033 mm`, `min \|q·q̂\| = 0.999990`, `\|det(R) - 1\| <= 3.50e-5`** | 4-landmark PASS |
 
 ```bash
 # Pack a 3DGS .ply asset (or a deterministic synthetic object cloud) to WSA1
@@ -215,8 +217,8 @@ Verified `linux-amd64` release benchmark (`sub-windsplat atlas-bench --assert-ga
 ```
 
 - **C99 FFI (`sub_windsplat.h`, unchanged `SONAME libsub_windsplat.so.0`):** `sub_wsp_atlas_options_default()`, `sub_wsp_atlas_encode()`, `sub_wsp_atlas_info()`, `sub_wsp_atlas_decode()`, `sub_wsp_atlas_decode_ruzstd()`, and `sub_wsp_atlas_free()`.
-- **WebAssembly (`sub-windsplat-wasm`):** `AtlasDecoder` (pure-Rust `ruzstd`/`rANS`, zero `unsafe`) returning packed `Uint32Array` (`4 × splat_count` words) or flat `Float32Array` attributes.
-- **WGPU (`sub-windsplat-wgpu`):** `AtlasReconstructor` + coalesced 4-splat/thread `atlas_unpack.wgsl` (`naga::Capabilities::empty()`) unpacking decoded quantized 2D atlas planes directly into GPU `array<vec4<u32>>` storage buffers with zero-reallocation buffer/bind-group reuse.
+- **WebAssembly (`sub-windsplat-wasm`):** `AtlasDecoder` (pure-Rust `ruzstd`/`rANS`, `#![forbid(unsafe_code)]`, CI-verified with `wasm32 +simd128`) returning packed `Uint32Array`, flat `Float32Array` attributes, or raw post-entropy `decode_raw_gpu_plane_words()` + `plane_predictors()` to feed WebGPU directly.
+- **WGPU (`sub-windsplat-wgpu`):** `AtlasReconstructor` + full baseline WGSL GPU decode pipeline (`atlas_unpredict.wgsl` → coalesced 4-splat/thread `atlas_unpack.wgsl` → `atlas_dequant.wgsl`, all `naga::Capabilities::empty()`) turning raw post-entropy planes into packed `array<vec4<u32>>` or render-ready 64-byte `array<RenderGaussian>` storage buffers with zero-reallocation buffer/bind-group reuse.
 
 ### Debian Packages
 
