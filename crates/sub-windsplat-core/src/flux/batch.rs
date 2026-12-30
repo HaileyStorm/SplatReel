@@ -46,6 +46,7 @@ impl Decoder<'_> {
                 data,
                 toc: Arc::clone(toc),
                 prior: Arc::clone(prior),
+                surface: Default::default(),
                 options: options.clone(),
                 z: ZstdCodec::new()?,
                 cached: None,

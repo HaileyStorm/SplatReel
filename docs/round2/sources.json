@@ -1,0 +1,558 @@
+[
+  {
+    "id": "spring",
+    "split": "dev",
+    "file": "spring.mp4",
+    "sha256": "3f69653c9fd755ae9141bdb7661c3247e78fa43f4e478da1f722e7340a7b8bb9",
+    "url": "https://video.blender.org/object-storage/web_videos/3d95fb3d-c866-42c8-9db1-fe82f48ccb95-480.mp4",
+    "credit": "Spring (2019), Blender Animation Studio / Blender Foundation, studio.blender.org; CC BY 4.0",
+    "license_url": "https://studio.blender.org/projects/spring/pages/about/",
+    "starts": [
+      3712,
+      7425
+    ],
+    "fps": [
+      24,
+      1
+    ],
+    "kind": "film"
+  },
+  {
+    "id": "llamigos",
+    "split": "dev",
+    "file": "llamigos.mp4",
+    "sha256": "dd0475d345cbc608a1192b1eeaf94fa22bab6a25c7a7a438bcc347ac99d0c2ea",
+    "url": "https://video.blender.org/object-storage/web_videos/23f3ef79-15dc-44c5-aa45-cf92e78a4509-720.mp4",
+    "credit": "Caminandes 3: Llamigos (2016), Blender Institute / Blender Foundation, studio.blender.org; CC BY",
+    "license_url": "https://studio.blender.org/blog/caminandes-3-caminandes-on-creative-commons-blog/",
+    "starts": [
+      1200,
+      2400
+    ],
+    "fps": [
+      24,
+      1
+    ],
+    "kind": "film"
+  },
+  {
+    "id": "cosmos",
+    "split": "held",
+    "file": "cosmos.mp4",
+    "sha256": "cb4415d5da85ac5c5f167d163ba6c3565f1c0cdd52e7d233e85be5e95f3a3dd5",
+    "url": "https://video.blender.org/object-storage/web_videos/f507dfdc-e73e-45a4-9778-d758cbe1ce96-480.mp4",
+    "credit": "Cosmos Laundromat: First Cycle (2015), Blender Foundation / gooseberry.blender.org; CC BY 3.0",
+    "license_url": "https://gooseberry.blender.org/license/",
+    "starts": [
+      5844,
+      11688
+    ],
+    "fps": [
+      24,
+      1
+    ],
+    "kind": "film"
+  },
+  {
+    "id": "charge",
+    "split": "held",
+    "file": "charge.mp4",
+    "sha256": "57c42242d24294858ad10c07f6c90388696df1c9bb05ac38e3096b22e5970ac6",
+    "url": "https://video.blender.org/object-storage/web_videos/70528f27-fd51-479f-8146-abb5a7a81fff-720.mp4",
+    "credit": "Charge (2022), Blender Studio / Blender Foundation, studio.blender.org; CC BY",
+    "license_url": "https://studio.blender.org/remixing/",
+    "starts": [
+      2101,
+      4203
+    ],
+    "fps": [
+      24,
+      1
+    ],
+    "kind": "film"
+  },
+  {
+    "id": "robot",
+    "split": "dev",
+    "file": "robot.png",
+    "sha256": "97bddb975a25829c58d26a140654e57ac607294ce14b6f43b709cd3e8dce143c",
+    "url": "https://raw.githubusercontent.com/Tiddybub/2d-assets/80795348682933eac10432ac1a55cf849f4304eb/characters/toon-characters/Robot/Tilesheet/character_robot_sheetHD.png",
+    "credit": "Kenney - Toon Characters (Robot HD)",
+    "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+    "license": "CC0-1.0",
+    "source": "https://kenney.nl/assets/toon-characters",
+    "cell": [
+      192,
+      256
+    ],
+    "scale": 1,
+    "clips": [
+      {
+        "name": "walk",
+        "cells": [
+          36,
+          37,
+          38,
+          39,
+          40,
+          41,
+          42,
+          43
+        ]
+      },
+      {
+        "name": "run",
+        "cells": [
+          24,
+          25,
+          26
+        ]
+      },
+      {
+        "name": "attack",
+        "cells": [
+          27,
+          28,
+          29
+        ]
+      },
+      {
+        "name": "climb",
+        "cells": [
+          5,
+          6
+        ]
+      },
+      {
+        "name": "cheer",
+        "cells": [
+          7,
+          8
+        ]
+      },
+      {
+        "name": "switch",
+        "cells": [
+          12,
+          13
+        ]
+      }
+    ],
+    "sheet_reference": "https://raw.githubusercontent.com/Tiddybub/2d-assets/80795348682933eac10432ac1a55cf849f4304eb/characters/toon-characters/Robot/Tilesheet/character_robot_sheetHD.xml",
+    "license_reference": "https://raw.githubusercontent.com/Tiddybub/2d-assets/80795348682933eac10432ac1a55cf849f4304eb/characters/toon-characters/License.txt",
+    "kind": "sprite",
+    "fps": [
+      12,
+      1
+    ]
+  },
+  {
+    "id": "fire",
+    "split": "dev",
+    "file": "fire.png",
+    "sha256": "c3dba736f2866e5abd7008f5aae4f548c0a8ebaf61894f75071fe337d2c5b1bc",
+    "url": "https://opengameart.org/sites/default/files/fire1_64.png",
+    "credit": "BenHickling - Animated Fire",
+    "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+    "license": "CC0-1.0",
+    "source": "https://opengameart.org/content/animated-fire",
+    "cell": [
+      64,
+      64
+    ],
+    "scale": 1,
+    "clips": [
+      {
+        "name": "fire1",
+        "cells": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20,
+          21,
+          22,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          29,
+          30,
+          31,
+          32,
+          33,
+          34,
+          35,
+          36,
+          37,
+          38,
+          39,
+          40,
+          41,
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51,
+          52,
+          53,
+          54,
+          55,
+          56,
+          57,
+          58,
+          59
+        ]
+      }
+    ],
+    "metadata_reference": "https://huggingface.co/datasets/nyuuzyou/OpenGameArt-CC0",
+    "posted": "Tuesday, October 2, 2018 - 14:32",
+    "kind": "sprite",
+    "fps": [
+      12,
+      1
+    ]
+  },
+  {
+    "id": "boy",
+    "split": "held",
+    "file": "boy.png",
+    "sha256": "f9abce8e1a8c7eaaea502b4cd03fcd3136a4187b378e13276ea3a9113e071c14",
+    "url": "https://opengameart.org/sites/default/files/64x64%20Sprite%20sheet.png",
+    "credit": "Chris_M_The_Game_Dude. - Super Sprite Boy Sprite Sheet. 30 Frames 32x32 & 64x64",
+    "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+    "license": "CC0-1.0",
+    "source": "https://opengameart.org/content/super-sprite-boy-sprite-sheet-30-frames-32x32-64x64",
+    "cell": [
+      64,
+      64
+    ],
+    "scale": 1,
+    "clips": [
+      {
+        "name": "locomotion-A",
+        "cells": [
+          0,
+          1,
+          2
+        ]
+      },
+      {
+        "name": "locomotion-B",
+        "cells": [
+          3,
+          4,
+          5
+        ]
+      },
+      {
+        "name": "poses-A",
+        "cells": [
+          6,
+          8,
+          10,
+          12
+        ]
+      },
+      {
+        "name": "poses-B",
+        "cells": [
+          7,
+          9,
+          11,
+          13
+        ]
+      },
+      {
+        "name": "idle-A",
+        "cells": [
+          14,
+          15,
+          16,
+          17,
+          18
+        ]
+      },
+      {
+        "name": "idle-B",
+        "cells": [
+          19,
+          20,
+          21,
+          22,
+          23
+        ]
+      },
+      {
+        "name": "hurt-A",
+        "cells": [
+          24,
+          25,
+          26
+        ]
+      },
+      {
+        "name": "hurt-B",
+        "cells": [
+          27,
+          28,
+          29
+        ]
+      }
+    ],
+    "metadata_reference": "https://huggingface.co/datasets/nyuuzyou/OpenGameArt-CC0",
+    "posted": "Friday, January 15, 2016 - 12:56",
+    "kind": "sprite",
+    "fps": [
+      12,
+      1
+    ]
+  },
+  {
+    "id": "hits",
+    "split": "held",
+    "file": "fx.zip",
+    "sha256": "831566871401a9c27246a26f7a760bb9db72a140e88ff134748fb023d30ca1fe",
+    "url": "https://opengameart.org/sites/default/files/Free%20Pixel%20Effects%20Pack.zip",
+    "credit": "CodeManu - Free Pixel Effects Pack",
+    "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+    "license": "CC0-1.0",
+    "source": "https://opengameart.org/content/free-pixel-effects-pack",
+    "cell": [
+      100,
+      100
+    ],
+    "scale": 1,
+    "clips": [
+      {
+        "name": "5_magickahit",
+        "cells": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20,
+          21,
+          22,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          29
+        ],
+        "member": "5_magickahit_spritesheet.png"
+      },
+      {
+        "name": "10_weaponhit",
+        "cells": [
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13,
+          14,
+          15,
+          16,
+          17,
+          18,
+          19,
+          20,
+          21,
+          22,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          29
+        ],
+        "member": "10_weaponhit_spritesheet.png"
+      }
+    ],
+    "metadata_reference": "https://huggingface.co/datasets/nyuuzyou/OpenGameArt-CC0",
+    "posted": "Saturday, July 21, 2018 - 14:23",
+    "kind": "sprite",
+    "fps": [
+      12,
+      1
+    ]
+  },
+  {
+    "id": "mushroom",
+    "split": "held",
+    "file": "mushroom.zip",
+    "sha256": "e71a78ccdad33347aee1ba5fb533af6afb06e4ba6a6ec0cb090268a232acfdc6",
+    "url": "https://opengameart.org/sites/default/files/big_mushroom.zip",
+    "credit": "ScratchIO - Animated Mushroom Monster (Pixel-Art)",
+    "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+    "license": "CC0-1.0",
+    "source": "https://opengameart.org/content/animated-mushroom-monster-pixel-art",
+    "cell": [
+      29,
+      28
+    ],
+    "scale": 3,
+    "clips": [
+      {
+        "name": "Spawnpng",
+        "cells": [
+          0,
+          1,
+          4,
+          5,
+          6,
+          7
+        ],
+        "member": "Big Mushroom/Big Mushroom_Spawnpng.png"
+      },
+      {
+        "name": "Walk",
+        "cells": [
+          0,
+          1,
+          2,
+          3,
+          4
+        ],
+        "member": "Big Mushroom/Big Mushroom_Walk.png"
+      },
+      {
+        "name": "Hurt",
+        "cells": [
+          0
+        ],
+        "member": "Big Mushroom/Big Mushroom_Hurt.png"
+      },
+      {
+        "name": "Die",
+        "cells": [
+          1,
+          2,
+          3,
+          4,
+          5
+        ],
+        "member": "Big Mushroom/Big Mushroom_Die.png"
+      },
+      {
+        "name": "De Spawn",
+        "cells": [
+          1,
+          3
+        ],
+        "member": "Big Mushroom/Big Mushroom_De Spawn.png"
+      }
+    ],
+    "metadata_reference": "https://huggingface.co/datasets/nyuuzyou/OpenGameArt-CC0",
+    "posted": "Monday, May 18, 2020 - 09:26",
+    "kind": "sprite",
+    "fps": [
+      12,
+      1
+    ]
+  },
+  {
+    "id": "cesium",
+    "split": "dev",
+    "file": "cesium.glb",
+    "url": "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/main/Models/CesiumMan/glTF-Binary/CesiumMan.glb",
+    "sha256": "b7001eaeea8254bd44773bcd247e78696d94169388fbb2a1800fc69434e777d9",
+    "source": "https://github.com/KhronosGroup/glTF-Sample-Assets/blob/main/Models/CesiumMan/README.md",
+    "credit": "Cesium Man © 2017 Cesium, CC BY 4.0. Cesium logo © 2015 Cesium (trademark noted separately at source). Modified: skinned numeric surface samples from the original animation, nearest texture lookup, one surfel per distinct bind position.",
+    "license_url": "https://creativecommons.org/licenses/by/4.0/",
+    "fps": [
+      24,
+      1
+    ],
+    "first_tick": 1,
+    "frames": 32,
+    "animation": 0,
+    "clip": null,
+    "vertices": 2338,
+    "kind": "rig"
+  },
+  {
+    "id": "deer",
+    "split": "held",
+    "file": "deer.glb",
+    "url": "https://raw.githubusercontent.com/trebeljahr/quaternius-showcase/main/public/glb/animals_pack/Deer.glb",
+    "sha256": "b6558249bfb225313c35dd1b6c91d832b2031d064039bb6b3600a624a882a174",
+    "source": "https://quaternius.com/packs/ultimateanimatedanimals.html",
+    "mirror_credits": "https://github.com/trebeljahr/quaternius-showcase/blob/main/LICENSES.md",
+    "credit": "Deer from Ultimate Animated Animal Pack (July 2021), Quaternius, CC0 1.0. GLB via trebeljahr/quaternius-showcase. Modified: skinned Gallop_Jump numerical samples with vertex and material colors, one surfel per distinct bind position.",
+    "license_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+    "fps": [
+      24,
+      1
+    ],
+    "first_tick": 0,
+    "frames": 32,
+    "animation": 5,
+    "clip": "AnimalArmature|Gallop_Jump",
+    "vertices": 1051,
+    "kind": "rig"
+  },
+  {
+    "id": "kungfu",
+    "file": "000000.ply",
+    "kind": "capture",
+    "split": "held",
+    "fps": [
+      30,
+      1
+    ],
+    "credit": "DyNativeGaussian_sequence · Kungfu Fan Single; non-commercial numerical benchmark only. See capture.json for all eight source files and their hashes.",
+    "url": "https://huggingface.co/datasets/LeeXiangNO1/DyNativeGaussian_sequence",
+    "sha256": "828126532ce01f30c663c2221bb0e08ff2c26e091cc081f8931df002df470655",
+    "license_url": "https://huggingface.co/datasets/LeeXiangNO1/DyNativeGaussian_sequence/blob/e89c1641e51d728cc3e8f38a8ae8f3c468c831d3/LICENSE.md"
+  }
+]

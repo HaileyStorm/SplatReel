@@ -16,6 +16,7 @@ pub use batch::visit_wsp_parallel;
 mod entropy;
 mod motion;
 mod patch;
+mod planes;
 mod relief;
 mod reuse;
 mod scan;
@@ -176,11 +177,7 @@ fn compress(
     }
     if packet.is_empty() {
         coding = ORDERED;
-        packet = crate::ordered::encode_ordered(src, base, w, z, 1)?;
-        depends = !base.is_empty() && !packet.is_empty();
-        if packet.is_empty() {
-            packet = crate::ordered::encode_ordered(src, &[], w, z, 1)?
-        }
+        (packet, depends) = planes::encode(src, base, w, z)?;
     }
     if !runs.is_empty() && runs.len() < packet.len() {
         return Ok((RUNS, runs, true));
@@ -199,6 +196,7 @@ pub struct Decoder<'a> {
     z: ZstdCodec,
     cached: Option<usize>,
     prior: Arc<Vec<u32>>,
+    surface: relief::Scratch,
     anchor: Vec<u8>,
     out: Vec<u8>,
 }
@@ -292,6 +290,7 @@ impl<'a> Decoder<'a> {
             toc: Arc::new(toc),
             z,
             prior: Arc::new(prior),
+            surface: relief::Scratch::default(),
             cached: None,
             anchor: Vec::new(),
             out: Vec::new(),
@@ -370,7 +369,9 @@ impl<'a> Decoder<'a> {
             }
             WIDE => wide::decode(p, base, n, z, out)?,
             SCAN => scan::decode(p, n, z, out)?,
-            RELIEF => relief::decode(p, n, &self.options, z, out, &self.prior)?,
+            RELIEF => self
+                .surface
+                .decode(p, n, &self.options, z, out, &self.prior)?,
             MOTION => motion::decode(p, base, n, z, out)?,
             PATCH => patch::decode(p, base, n, z, out)?,
             _ => return Err(Error::Invalid("Flux coding")),

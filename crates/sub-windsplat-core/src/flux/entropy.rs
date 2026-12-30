@@ -142,6 +142,7 @@ pub(super) fn decode<const N: usize>(
     context: impl Fn(usize, &[u8]) -> usize,
     models: &mut &[u8],
     body: &mut &[u8],
+    scratch: &mut Vec<u32>,
 ) -> Result<()> {
     let (prefix, rest) = models.split_first_chunk::<4>().ok_or(BAD)?;
     *models = rest;
@@ -155,7 +156,13 @@ pub(super) fn decode<const N: usize>(
         "Invalid Flux lane length",
     )?;
     let (data, tail) = body.split_at_checked(len).ok_or(BAD)?;
-    let mut table = vec![0; N * TOTAL as usize];
+    // read_model overwrites the entire active prefix. Keep the high-water
+    // allocation even when the next lane has fewer contexts.
+    let size = N * TOTAL as usize;
+    if scratch.len() < size {
+        scratch.resize(size, 0);
+    }
+    let table = &mut scratch[..size];
     for row in table.chunks_exact_mut(TOTAL as usize) {
         read_model(models, row)?;
     }
@@ -168,10 +175,10 @@ pub(super) fn decode<const N: usize>(
     let mut i = 0;
     let [mut a, mut b, mut c, mut d] = state;
     while i + 4 <= symbols.len() {
-        let (x, u) = step(a, &table, context(i, symbols));
-        let (y, v) = step(b, &table, context(i + 1, symbols));
-        let (z, w) = step(c, &table, context(i + 2, symbols));
-        let (t, r) = step(d, &table, context(i + 3, symbols));
+        let (x, u) = step(a, table, context(i, symbols));
+        let (y, v) = step(b, table, context(i + 1, symbols));
+        let (z, w) = step(c, table, context(i + 2, symbols));
+        let (t, r) = step(d, table, context(i + 3, symbols));
         symbols[i..i + 4].copy_from_slice(&[u, v, w, r]);
         // The state prefix provides safe look-behind even for zero words.
         // No refill is allowed to actually consume any of those 16 bytes.
@@ -192,7 +199,7 @@ pub(super) fn decode<const N: usize>(
     state = [a, b, c, d];
     while i < symbols.len() {
         let s = &mut state[i & 3];
-        let (x, u) = step(*s, &table, context(i, symbols));
+        let (x, u) = step(*s, table, context(i, symbols));
         symbols[i] = u;
         *s = x;
         if x < LOWER {

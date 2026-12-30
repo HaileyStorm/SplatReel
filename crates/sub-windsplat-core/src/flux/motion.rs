@@ -349,11 +349,23 @@ pub(super) fn decode(
     }
     check(head.is_empty(), BAD)?;
     let mut attr = mask & 0xffff_f000;
+    // A changed scale or orientation typically spans several adjacent
+    // planes. Apply whole words while the destination rows are still hot.
     while attr != 0 {
         let k = attr.trailing_zeros() as usize;
-        attr &= attr - 1;
-        for (r, &d) in out.chunks_exact_mut(W).zip(take(&mut data, n)?) {
-            r[k] = r[k].wrapping_add(d);
+        if (attr >> k).trailing_ones() >= 4 {
+            let p = take(&mut data, 4 * n)?;
+            for (i, row) in out.chunks_exact_mut(W).enumerate() {
+                for j in 0..4 {
+                    row[k + j] = row[k + j].wrapping_add(p[j * n + i]);
+                }
+            }
+            attr &= !(15 << k);
+        } else {
+            attr &= attr - 1;
+            for (r, &d) in out.chunks_exact_mut(W).zip(take(&mut data, n)?) {
+                r[k] = r[k].wrapping_add(d)
+            }
         }
     }
     Ok(())

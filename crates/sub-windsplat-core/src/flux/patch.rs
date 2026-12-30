@@ -127,6 +127,7 @@ fn learn(data: &[u8], l: usize, m: usize) -> Option<(Vec<Weights>, Vec<usize>)> 
     }
 }
 
+#[inline(always)]
 fn predict(weights: &[f64], samples: &[[f64; 3]]) -> [u32; 3] {
     let mut q = [0.; 3];
     for (&w, x) in weights.iter().zip(samples) {
@@ -280,48 +281,77 @@ pub(super) fn decode(
             check(x.is_finite(), BAD)?;
         }
     }
-    let mut samples = [[0.; 3]; RANK];
     let planes: [&[u8]; 12] = core::array::from_fn(|i| &raw[pos + i * n..pos + (i + 1) * n]);
-    let material = &raw[pos + 12 * n..];
+    let materials = if mode == 1 {
+        base
+    } else {
+        &raw[pos + 12 * n..]
+    };
     out.resize(n * 32, 0);
-    let mut next = offset;
-    let mut ptr = start;
-    let mut tail = 0;
-    for (i, row) in out.chunks_exact_mut(32).enumerate() {
-        if i == next && ptr < pos {
-            for q in &mut samples[..r] {
-                *q = core::array::from_fn(|a| scalar(&raw, ptr + 4 * a));
-                check(q.iter().all(|x| x.is_finite()), BAD)?;
-                ptr += 12;
-            }
-            next += l;
+    // Isolate complete patches so the inner loop has no boundary checks
+    // for partial groups or coefficient reloads.
+    let mut sample_rows = raw[start..pos].chunks_exact(12 * r);
+    for (cursor, group) in out[offset * 32..].chunks_exact_mut(l * 32).enumerate() {
+        let sample = sample_rows.next().ok_or(crate::Error::Invalid(BAD))?;
+        let mut pts = [[0.; 3]; RANK];
+        for (x, row) in pts.iter_mut().zip(sample.chunks_exact(12)) {
+            *x = [scalar(row, 0), scalar(row, 4), scalar(row, 8)];
+            check(x.iter().all(|q| q.is_finite()), BAD)?;
         }
-        let [x, y, z] = if i >= offset && i < next {
-            predict(&weights[l + i - next][..r], &samples)
+        let begin = offset + cursor * l;
+        let attr = if mode == 2 {
+            &materials[(offset + cursor) * 20..][..20]
         } else {
-            [0; 3]
+            &[]
         };
-        let fix = |k: usize, p: u32| {
-            let u = u32::from_le_bytes([
-                planes[k][i],
-                planes[k + 1][i],
-                planes[k + 2][i],
-                planes[k + 3][i],
-            ]);
-            p.wrapping_add((u >> 1) ^ 0u32.wrapping_sub(u & 1))
-                .to_le_bytes()
-        };
-        row[..4].copy_from_slice(&fix(0, x));
-        row[4..8].copy_from_slice(&fix(4, y));
-        row[8..12].copy_from_slice(&fix(8, z));
-        if mode == 1 {
-            row[12..].copy_from_slice(&base[i * 32 + 12..i * 32 + 32]);
-        } else {
-            row[12..].copy_from_slice(&material[tail..tail + 20]);
-            if mode == 0 || i < offset || i + 1 >= next {
-                tail += 20
+        let draw = |dst: &mut [u8], rank: usize| {
+            for (j, (q, w)) in dst.chunks_exact_mut(32).zip(&weights).enumerate() {
+                let pred = predict(&w[..rank], &pts[..rank]);
+                write(q, begin + j, pred, &planes);
+                let tail = match mode {
+                    0 => &materials[(begin + j) * 20..][..20],
+                    1 => &materials[(begin + j) * 32 + 12..][..20],
+                    _ => attr,
+                };
+                q[12..].copy_from_slice(tail);
             }
+        };
+        // Fixed slices let LLVM unroll the dot products without changing
+        // term order. Higher ranks keep the generic path.
+        match r {
+            2 => draw(group, 2),
+            3 => draw(group, 3),
+            4 => draw(group, 4),
+            _ => draw(group, r),
         }
     }
+    // Literal geometry outside the complete patches still has residuals.
+    for i in (0..offset).chain(offset + m * l..n) {
+        let row = &mut out[32 * i..32 * i + 32];
+        write(row, i, [0; 3], &planes);
+        let at = match mode {
+            1 => i * 32 + 12,
+            2 if i >= offset => (i - m * l + m) * 20,
+            _ => i * 20,
+        };
+        row[12..].copy_from_slice(&materials[at..at + 20]);
+    }
     Ok(())
+}
+
+#[inline(always)]
+fn write(row: &mut [u8], i: usize, [x, y, z]: [u32; 3], planes: &[&[u8]; 12]) {
+    let fix = |k: usize, p: u32| {
+        let u = u32::from_le_bytes([
+            planes[k][i],
+            planes[k + 1][i],
+            planes[k + 2][i],
+            planes[k + 3][i],
+        ]);
+        p.wrapping_add((u >> 1) ^ 0u32.wrapping_sub(u & 1))
+            .to_le_bytes()
+    };
+    row[..4].copy_from_slice(&fix(0, x));
+    row[4..8].copy_from_slice(&fix(4, y));
+    row[8..12].copy_from_slice(&fix(8, z));
 }
