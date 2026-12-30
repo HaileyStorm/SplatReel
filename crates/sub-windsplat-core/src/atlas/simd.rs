@@ -125,9 +125,12 @@ pub fn unpredict_left_delta_row_scalar(row: &mut [u8]) {
     }
 }
 
-/// Scalar reference for finite-safe AABB computation over `splats`.
+/// Scalar reference for unfinalized finite-safe AABB computation over `splats`.
+///
+/// Axes with no finite values remain `(f32::INFINITY, f32::NEG_INFINITY)` so parallel chunk
+/// reductions can merge with `min`/`max` without all-NaN/Inf chunks polluting bounds with `0.0`.
 #[inline]
-pub fn compute_pos_bounds_scalar(splats: &[Gaussian3D]) -> ([f32; 3], [f32; 3]) {
+pub fn compute_pos_bounds_raw_scalar(splats: &[Gaussian3D]) -> ([f32; 3], [f32; 3]) {
     let mut lo = [f32::INFINITY; 3];
     let mut hi = [f32::NEG_INFINITY; 3];
     for s in splats {
@@ -147,6 +150,12 @@ pub fn compute_pos_bounds_scalar(splats: &[Gaussian3D]) -> ([f32; 3], [f32; 3]) 
             hi[2] = hi[2].max(z);
         }
     }
+    (lo, hi)
+}
+
+/// Finalize raw AABB bounds by replacing any axis with no finite observations with `(0.0, 0.0)`.
+#[inline]
+pub fn finalize_pos_bounds((mut lo, mut hi): ([f32; 3], [f32; 3])) -> ([f32; 3], [f32; 3]) {
     for a in 0..3 {
         if !lo[a].is_finite() || !hi[a].is_finite() {
             lo[a] = 0.0;
@@ -154,6 +163,12 @@ pub fn compute_pos_bounds_scalar(splats: &[Gaussian3D]) -> ([f32; 3], [f32; 3]) 
         }
     }
     (lo, hi)
+}
+
+/// Scalar reference for finite-safe AABB computation over `splats`.
+#[inline]
+pub fn compute_pos_bounds_scalar(splats: &[Gaussian3D]) -> ([f32; 3], [f32; 3]) {
+    finalize_pos_bounds(compute_pos_bounds_raw_scalar(splats))
 }
 
 // --- x86 / x86_64 AVX2 & SSE2 implementations ---
@@ -168,7 +183,7 @@ mod x86_impl {
     #[cfg(target_arch = "x86_64")]
     use core::arch::x86_64::*;
 
-    use super::{compute_pos_bounds_scalar, med_pred_scalar, paeth_pred_scalar};
+    use super::{compute_pos_bounds_raw_scalar, med_pred_scalar, paeth_pred_scalar};
     use crate::atlas::Gaussian3D;
 
     #[cfg(any(feature = "std", target_feature = "avx2"))]
@@ -427,9 +442,9 @@ mod x86_impl {
 
     #[cfg(any(feature = "std", target_feature = "sse2"))]
     #[target_feature(enable = "sse2")]
-    pub(super) unsafe fn compute_pos_bounds_sse2(splats: &[Gaussian3D]) -> ([f32; 3], [f32; 3]) {
+    pub(super) unsafe fn compute_pos_bounds_raw_sse2(splats: &[Gaussian3D]) -> ([f32; 3], [f32; 3]) {
         if splats.is_empty() {
-            return ([0.0; 3], [0.0; 3]);
+            return ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
         }
         let mut vlo = _mm_set1_ps(f32::INFINITY);
         let mut vhi = _mm_set1_ps(f32::NEG_INFINITY);
@@ -437,14 +452,13 @@ mod x86_impl {
         let inf_mask = _mm_castsi128_ps(_mm_set1_epi32(0x7f80_0000));
         for s in splats {
             let v = _mm_set_ps(0.0, s.pos[2], s.pos[1], s.pos[0]);
-            // Finite iff (bits & 0x7f80_0000) != 0x7f80_0000
             let is_nf = _mm_cmpeq_ps(_mm_and_ps(v, inf_mask), inf_mask);
             non_finite = _mm_or_ps(non_finite, is_nf);
             vlo = _mm_min_ps(vlo, v);
             vhi = _mm_max_ps(vhi, v);
         }
         if _mm_movemask_ps(non_finite) != 0 {
-            return compute_pos_bounds_scalar(splats);
+            return compute_pos_bounds_raw_scalar(splats);
         }
         let mut lo_arr = [0.0f32; 4];
         let mut hi_arr = [0.0f32; 4];
@@ -948,13 +962,13 @@ pub fn unpredict_left_delta_row(row: &mut [u8]) {
     unpredict_left_delta_row_scalar(row);
 }
 
-/// Vectorized AABB `[min_xyz, max_xyz]` reduction over `splats`.
+/// Vectorized unfinalized AABB reduction over `splats` (empty/all-NaN axes stay `(INF, -INF)`).
 #[inline]
-pub fn compute_pos_bounds_simd(splats: &[Gaussian3D]) -> ([f32; 3], [f32; 3]) {
+pub fn compute_pos_bounds_raw_simd(splats: &[Gaussian3D]) -> ([f32; 3], [f32; 3]) {
     #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "std"))]
     {
         if std::is_x86_feature_detected!("sse2") {
-            return unsafe { x86_impl::compute_pos_bounds_sse2(splats) };
+            return unsafe { x86_impl::compute_pos_bounds_raw_sse2(splats) };
         }
     }
     #[cfg(all(
@@ -963,8 +977,14 @@ pub fn compute_pos_bounds_simd(splats: &[Gaussian3D]) -> ([f32; 3], [f32; 3]) {
         target_feature = "sse2"
     ))]
     {
-        return unsafe { x86_impl::compute_pos_bounds_sse2(splats) };
+        return unsafe { x86_impl::compute_pos_bounds_raw_sse2(splats) };
     }
     #[allow(unreachable_code)]
-    compute_pos_bounds_scalar(splats)
+    compute_pos_bounds_raw_scalar(splats)
+}
+
+/// Vectorized AABB `[min_xyz, max_xyz]` reduction over `splats`.
+#[inline]
+pub fn compute_pos_bounds_simd(splats: &[Gaussian3D]) -> ([f32; 3], [f32; 3]) {
+    finalize_pos_bounds(compute_pos_bounds_raw_simd(splats))
 }

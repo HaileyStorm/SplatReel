@@ -422,12 +422,17 @@ fn next_clamped_capacity(needed: usize) -> usize {
 }
 
 #[inline]
-fn checked_buf_bytes(count: usize, elem_size: usize) -> u64 {
-    u64::try_from(count)
+fn checked_buf_bytes(count: usize, elem_size: usize) -> Result<u64, WgpuError> {
+    let bytes = u64::try_from(count)
         .ok()
         .and_then(|c| c.checked_mul(elem_size as u64))
-        .expect("GPU buffer byte size overflow")
-        .max(16)
+        .ok_or(WgpuError::InvalidInput("GPU buffer byte size overflow"))?;
+    Ok(bytes.max(16))
+}
+
+#[inline]
+fn clamped_buf_bytes(count: usize, elem_size: usize) -> u64 {
+    (count as u64).saturating_mul(elem_size as u64).max(16)
 }
 
 fn create_anchor_slot(device: &wgpu::Device, cap: usize) -> AnchorSlot {
@@ -435,7 +440,7 @@ fn create_anchor_slot(device: &wgpu::Device, cap: usize) -> AnchorSlot {
     let buffer = create_storage_buf(
         device,
         "subwsp-anchor-surfaces",
-        checked_buf_bytes(cap, 4),
+        clamped_buf_bytes(cap, 4),
         wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
     );
     AnchorSlot {
@@ -1021,43 +1026,43 @@ impl RingSlot {
         let sites = create_storage_buf(
             device,
             "subwsp-sites",
-            checked_buf_bytes(site_cap, size_of::<ComputeSite>()),
+            clamped_buf_bytes(site_cap, size_of::<ComputeSite>()),
             wgpu::BufferUsages::COPY_DST,
         );
         let patches = create_storage_buf(
             device,
             "subwsp-patches",
-            checked_buf_bytes(patch_cap, size_of::<ComputePatch>()),
+            clamped_buf_bytes(patch_cap, size_of::<ComputePatch>()),
             wgpu::BufferUsages::COPY_DST,
         );
         let surfaces = create_storage_buf(
             device,
             "subwsp-surfaces",
-            checked_buf_bytes(site_cap, 4),
+            clamped_buf_bytes(site_cap, 4),
             wgpu::BufferUsages::COPY_SRC,
         );
         let scan_vals = create_storage_buf(
             device,
             "subwsp-scan-vals",
-            checked_buf_bytes(site_cap, 4),
+            clamped_buf_bytes(site_cap, 4),
             wgpu::BufferUsages::empty(),
         );
         let block_sums = create_storage_buf(
             device,
             "subwsp-block-sums",
-            checked_buf_bytes(num_tiles, 4),
+            clamped_buf_bytes(num_tiles, 4),
             wgpu::BufferUsages::empty(),
         );
         let lvl1 = create_storage_buf(
             device,
             "subwsp-scan-lvl1",
-            checked_buf_bytes(lvl1_elems, 4),
+            clamped_buf_bytes(lvl1_elems, 4),
             wgpu::BufferUsages::empty(),
         );
         let lvl2 = create_storage_buf(
             device,
             "subwsp-scan-lvl2",
-            checked_buf_bytes(lvl2_elems, 4),
+            clamped_buf_bytes(lvl2_elems, 4),
             wgpu::BufferUsages::empty(),
         );
         let lvl3 = create_storage_buf(
@@ -1069,31 +1074,31 @@ impl RingSlot {
         let pairs_a = create_storage_buf(
             device,
             "subwsp-pairs-a",
-            checked_buf_bytes(site_cap, 8),
+            clamped_buf_bytes(site_cap, 8),
             wgpu::BufferUsages::empty(),
         );
         let pairs_b = create_storage_buf(
             device,
             "subwsp-pairs-b",
-            checked_buf_bytes(site_cap, 8),
+            clamped_buf_bytes(site_cap, 8),
             wgpu::BufferUsages::empty(),
         );
         let tile_hists = create_storage_buf(
             device,
             "subwsp-tile-hists",
-            checked_buf_bytes(tile_hist_elems, 4),
+            clamped_buf_bytes(tile_hist_elems, 4),
             wgpu::BufferUsages::empty(),
         );
         let patch_win = create_storage_buf(
             device,
             "subwsp-patch-win",
-            checked_buf_bytes(site_cap, 4),
+            clamped_buf_bytes(site_cap, 4),
             wgpu::BufferUsages::COPY_DST,
         );
         let output = create_storage_buf(
             device,
             "subwsp-output",
-            checked_buf_bytes(site_cap, 16),
+            clamped_buf_bytes(site_cap, 16),
             wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::VERTEX,
         );
 
@@ -1259,7 +1264,7 @@ impl RingSlot {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn ensure_readback(&mut self, device: &wgpu::Device) {
-        let required_bytes = checked_buf_bytes(self.site_cap, 16);
+        let required_bytes = clamped_buf_bytes(self.site_cap, 16);
         let need_alloc = match &self.readback {
             Some(buf) => buf.size() < required_bytes,
             None => true,
@@ -2199,7 +2204,7 @@ impl WgpuRingReconstructor {
         if count == 0 {
             return Ok(Vec::new());
         }
-        let byte_len = checked_buf_bytes(count, 16);
+        let byte_len = checked_buf_bytes(count, 16)?;
         let readback = slot.readback.take().ok_or(WgpuError::ReadbackFailed(
             "slot readback staging buffer missing",
         ))?;
@@ -2707,8 +2712,9 @@ mod tests {
         assert_eq!(next_clamped_capacity(usize::MAX), max_cap);
         assert_eq!(
             checked_buf_bytes(max_cap, size_of::<ComputeSite>()),
-            (MAX_RECORDS as u64) * 24
+            Ok((MAX_RECORDS as u64) * 24)
         );
-        assert_eq!(checked_buf_bytes(1, 4), 16);
+        assert_eq!(checked_buf_bytes(1, 4), Ok(16));
+        assert!(checked_buf_bytes(usize::MAX, 64).is_err());
     }
 }

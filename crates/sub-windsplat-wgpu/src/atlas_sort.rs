@@ -2,15 +2,16 @@
 //!
 //! Reads `array<RenderGaussian>` (from [`crate::AtlasReconstructor::render_buffer`]),
 //! generates order-preserving `u32` camera-depth keys, and sorts splat indices on the GPU
-//! using baseline WGSL (`naga::Capabilities::empty()`). Reuses all GPU buffers and bind
-//! groups across frames with zero allocations while `count <= capacity`.
+//! using baseline WGSL (`naga::Capabilities::empty()`, strict WebGPU §14.1 non-aliasing
+//! bind-group layouts). Reuses all GPU buffers and bind groups across frames with zero
+//! allocations while `count <= capacity`.
 
 use std::mem::size_of;
 use std::num::NonZeroU64;
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::{checked_buf_bytes, create_storage_buf, WgpuError};
+use crate::{checked_buf_bytes, clamped_buf_bytes, create_storage_buf, WgpuError};
 
 /// WGSL compute shader for camera-space depth key generation (`RenderGaussian` -> `KeyIdx`).
 pub const ATLAS_DEPTH_KEYS_WGSL: &str = include_str!("shaders/atlas_depth_keys.wgsl");
@@ -126,8 +127,9 @@ pub struct AtlasDepthSorter {
     keys_pipeline: wgpu::ComputePipeline,
     keys_params_buf: wgpu::Buffer,
 
-    sort_bgl0: wgpu::BindGroupLayout,
-    sort_bgl1: wgpu::BindGroupLayout,
+    radix_bgl: wgpu::BindGroupLayout,
+    scan_bgl: wgpu::BindGroupLayout,
+    extract_bgl: wgpu::BindGroupLayout,
     histogram_pipeline: wgpu::ComputePipeline,
     scatter_pipeline: wgpu::ComputePipeline,
     scan_local_pipeline: wgpu::ComputePipeline,
@@ -148,6 +150,7 @@ pub struct AtlasDepthSorter {
     bg_scan_hists: wgpu::BindGroup,
     bg_scan_lvl1: wgpu::BindGroup,
     bg_scan_lvl2: wgpu::BindGroup,
+    bg_extract: wgpu::BindGroup,
 
     cap_splats: usize,
     buffer_generation: u64,
@@ -225,112 +228,92 @@ impl AtlasDepthSorter {
             cache: None,
         });
 
-        let sort_bgl0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("subwsp-atlas-sort-bgl0"),
+        let sort_uniform_entry = wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: true,
+                min_binding_size: NonZeroU64::new(size_of::<SortParams>() as u64),
+            },
+            count: None,
+        };
+        let storage_entry = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+
+        // Pass-specific non-aliasing bind group layouts (WebGPU §14.1 compliant):
+        // - `radix_bgl`:   bindings 0, 1 (pairs_in RO), 2 (pairs_out RW), 3 (tile_hists RW)
+        // - `scan_bgl`:    bindings 0, 4 (scan_data RW), 5 (scan_blocks RW)
+        // - `extract_bgl`: bindings 0, 1 (pairs_in RO), 6 (sorted_indices RW)
+        let radix_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("subwsp-atlas-radix-bgl"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: NonZeroU64::new(size_of::<SortParams>() as u64),
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                sort_uniform_entry,
+                storage_entry(1, true),
+                storage_entry(2, false),
+                storage_entry(3, false),
+            ],
+        });
+        let scan_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("subwsp-atlas-scan-bgl"),
+            entries: &[
+                sort_uniform_entry,
+                storage_entry(4, false),
+                storage_entry(5, false),
+            ],
+        });
+        let extract_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("subwsp-atlas-extract-bgl"),
+            entries: &[
+                sort_uniform_entry,
+                storage_entry(1, true),
+                storage_entry(6, false),
             ],
         });
 
-        let sort_bgl1 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("subwsp-atlas-sort-bgl1"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: false },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
-        });
-
-        let sort_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("subwsp-atlas-sort-layout"),
-            bind_group_layouts: &[&sort_bgl0, &sort_bgl1],
+        let radix_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("subwsp-atlas-radix-layout"),
+            bind_group_layouts: &[&radix_bgl],
             push_constant_ranges: &[],
         });
+        let scan_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("subwsp-atlas-scan-layout"),
+            bind_group_layouts: &[&scan_bgl],
+            push_constant_ranges: &[],
+        });
+        let extract_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("subwsp-atlas-extract-layout"),
+            bind_group_layouts: &[&extract_bgl],
+            push_constant_ranges: &[],
+        });
+
         let sort_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("subwsp-atlas-sort-shader"),
             source: wgpu::ShaderSource::Wgsl(ATLAS_RADIX_SORT_WGSL.into()),
         });
-        let mk = |ep: &str| {
+        let mk = |ep: &str, layout: &wgpu::PipelineLayout| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(ep),
-                layout: Some(&sort_layout),
+                layout: Some(layout),
                 module: &sort_module,
                 entry_point: Some(ep),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 cache: None,
             })
         };
-        let histogram_pipeline = mk("radix_histogram");
-        let scatter_pipeline = mk("radix_scatter");
-        let scan_local_pipeline = mk("scan_local");
-        let scan_add_pipeline = mk("scan_add");
-        let extract_pipeline = mk("extract_indices");
+        let histogram_pipeline = mk("radix_histogram", &radix_layout);
+        let scatter_pipeline = mk("radix_scatter", &radix_layout);
+        let scan_local_pipeline = mk("scan_local", &scan_layout);
+        let scan_add_pipeline = mk("scan_add", &scan_layout);
+        let extract_pipeline = mk("extract_indices", &extract_layout);
 
         let keys_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("subwsp-atlas-depth-keys-params"),
@@ -358,11 +341,13 @@ impl AtlasDepthSorter {
             bg_scan_hists,
             bg_scan_lvl1,
             bg_scan_lvl2,
+            bg_extract,
         ) = Self::alloc_buffers(
             device,
             cap_splats,
-            &sort_bgl0,
-            &sort_bgl1,
+            &radix_bgl,
+            &scan_bgl,
+            &extract_bgl,
             &sort_params_buf,
         );
 
@@ -373,8 +358,9 @@ impl AtlasDepthSorter {
             keys_bgl,
             keys_pipeline,
             keys_params_buf,
-            sort_bgl0,
-            sort_bgl1,
+            radix_bgl,
+            scan_bgl,
+            extract_bgl,
             histogram_pipeline,
             scatter_pipeline,
             scan_local_pipeline,
@@ -393,6 +379,7 @@ impl AtlasDepthSorter {
             bg_scan_hists,
             bg_scan_lvl1,
             bg_scan_lvl2,
+            bg_extract,
             cap_splats,
             buffer_generation: 0,
             last_count: 0,
@@ -407,8 +394,9 @@ impl AtlasDepthSorter {
     fn alloc_buffers(
         device: &wgpu::Device,
         cap_splats: usize,
-        sort_bgl0: &wgpu::BindGroupLayout,
-        sort_bgl1: &wgpu::BindGroupLayout,
+        radix_bgl: &wgpu::BindGroupLayout,
+        scan_bgl: &wgpu::BindGroupLayout,
+        extract_bgl: &wgpu::BindGroupLayout,
         sort_params_buf: &wgpu::Buffer,
     ) -> (
         wgpu::Buffer,
@@ -423,6 +411,7 @@ impl AtlasDepthSorter {
         wgpu::BindGroup,
         wgpu::BindGroup,
         wgpu::BindGroup,
+        wgpu::BindGroup,
     ) {
         let num_tiles = cap_splats.div_ceil(SORT_WG_SIZE as usize).max(1);
         let hist_len = num_tiles * 256;
@@ -432,31 +421,31 @@ impl AtlasDepthSorter {
         let pairs_a = create_storage_buf(
             device,
             "subwsp-atlas-sort-pairs-a",
-            checked_buf_bytes(cap_splats, 8),
+            clamped_buf_bytes(cap_splats, 8),
             wgpu::BufferUsages::empty(),
         );
         let pairs_b = create_storage_buf(
             device,
             "subwsp-atlas-sort-pairs-b",
-            checked_buf_bytes(cap_splats, 8),
+            clamped_buf_bytes(cap_splats, 8),
             wgpu::BufferUsages::empty(),
         );
         let tile_hists = create_storage_buf(
             device,
             "subwsp-atlas-sort-hists",
-            checked_buf_bytes(hist_len, 4),
+            clamped_buf_bytes(hist_len, 4),
             wgpu::BufferUsages::empty(),
         );
         let scan_lvl1 = create_storage_buf(
             device,
             "subwsp-atlas-sort-lvl1",
-            checked_buf_bytes(lvl1_len, 4),
+            clamped_buf_bytes(lvl1_len, 4),
             wgpu::BufferUsages::empty(),
         );
         let scan_lvl2 = create_storage_buf(
             device,
             "subwsp-atlas-sort-lvl2",
-            checked_buf_bytes(lvl2_len, 4),
+            clamped_buf_bytes(lvl2_len, 4),
             wgpu::BufferUsages::empty(),
         );
         let scan_lvl3 = create_storage_buf(
@@ -468,7 +457,7 @@ impl AtlasDepthSorter {
         let sorted_indices = create_storage_buf(
             device,
             "subwsp-atlas-sorted-indices",
-            checked_buf_bytes(cap_splats, 4),
+            clamped_buf_bytes(cap_splats, 4),
             wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::INDEX,
         );
 
@@ -480,7 +469,7 @@ impl AtlasDepthSorter {
 
         let bg_a_to_b = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("subwsp-atlas-sort-bg-a-to-b"),
-            layout: sort_bgl0,
+            layout: radix_bgl,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -502,11 +491,11 @@ impl AtlasDepthSorter {
         });
         let bg_b_to_a = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("subwsp-atlas-sort-bg-b-to-a"),
-            layout: sort_bgl0,
+            layout: radix_bgl,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: param_res,
+                    resource: param_res.clone(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -526,19 +515,19 @@ impl AtlasDepthSorter {
         let mk_scan_bg = |label: &str, data: &wgpu::Buffer, blocks: &wgpu::Buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(label),
-                layout: sort_bgl1,
+                layout: scan_bgl,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
+                        resource: param_res.clone(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
                         resource: data.as_entire_binding(),
                     },
                     wgpu::BindGroupEntry {
-                        binding: 1,
+                        binding: 5,
                         resource: blocks.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: sorted_indices.as_entire_binding(),
                     },
                 ],
             })
@@ -547,6 +536,25 @@ impl AtlasDepthSorter {
         let bg_scan_hists = mk_scan_bg("subwsp-sort-scan-hists", &tile_hists, &scan_lvl1);
         let bg_scan_lvl1 = mk_scan_bg("subwsp-sort-scan-lvl1", &scan_lvl1, &scan_lvl2);
         let bg_scan_lvl2 = mk_scan_bg("subwsp-sort-scan-lvl2", &scan_lvl2, &scan_lvl3);
+
+        let bg_extract = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("subwsp-atlas-sort-bg-extract"),
+            layout: extract_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: param_res,
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: pairs_a.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: sorted_indices.as_entire_binding(),
+                },
+            ],
+        });
 
         (
             pairs_a,
@@ -561,6 +569,7 @@ impl AtlasDepthSorter {
             bg_scan_hists,
             bg_scan_lvl1,
             bg_scan_lvl2,
+            bg_extract,
         )
     }
 
@@ -578,10 +587,12 @@ impl AtlasDepthSorter {
         if count <= self.cap_splats {
             return;
         }
+        let max_by_limit = (u64::from(device.limits().max_storage_buffer_binding_size) / 8)
+            .min(u64::from(MAX_SORTABLE_SPLATS)) as usize;
         let new_cap = count
             .checked_next_power_of_two()
             .unwrap_or(count)
-            .min(MAX_SORTABLE_SPLATS as usize);
+            .min(max_by_limit.max(count));
         let (
             pairs_a,
             pairs_b,
@@ -595,11 +606,13 @@ impl AtlasDepthSorter {
             bg_scan_hists,
             bg_scan_lvl1,
             bg_scan_lvl2,
+            bg_extract,
         ) = Self::alloc_buffers(
             device,
             new_cap,
-            &self.sort_bgl0,
-            &self.sort_bgl1,
+            &self.radix_bgl,
+            &self.scan_bgl,
+            &self.extract_bgl,
             &self.sort_params_buf,
         );
         self.pairs_a = pairs_a;
@@ -614,6 +627,7 @@ impl AtlasDepthSorter {
         self.bg_scan_hists = bg_scan_hists;
         self.bg_scan_lvl1 = bg_scan_lvl1;
         self.bg_scan_lvl2 = bg_scan_lvl2;
+        self.bg_extract = bg_extract;
         self.cap_splats = new_cap;
         self.buffer_generation += 1;
     }
@@ -633,19 +647,37 @@ impl AtlasDepthSorter {
                 "sort count exceeds MAX_SORTABLE_SPLATS",
             ));
         }
-        let min_render_bytes = u64::from(count) * 64;
-        if render_buf.size() < min_render_bytes {
+
+        if count == 0 {
+            self.last_count = 0;
+            return Ok(None);
+        }
+
+        let active_render_bytes = u64::from(count)
+            .checked_mul(64)
+            .ok_or(WgpuError::InvalidInput("render buffer byte size overflow"))?;
+        if render_buf.size() < active_render_bytes {
             return Err(WgpuError::InvalidInput(
                 "render_buf smaller than count * size_of::<RenderGaussian>()",
             ));
         }
 
-        self.last_count = count;
-        if count == 0 {
-            return Ok(None);
+        let num_tiles = count.div_ceil(SORT_WG_SIZE);
+        let hist_len = num_tiles
+            .checked_mul(256)
+            .ok_or(WgpuError::InvalidInput("radix histogram size overflow"))?;
+        let max_binding = u64::from(device.limits().max_storage_buffer_binding_size);
+        let pairs_bytes = checked_buf_bytes(count as usize, 8)?;
+        let hist_bytes = checked_buf_bytes(hist_len as usize, 4)?;
+        if active_render_bytes > max_binding || pairs_bytes > max_binding || hist_bytes > max_binding
+        {
+            return Err(WgpuError::InvalidInput(
+                "sort buffer binding exceeds device max_storage_buffer_binding_size",
+            ));
         }
 
         self.ensure_capacity(device, count as usize);
+        self.last_count = count;
 
         #[cfg(not(target_arch = "wasm32"))]
         if copy_to_readback
@@ -655,16 +687,16 @@ impl AtlasDepthSorter {
                 .checked_next_power_of_two()
                 .unwrap_or(count as usize)
                 .min(MAX_SORTABLE_SPLATS as usize);
+            let rb_bytes = checked_buf_bytes(new_cap, 4)?;
             self.readback_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("subwsp-atlas-sort-readback"),
-                size: checked_buf_bytes(new_cap, 4),
+                size: rb_bytes,
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             }));
             self.readback_cap_splats = new_cap;
         }
 
-        let num_tiles = count.div_ceil(SORT_WG_SIZE);
         let wg_x = num_tiles.min(MAX_WG_PER_DIM);
         let wg_y = num_tiles.div_ceil(wg_x);
         let row_stride = wg_x * SORT_WG_SIZE;
@@ -680,7 +712,6 @@ impl AtlasDepthSorter {
             _pad1: 0,
         };
 
-        let hist_len = num_tiles * 256;
         let lvl1_len = hist_len.div_ceil(256);
         let lvl2_len = lvl1_len.div_ceil(256);
 
@@ -738,6 +769,8 @@ impl AtlasDepthSorter {
         queue.write_buffer(&self.keys_params_buf, 0, bytemuck::bytes_of(&keys_params));
         queue.write_buffer(&self.sort_params_buf, 0, &self.param_staging);
 
+        // Bind ONLY the active `[0..count * 64)` byte slice of `render_buf` so oversized
+        // render buffers never violate `max_storage_buffer_binding_size`.
         let keys_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("subwsp-atlas-depth-keys-bg"),
             layout: &self.keys_bgl,
@@ -748,7 +781,11 @@ impl AtlasDepthSorter {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: render_buf.as_entire_binding(),
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: render_buf,
+                        offset: 0,
+                        size: NonZeroU64::new(active_render_bytes),
+                    }),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -773,8 +810,9 @@ impl AtlasDepthSorter {
         }
 
         // 2. 4-pass 8-bit stable LSD radix sort (a->b, b->a, a->b, b->a => result in pairs_a).
+        // Each compute pass binds only its single non-aliasing bind group (`radix_bgl` or `scan_bgl`).
         for (p, &p_off) in pass_offsets.iter().enumerate() {
-            let bg0 = if (p & 1) == 0 {
+            let radix_bg = if (p & 1) == 0 {
                 &self.bg_a_to_b
             } else {
                 &self.bg_b_to_a
@@ -787,8 +825,7 @@ impl AtlasDepthSorter {
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.histogram_pipeline);
-                pass.set_bind_group(0, bg0, &[p_off]);
-                pass.set_bind_group(1, &self.bg_scan_hists, &[]);
+                pass.set_bind_group(0, radix_bg, &[p_off]);
                 pass.dispatch_workgroups(num_tiles, 1, 1);
             }
 
@@ -799,8 +836,7 @@ impl AtlasDepthSorter {
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.scan_local_pipeline);
-                pass.set_bind_group(0, bg0, &[scan_hist_off]);
-                pass.set_bind_group(1, &self.bg_scan_hists, &[]);
+                pass.set_bind_group(0, &self.bg_scan_hists, &[scan_hist_off]);
                 pass.dispatch_workgroups(lvl1_len, 1, 1);
             }
             if lvl1_len > 1 {
@@ -810,8 +846,7 @@ impl AtlasDepthSorter {
                         timestamp_writes: None,
                     });
                     pass.set_pipeline(&self.scan_local_pipeline);
-                    pass.set_bind_group(0, bg0, &[scan_lvl1_off]);
-                    pass.set_bind_group(1, &self.bg_scan_lvl1, &[]);
+                    pass.set_bind_group(0, &self.bg_scan_lvl1, &[scan_lvl1_off]);
                     pass.dispatch_workgroups(lvl2_len, 1, 1);
                 }
                 if lvl2_len > 1 {
@@ -821,8 +856,7 @@ impl AtlasDepthSorter {
                             timestamp_writes: None,
                         });
                         pass.set_pipeline(&self.scan_local_pipeline);
-                        pass.set_bind_group(0, bg0, &[scan_lvl2_off]);
-                        pass.set_bind_group(1, &self.bg_scan_lvl2, &[]);
+                        pass.set_bind_group(0, &self.bg_scan_lvl2, &[scan_lvl2_off]);
                         pass.dispatch_workgroups(1, 1, 1);
                     }
                     {
@@ -831,8 +865,7 @@ impl AtlasDepthSorter {
                             timestamp_writes: None,
                         });
                         pass.set_pipeline(&self.scan_add_pipeline);
-                        pass.set_bind_group(0, bg0, &[scan_lvl1_off]);
-                        pass.set_bind_group(1, &self.bg_scan_lvl1, &[]);
+                        pass.set_bind_group(0, &self.bg_scan_lvl1, &[scan_lvl1_off]);
                         pass.dispatch_workgroups(lvl2_len, 1, 1);
                     }
                 }
@@ -842,8 +875,7 @@ impl AtlasDepthSorter {
                         timestamp_writes: None,
                     });
                     pass.set_pipeline(&self.scan_add_pipeline);
-                    pass.set_bind_group(0, bg0, &[scan_hist_off]);
-                    pass.set_bind_group(1, &self.bg_scan_hists, &[]);
+                    pass.set_bind_group(0, &self.bg_scan_hists, &[scan_hist_off]);
                     pass.dispatch_workgroups(lvl1_len, 1, 1);
                 }
             }
@@ -855,8 +887,7 @@ impl AtlasDepthSorter {
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.scatter_pipeline);
-                pass.set_bind_group(0, bg0, &[p_off]);
-                pass.set_bind_group(1, &self.bg_scan_hists, &[]);
+                pass.set_bind_group(0, radix_bg, &[p_off]);
                 pass.dispatch_workgroups(num_tiles, 1, 1);
             }
         }
@@ -868,14 +899,13 @@ impl AtlasDepthSorter {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.extract_pipeline);
-            pass.set_bind_group(0, &self.bg_a_to_b, &[pass_offsets[0]]);
-            pass.set_bind_group(1, &self.bg_scan_hists, &[]);
+            pass.set_bind_group(0, &self.bg_extract, &[pass_offsets[0]]);
             pass.dispatch_workgroups(num_tiles, 1, 1);
         }
 
         #[cfg(not(target_arch = "wasm32"))]
         if copy_to_readback {
-            let byte_len = checked_buf_bytes(count as usize, 4);
+            let byte_len = checked_buf_bytes(count as usize, 4)?;
             let rb = self.readback_buf.as_ref().ok_or(WgpuError::ReadbackFailed(
                 "sort readback staging buffer missing",
             ))?;
@@ -923,7 +953,7 @@ impl AtlasDepthSorter {
         if count == 0 {
             return Ok(Vec::new());
         }
-        let byte_len = checked_buf_bytes(count as usize, 4);
+        let byte_len = checked_buf_bytes(count as usize, 4)?;
         let readback = self.readback_buf.take().ok_or(WgpuError::ReadbackFailed(
             "sort readback staging buffer missing",
         ))?;

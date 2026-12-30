@@ -798,4 +798,51 @@ fn gpu_progressive_three_layer_append_and_depth_sort_e2e() {
 
     assert!(stream.is_complete());
     assert_eq!(dst_offset, prog_info.header.total_splat_count);
+
+    // Regression test [P0]: calling `reserve_render_capacity` after unpacking must clear
+    // stale `last_count`/`render_count` when buffers grow so `dequantize_on_gpu` and
+    // `readback_render_buffer` reject reads against wiped replacement buffers cleanly.
+    let small = generate_synthetic_canopy_asset(64, 17, false);
+    let (small_wsa, _) = encode_atlas(&small, &AtlasOptions::no_pruning()).unwrap();
+    let small_raw = decode_atlas_raw_planes(&small_wsa).unwrap();
+    let mut fresh = AtlasReconstructor::new(&device);
+    let _ = fresh
+        .unpack_and_dequantize_raw(&device, &queue, &small_raw)
+        .unwrap();
+    assert_eq!(fresh.last_count(), 64);
+    assert_eq!(fresh.render_count(), 64);
+
+    fresh.reserve_render_capacity(&device, 2048).unwrap();
+    assert_eq!(fresh.last_count(), 0);
+    assert_eq!(fresh.render_count(), 0);
+    assert!(fresh
+        .dequantize_on_gpu(&device, &queue, &small_raw.header)
+        .is_err());
+    assert!(fresh.readback_render_buffer(&device, &queue, 1).is_err());
+
+    // Also verify progressive append WITHOUT prior `reserve_render_capacity` preserves
+    // Layer 0 records intact when Layer 1 forces GPU `render_buf` growth mid-stream.
+    let mut unreserved = AtlasReconstructor::with_capacity(&device, 256);
+    let mut stream2 = ProgressiveStreamDecoder::new();
+    stream2.push_bytes(&wsap).unwrap();
+    let mut off2 = 0u32;
+    while let Some((_, layer_bytes)) = stream2.take_next_layer_bytes() {
+        let raw = decode_atlas_raw_planes_ruzstd(&layer_bytes).unwrap();
+        let _ = unreserved
+            .unpack_and_dequantize_layer_into(&device, &queue, &raw, off2)
+            .unwrap();
+        off2 += raw.header.splat_count;
+    }
+    let grown_accum = unreserved
+        .readback_render_buffer(&device, &queue, off2)
+        .unwrap();
+    assert_eq!(grown_accum.len(), expected_render.len());
+    for (i, (g, e)) in grown_accum.iter().zip(expected_render.iter()).enumerate() {
+        for a in 0..3 {
+            assert!(
+                (g.pos_alpha[a] - e.pos_alpha[a]).abs() <= 1e-4,
+                "mid-stream grown progressive splat {i} pos[{a}] mismatch"
+            );
+        }
+    }
 }

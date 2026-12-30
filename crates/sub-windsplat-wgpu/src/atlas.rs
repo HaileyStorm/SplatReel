@@ -24,7 +24,8 @@ use sub_windsplat_core::atlas::{
 use sub_windsplat_core::MAX_RECORDS;
 
 use crate::{
-    checked_buf_bytes, clamp_capacity, create_storage_buf, next_clamped_capacity, WgpuError,
+    checked_buf_bytes, clamp_capacity, clamped_buf_bytes, create_storage_buf,
+    next_clamped_capacity, WgpuError,
 };
 
 /// WGSL compute shader source for unpacking `WSA1` quantized attribute planes into `array<vec4<u32>>`.
@@ -596,25 +597,25 @@ impl AtlasReconstructor {
         let raw_planes_buf = create_storage_buf(
             device,
             "subwsp-atlas-raw-planes",
-            checked_buf_bytes(planes_cap_words, size_of::<u32>()),
+            clamped_buf_bytes(planes_cap_words, size_of::<u32>()),
             wgpu::BufferUsages::COPY_DST,
         );
         let planes_buf = create_storage_buf(
             device,
             "subwsp-atlas-planes",
-            checked_buf_bytes(planes_cap_words, size_of::<u32>()),
+            clamped_buf_bytes(planes_cap_words, size_of::<u32>()),
             wgpu::BufferUsages::COPY_DST,
         );
         let output_buf = create_storage_buf(
             device,
             "subwsp-atlas-output",
-            checked_buf_bytes(output_cap_splats, size_of::<GpuPackedSplat>()),
+            clamped_buf_bytes(output_cap_splats, size_of::<GpuPackedSplat>()),
             wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::VERTEX,
         );
         let render_buf = create_storage_buf(
             device,
             "subwsp-atlas-render",
-            checked_buf_bytes(output_cap_splats, size_of::<RenderGaussian>()),
+            clamped_buf_bytes(output_cap_splats, size_of::<RenderGaussian>()),
             wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::VERTEX,
         );
 
@@ -693,7 +694,7 @@ impl AtlasReconstructor {
         // buffers are sized cleanly up front as well.
         let padded_pixels = total_splats.saturating_add(4096);
         let plane_words = 17usize.saturating_mul(padded_pixels.div_ceil(4));
-        self.ensure_capacity(device, total_splats, plane_words);
+        self.ensure_capacity(device, total_splats, plane_words)?;
         Ok(())
     }
 
@@ -707,27 +708,39 @@ impl AtlasReconstructor {
         Ok(())
     }
 
-    fn ensure_capacity(&mut self, device: &wgpu::Device, splat_count: usize, plane_words: usize) {
+    fn ensure_capacity(
+        &mut self,
+        device: &wgpu::Device,
+        splat_count: usize,
+        plane_words: usize,
+    ) -> Result<(), WgpuError> {
         let mut output_rebuilt = false;
         let mut planes_rebuilt = false;
 
         if splat_count > self.output_cap_splats {
             let new_cap = next_clamped_capacity(splat_count);
+            let out_bytes = checked_buf_bytes(new_cap, size_of::<GpuPackedSplat>())?;
+            let render_bytes = checked_buf_bytes(new_cap, size_of::<RenderGaussian>())?;
             self.output_buf = create_storage_buf(
                 device,
                 "subwsp-atlas-output",
-                checked_buf_bytes(new_cap, size_of::<GpuPackedSplat>()),
+                out_bytes,
                 wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::VERTEX,
             );
             self.render_buf = create_storage_buf(
                 device,
                 "subwsp-atlas-render",
-                checked_buf_bytes(new_cap, size_of::<RenderGaussian>()),
+                render_bytes,
                 wgpu::BufferUsages::COPY_SRC
                     | wgpu::BufferUsages::COPY_DST
                     | wgpu::BufferUsages::VERTEX,
             );
             self.output_cap_splats = new_cap;
+            // Clear stale counts whenever backing buffers are replaced so callers never
+            // read zeroed replacement storage; progressive layer appends explicitly
+            // preserve `[0..dst_offset]` via GPU copy before updating `render_count`.
+            self.last_count = 0;
+            self.render_count = 0;
             output_rebuilt = true;
         }
 
@@ -739,7 +752,7 @@ impl AtlasReconstructor {
             let new_cap = required_plane_words
                 .checked_next_power_of_two()
                 .unwrap_or(required_plane_words);
-            let bytes = checked_buf_bytes(new_cap, size_of::<u32>());
+            let bytes = checked_buf_bytes(new_cap, size_of::<u32>())?;
             self.raw_planes_buf = create_storage_buf(
                 device,
                 "subwsp-atlas-raw-planes",
@@ -789,6 +802,7 @@ impl AtlasReconstructor {
         if planes_rebuilt || output_rebuilt {
             self.buffer_generation += 1;
         }
+        Ok(())
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -825,16 +839,17 @@ impl AtlasReconstructor {
         }
 
         let count = header.splat_count;
-        self.last_count = count;
         if count == 0 {
+            self.last_count = 0;
             return Ok(None);
         }
 
-        self.ensure_capacity(device, count as usize, expected_words);
+        self.ensure_capacity(device, count as usize, expected_words)?;
+        self.last_count = count;
 
         #[cfg(not(target_arch = "wasm32"))]
         if copy_to_readback {
-            let byte_len = checked_buf_bytes(count as usize, size_of::<GpuPackedSplat>());
+            let byte_len = checked_buf_bytes(count as usize, size_of::<GpuPackedSplat>())?;
             self.ensure_readback_bytes(device, byte_len);
         }
 
@@ -872,7 +887,7 @@ impl AtlasReconstructor {
 
         #[cfg(not(target_arch = "wasm32"))]
         if copy_to_readback {
-            let byte_len = checked_buf_bytes(count as usize, size_of::<GpuPackedSplat>());
+            let byte_len = checked_buf_bytes(count as usize, size_of::<GpuPackedSplat>())?;
             let rb = self.readback_buf.as_ref().ok_or(WgpuError::ReadbackFailed(
                 "atlas readback staging buffer missing",
             ))?;
@@ -905,19 +920,23 @@ impl AtlasReconstructor {
         let (pred_lo, pred_hi) = pack_predictor_words(predictors)?;
 
         let count = header.splat_count;
-        self.last_count = count;
         if count == 0 {
+            self.last_count = 0;
+            if run_dequant {
+                self.render_count = 0;
+            }
             return Ok(None);
         }
 
-        self.ensure_capacity(device, count as usize, expected_words);
+        self.ensure_capacity(device, count as usize, expected_words)?;
+        self.last_count = count;
 
         #[cfg(not(target_arch = "wasm32"))]
         if readback_render {
-            let byte_len = checked_buf_bytes(count as usize, size_of::<RenderGaussian>());
+            let byte_len = checked_buf_bytes(count as usize, size_of::<RenderGaussian>())?;
             self.ensure_readback_bytes(device, byte_len);
         } else if readback_packed {
-            let byte_len = checked_buf_bytes(count as usize, size_of::<GpuPackedSplat>());
+            let byte_len = checked_buf_bytes(count as usize, size_of::<GpuPackedSplat>())?;
             self.ensure_readback_bytes(device, byte_len);
         }
 
@@ -1006,13 +1025,13 @@ impl AtlasReconstructor {
 
         #[cfg(not(target_arch = "wasm32"))]
         if readback_render {
-            let byte_len = checked_buf_bytes(count as usize, size_of::<RenderGaussian>());
+            let byte_len = checked_buf_bytes(count as usize, size_of::<RenderGaussian>())?;
             let rb = self.readback_buf.as_ref().ok_or(WgpuError::ReadbackFailed(
                 "atlas readback staging buffer missing",
             ))?;
             encoder.copy_buffer_to_buffer(&self.render_buf, 0, rb, 0, byte_len);
         } else if readback_packed {
-            let byte_len = checked_buf_bytes(count as usize, size_of::<GpuPackedSplat>());
+            let byte_len = checked_buf_bytes(count as usize, size_of::<GpuPackedSplat>())?;
             let rb = self.readback_buf.as_ref().ok_or(WgpuError::ReadbackFailed(
                 "atlas readback staging buffer missing",
             ))?;
@@ -1065,7 +1084,7 @@ impl AtlasReconstructor {
 
         #[cfg(not(target_arch = "wasm32"))]
         if copy_to_readback {
-            let byte_len = checked_buf_bytes(count as usize, size_of::<RenderGaussian>());
+            let byte_len = checked_buf_bytes(count as usize, size_of::<RenderGaussian>())?;
             self.ensure_readback_bytes(device, byte_len);
         }
 
@@ -1089,7 +1108,7 @@ impl AtlasReconstructor {
 
         #[cfg(not(target_arch = "wasm32"))]
         if copy_to_readback {
-            let byte_len = checked_buf_bytes(count as usize, size_of::<RenderGaussian>());
+            let byte_len = checked_buf_bytes(count as usize, size_of::<RenderGaussian>())?;
             let rb = self.readback_buf.as_ref().ok_or(WgpuError::ReadbackFailed(
                 "atlas readback staging buffer missing",
             ))?;
@@ -1272,19 +1291,21 @@ impl AtlasReconstructor {
         let predictors = raw.gpu_plane_predictors();
         let (pred_lo, pred_hi) = pack_predictor_words(&predictors)?;
 
-        self.last_count = count;
         if count == 0 {
+            self.last_count = 0;
             return Ok(&self.render_buf);
         }
 
         // If `render_buf` must grow while earlier layers exist, preserve `[0..dst_offset]` on GPU.
+        let prev_render_count = self.render_count;
         let preserved_old_render = if (total_needed as usize) > self.output_cap_splats && dst_offset > 0
         {
             Some(self.render_buf.clone())
         } else {
             None
         };
-        self.ensure_capacity(device, total_needed as usize, expected_words);
+        self.ensure_capacity(device, total_needed as usize, expected_words)?;
+        self.last_count = count;
 
         let mut scratch = std::mem::take(&mut self.plane_scratch);
         pack_raw_planes_into_words(raw, pixels, &mut scratch);
@@ -1334,7 +1355,7 @@ impl AtlasReconstructor {
         });
 
         if let Some(old_buf) = preserved_old_render {
-            let preserve_bytes = checked_buf_bytes(dst_offset as usize, size_of::<RenderGaussian>());
+            let preserve_bytes = checked_buf_bytes(dst_offset as usize, size_of::<RenderGaussian>())?;
             encoder.copy_buffer_to_buffer(&old_buf, 0, &self.render_buf, 0, preserve_bytes);
         }
 
@@ -1370,7 +1391,7 @@ impl AtlasReconstructor {
         self.render_count = if dst_offset == 0 {
             count
         } else {
-            self.render_count.max(total_needed)
+            prev_render_count.max(total_needed)
         };
         Ok(&self.render_buf)
     }
@@ -1384,15 +1405,15 @@ impl AtlasReconstructor {
         count: u32,
     ) -> Result<Vec<RenderGaussian>, WgpuError> {
         self.validate_device(device)?;
-        if count as usize > self.output_cap_splats {
+        if count > self.render_count || count as usize > self.output_cap_splats {
             return Err(WgpuError::InvalidInput(
-                "readback count exceeds allocated render_buffer capacity",
+                "readback count exceeds populated render_buffer count",
             ));
         }
         if count == 0 {
             return Ok(Vec::new());
         }
-        let byte_len = checked_buf_bytes(count as usize, size_of::<RenderGaussian>());
+        let byte_len = checked_buf_bytes(count as usize, size_of::<RenderGaussian>())?;
         self.ensure_readback_bytes(device, byte_len);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("subwsp-atlas-render-readback"),
@@ -1491,7 +1512,7 @@ impl AtlasReconstructor {
         if count == 0 {
             return Ok(Vec::new());
         }
-        let byte_len = checked_buf_bytes(count, size_of::<GpuPackedSplat>());
+        let byte_len = checked_buf_bytes(count, size_of::<GpuPackedSplat>())?;
         self.readback_mapped_bytes(byte_len, sub, |bytes| {
             let words: &[u32] = bytemuck::cast_slice(bytes);
             words[..count * 4].to_vec()
@@ -1512,7 +1533,7 @@ impl AtlasReconstructor {
         if count == 0 {
             return Ok(Vec::new());
         }
-        let byte_len = checked_buf_bytes(count, size_of::<GpuPackedSplat>());
+        let byte_len = checked_buf_bytes(count, size_of::<GpuPackedSplat>())?;
         self.readback_mapped_bytes(byte_len, sub, |bytes| {
             let words: &[u32] = bytemuck::cast_slice(bytes);
             let mut out = Vec::with_capacity(count);
@@ -1554,7 +1575,7 @@ impl AtlasReconstructor {
         if count == 0 {
             return Ok(Vec::new());
         }
-        let byte_len = checked_buf_bytes(count, size_of::<GpuPackedSplat>());
+        let byte_len = checked_buf_bytes(count, size_of::<GpuPackedSplat>())?;
         self.readback_mapped_bytes(byte_len, sub, |bytes| {
             let words: &[u32] = bytemuck::cast_slice(bytes);
             words[..count * 4].to_vec()
@@ -1575,7 +1596,7 @@ impl AtlasReconstructor {
         if count == 0 {
             return Ok(Vec::new());
         }
-        let byte_len = checked_buf_bytes(count, size_of::<RenderGaussian>());
+        let byte_len = checked_buf_bytes(count, size_of::<RenderGaussian>())?;
         self.readback_mapped_bytes(byte_len, sub, |bytes| {
             let recs: &[RenderGaussian] = bytemuck::cast_slice(bytes);
             recs[..count].to_vec()
@@ -1612,7 +1633,7 @@ impl AtlasReconstructor {
         if count == 0 {
             return Ok(Vec::new());
         }
-        let byte_len = checked_buf_bytes(count, size_of::<RenderGaussian>());
+        let byte_len = checked_buf_bytes(count, size_of::<RenderGaussian>())?;
         self.readback_mapped_bytes(byte_len, sub, |bytes| {
             let recs: &[RenderGaussian] = bytemuck::cast_slice(bytes);
             recs[..count].to_vec()

@@ -220,6 +220,9 @@ unsafe fn copy_input_bytes(data: *const u8, len: usize) -> Result<Vec<u8>, &'sta
     if len > isize::MAX as usize {
         return Err("stream length exceeds addressable range");
     }
+    if (data as usize).checked_add(len).is_none() {
+        return Err("input buffer range overflows address space");
+    }
     // SAFETY: Caller guarantees `data` points to `len` readable bytes for the duration of this call.
     let slice = unsafe { std::slice::from_raw_parts(data, len) };
     Ok(slice.to_vec())
@@ -955,6 +958,23 @@ pub unsafe extern "C" fn sub_wsp_atlas_info(
             set_last_error("invalid WSA1 buffer length");
             return SUB_WSP_ERR_INVALID_ARG;
         }
+        if (data as usize).checked_add(len).is_none()
+            || (out_info as usize)
+                .checked_add(std::mem::size_of::<SubWspAtlasInfo>())
+                .is_none()
+        {
+            set_last_error("buffer range overflows address space");
+            return SUB_WSP_ERR_INVALID_ARG;
+        }
+        if ranges_overlap(
+            data as usize,
+            len,
+            out_info as usize,
+            std::mem::size_of::<SubWspAtlasInfo>(),
+        ) {
+            set_last_error("data and out_info must not overlap");
+            return SUB_WSP_ERR_INVALID_ARG;
+        }
         // SAFETY: `data` is non-null and readable for `len` bytes.
         let bytes = unsafe { std::slice::from_raw_parts(data, len) };
         match inspect_atlas(bytes) {
@@ -1019,7 +1039,52 @@ pub unsafe extern "C" fn sub_wsp_atlas_encode(
 ) -> i32 {
     let res = catch_unwind(AssertUnwindSafe(|| {
         clear_last_error();
-        if splats.is_null() || out_buf.is_null() {
+        if out_buf.is_null() {
+            set_last_error("null pointer passed to sub_wsp_atlas_encode");
+            return SUB_WSP_ERR_NULL_POINTER;
+        }
+        let out_size = std::mem::size_of::<SubWspAtlasBuffer>();
+        if (out_buf as usize).checked_add(out_size).is_none() {
+            set_last_error("buffer range overflows address space");
+            return SUB_WSP_ERR_INVALID_ARG;
+        }
+        if !options.is_null() {
+            let opt_size = std::mem::size_of::<SubWspAtlasOptions>();
+            if (options as usize).checked_add(opt_size).is_none() {
+                set_last_error("options range overflows address space");
+                return SUB_WSP_ERR_INVALID_ARG;
+            }
+            if ranges_overlap(options as usize, opt_size, out_buf as usize, out_size) {
+                set_last_error("options and out_buf must not overlap");
+                return SUB_WSP_ERR_INVALID_ARG;
+            }
+        }
+        if !splats.is_null() && count > 0 {
+            let Some(input_bytes) = count.checked_mul(std::mem::size_of::<SubWspAtlasGaussian>())
+            else {
+                // SAFETY: `out_buf` is non-null, aligned, and disjoint from `options`.
+                unsafe {
+                    out_buf.write(SubWspAtlasBuffer::default());
+                }
+                set_last_error("splat count overflows byte length");
+                return SUB_WSP_ERR_INVALID_ARG;
+            };
+            if input_bytes <= isize::MAX as usize
+                && (splats as usize).checked_add(input_bytes).is_some()
+                && ranges_overlap(splats as usize, input_bytes, out_buf as usize, out_size)
+            {
+                set_last_error("splats and out_buf must not overlap");
+                return SUB_WSP_ERR_INVALID_ARG;
+            }
+        }
+
+        // SAFETY: `out_buf` is non-null, aligned, writable, and disjoint from `splats` and `options`.
+        // Zeroing here guarantees `*out_buf` is zeroed on every non-overlapping error path.
+        unsafe {
+            out_buf.write(SubWspAtlasBuffer::default());
+        }
+
+        if splats.is_null() {
             set_last_error("null pointer passed to sub_wsp_atlas_encode");
             return SUB_WSP_ERR_NULL_POINTER;
         }
@@ -1032,42 +1097,11 @@ pub unsafe extern "C" fn sub_wsp_atlas_encode(
             set_last_error("splat count overflows byte length");
             return SUB_WSP_ERR_INVALID_ARG;
         };
-        if input_bytes > isize::MAX as usize {
+        if input_bytes > isize::MAX as usize
+            || (splats as usize).checked_add(input_bytes).is_none()
+        {
             set_last_error("splat array exceeds addressable range");
             return SUB_WSP_ERR_INVALID_ARG;
-        }
-        if (splats as usize).checked_add(input_bytes).is_none()
-            || (out_buf as usize)
-                .checked_add(std::mem::size_of::<SubWspAtlasBuffer>())
-                .is_none()
-        {
-            set_last_error("buffer range overflows address space");
-            return SUB_WSP_ERR_INVALID_ARG;
-        }
-        if ranges_overlap(
-            splats as usize,
-            input_bytes,
-            out_buf as usize,
-            std::mem::size_of::<SubWspAtlasBuffer>(),
-        ) {
-            set_last_error("splats and out_buf must not overlap");
-            return SUB_WSP_ERR_INVALID_ARG;
-        }
-        if !options.is_null()
-            && ranges_overlap(
-                options as usize,
-                std::mem::size_of::<SubWspAtlasOptions>(),
-                out_buf as usize,
-                std::mem::size_of::<SubWspAtlasBuffer>(),
-            )
-        {
-            set_last_error("options and out_buf must not overlap");
-            return SUB_WSP_ERR_INVALID_ARG;
-        }
-
-        // SAFETY: `out_buf` is non-null, aligned, writable, and disjoint from `splats` and `options`.
-        unsafe {
-            out_buf.write(SubWspAtlasBuffer::default());
         }
 
         let opts = if options.is_null() {
@@ -1428,7 +1462,64 @@ pub unsafe extern "C" fn sub_wsp_atlas_lod_encode(
 ) -> i32 {
     let res = catch_unwind(AssertUnwindSafe(|| {
         clear_last_error();
-        if splats.is_null() || out_buf.is_null() {
+        if out_buf.is_null() {
+            set_last_error("null pointer passed to sub_wsp_atlas_lod_encode");
+            return SUB_WSP_ERR_NULL_POINTER;
+        }
+        let out_size = std::mem::size_of::<SubWspAtlasBuffer>();
+        if (out_buf as usize).checked_add(out_size).is_none() {
+            set_last_error("buffer range overflows address space");
+            return SUB_WSP_ERR_INVALID_ARG;
+        }
+        if !base_options.is_null() {
+            let opt_size = std::mem::size_of::<SubWspAtlasOptions>();
+            if (base_options as usize).checked_add(opt_size).is_none() {
+                set_last_error("base_options range overflows address space");
+                return SUB_WSP_ERR_INVALID_ARG;
+            }
+            if ranges_overlap(base_options as usize, opt_size, out_buf as usize, out_size) {
+                set_last_error("base_options and out_buf must not overlap");
+                return SUB_WSP_ERR_INVALID_ARG;
+            }
+        }
+        if !layer_fractions.is_null()
+            && layer_count > 0
+            && layer_count <= SUB_WSP_ATLAS_MAX_LOD_LAYERS
+        {
+            let frac_bytes = layer_count * std::mem::size_of::<f32>();
+            if (layer_fractions as usize).checked_add(frac_bytes).is_some()
+                && ranges_overlap(
+                    layer_fractions as usize,
+                    frac_bytes,
+                    out_buf as usize,
+                    out_size,
+                )
+            {
+                set_last_error("layer_fractions and out_buf must not overlap");
+                return SUB_WSP_ERR_INVALID_ARG;
+            }
+        }
+        if !splats.is_null() && count > 0 {
+            if let Some(input_bytes) =
+                count.checked_mul(std::mem::size_of::<SubWspAtlasGaussian>())
+            {
+                if input_bytes <= isize::MAX as usize
+                    && (splats as usize).checked_add(input_bytes).is_some()
+                    && ranges_overlap(splats as usize, input_bytes, out_buf as usize, out_size)
+                {
+                    set_last_error("splats and out_buf must not overlap");
+                    return SUB_WSP_ERR_INVALID_ARG;
+                }
+            }
+        }
+
+        // SAFETY: `out_buf` is non-null, aligned, writable, and disjoint from all inputs.
+        // Zeroing here guarantees `*out_buf` is zeroed on every non-overlapping error path.
+        unsafe {
+            out_buf.write(SubWspAtlasBuffer::default());
+        }
+
+        if splats.is_null() {
             set_last_error("null pointer passed to sub_wsp_atlas_lod_encode");
             return SUB_WSP_ERR_NULL_POINTER;
         }
@@ -1436,10 +1527,18 @@ pub unsafe extern "C" fn sub_wsp_atlas_lod_encode(
             set_last_error("null layer_fractions with non-zero layer_count");
             return SUB_WSP_ERR_NULL_POINTER;
         }
-        if !layer_fractions.is_null() && (layer_count == 0 || layer_count > SUB_WSP_ATLAS_MAX_LOD_LAYERS)
+        if !layer_fractions.is_null()
+            && (layer_count == 0 || layer_count > SUB_WSP_ATLAS_MAX_LOD_LAYERS)
         {
             set_last_error("invalid progressive layer_count (expected 1..=8)");
             return SUB_WSP_ERR_INVALID_ARG;
+        }
+        if !layer_fractions.is_null() {
+            let frac_bytes = layer_count * std::mem::size_of::<f32>();
+            if (layer_fractions as usize).checked_add(frac_bytes).is_none() {
+                set_last_error("layer_fractions range overflows address space");
+                return SUB_WSP_ERR_INVALID_ARG;
+            }
         }
         if count == 0 {
             set_last_error("empty splat array passed to sub_wsp_atlas_lod_encode");
@@ -1450,52 +1549,11 @@ pub unsafe extern "C" fn sub_wsp_atlas_lod_encode(
             set_last_error("splat count overflows byte length");
             return SUB_WSP_ERR_INVALID_ARG;
         };
-        if input_bytes > isize::MAX as usize {
+        if input_bytes > isize::MAX as usize
+            || (splats as usize).checked_add(input_bytes).is_none()
+        {
             set_last_error("splat array exceeds addressable range");
             return SUB_WSP_ERR_INVALID_ARG;
-        }
-        let out_size = std::mem::size_of::<SubWspAtlasBuffer>();
-        if (splats as usize).checked_add(input_bytes).is_none()
-            || (out_buf as usize).checked_add(out_size).is_none()
-        {
-            set_last_error("buffer range overflows address space");
-            return SUB_WSP_ERR_INVALID_ARG;
-        }
-        if ranges_overlap(splats as usize, input_bytes, out_buf as usize, out_size) {
-            set_last_error("splats and out_buf must not overlap");
-            return SUB_WSP_ERR_INVALID_ARG;
-        }
-        if !base_options.is_null()
-            && ranges_overlap(
-                base_options as usize,
-                std::mem::size_of::<SubWspAtlasOptions>(),
-                out_buf as usize,
-                out_size,
-            )
-        {
-            set_last_error("base_options and out_buf must not overlap");
-            return SUB_WSP_ERR_INVALID_ARG;
-        }
-        if !layer_fractions.is_null() {
-            let frac_bytes = layer_count * std::mem::size_of::<f32>();
-            if (layer_fractions as usize).checked_add(frac_bytes).is_none() {
-                set_last_error("layer_fractions range overflows address space");
-                return SUB_WSP_ERR_INVALID_ARG;
-            }
-            if ranges_overlap(
-                layer_fractions as usize,
-                frac_bytes,
-                out_buf as usize,
-                out_size,
-            ) {
-                set_last_error("layer_fractions and out_buf must not overlap");
-                return SUB_WSP_ERR_INVALID_ARG;
-            }
-        }
-
-        // SAFETY: `out_buf` is non-null, aligned, writable, and disjoint from all inputs.
-        unsafe {
-            out_buf.write(SubWspAtlasBuffer::default());
         }
 
         let base_opts = if base_options.is_null() {

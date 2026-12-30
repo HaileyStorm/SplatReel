@@ -259,14 +259,36 @@ fn ffi_atlas_null_safety_and_errors() {
             SUB_WSP_ERR_INVALID_ARG
         );
 
-        let mut buf = SubWspAtlasBuffer::default();
+        let mut buf = SubWspAtlasBuffer {
+            data: ptr::dangling_mut::<u8>(),
+            len: 42,
+            _capacity: 64,
+        };
         assert_eq!(
             sub_wsp_atlas_encode(ptr::null(), 4, ptr::null(), &mut buf),
             SUB_WSP_ERR_NULL_POINTER
         );
+        assert!(buf.data.is_null());
+        assert_eq!(buf.len, 0);
+        assert_eq!(buf._capacity, 0);
+
         let sample = SubWspAtlasGaussian::default();
+        buf.len = 99;
         assert_eq!(
             sub_wsp_atlas_encode(&sample, 0, ptr::null(), &mut buf),
+            SUB_WSP_ERR_INVALID_ARG
+        );
+        assert!(buf.data.is_null());
+        assert_eq!(buf.len, 0);
+
+        // Overlapping `data` and `out_info` in sub_wsp_atlas_info must reject cleanly.
+        let mut overlap_info = SubWspAtlasInfo::default();
+        assert_eq!(
+            sub_wsp_atlas_info(
+                (&overlap_info as *const SubWspAtlasInfo).cast::<u8>(),
+                std::mem::size_of::<SubWspAtlasInfo>(),
+                &mut overlap_info,
+            ),
             SUB_WSP_ERR_INVALID_ARG
         );
 

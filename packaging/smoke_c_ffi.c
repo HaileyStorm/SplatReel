@@ -51,6 +51,7 @@ static int smoke_atlas_ffi(void) {
     sub_wsp_atlas_options_default(NULL);
 
     SubWspAtlasInfo ainfo;
+    memset(&ainfo, 0, sizeof(ainfo));
     if (sub_wsp_atlas_info(NULL, 72, &ainfo) != SUB_WSP_ERR_NULL_POINTER) {
         fprintf(stderr, "expected SUB_WSP_ERR_NULL_POINTER from sub_wsp_atlas_info(NULL, ...)\n");
         return 1;
@@ -148,6 +149,7 @@ static int smoke_atlas_ffi(void) {
 
     /* Progressive LOD (WSAP) C99 smoke: encode 3 layers, inspect, extract & decode Layer 0. */
     SubWspAtlasLodInfo lod_info;
+    memset(&lod_info, 0, sizeof(lod_info));
     if (sub_wsp_atlas_lod_info(NULL, 32, &lod_info) != SUB_WSP_ERR_NULL_POINTER) {
         fprintf(stderr, "expected SUB_WSP_ERR_NULL_POINTER from sub_wsp_atlas_lod_info\n");
         return 1;
@@ -161,8 +163,12 @@ static int smoke_atlas_ffi(void) {
         sub_wsp_atlas_free(&lod_buf);
         return 1;
     }
-    if (sub_wsp_atlas_lod_info(lod_buf.data, lod_buf.len, &lod_info) != SUB_WSP_OK ||
-        lod_info.version != 1 || lod_info.layer_count != 3 || lod_info.total_splat_count != 64) {
+    if (sub_wsp_atlas_lod_info(lod_buf.data, lod_buf.len, &lod_info) != SUB_WSP_OK) {
+        fprintf(stderr, "sub_wsp_atlas_lod_info failed: %s\n", sub_wsp_last_error());
+        sub_wsp_atlas_free(&lod_buf);
+        return 1;
+    }
+    if (lod_info.version != 1 || lod_info.layer_count != 3 || lod_info.total_splat_count != 64) {
         fprintf(stderr, "unexpected WSAP info: ver=%u layers=%u splats=%u\n",
                 lod_info.version, lod_info.layer_count, lod_info.total_splat_count);
         sub_wsp_atlas_free(&lod_buf);

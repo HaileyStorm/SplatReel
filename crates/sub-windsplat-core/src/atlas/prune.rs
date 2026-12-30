@@ -47,13 +47,14 @@ fn merge_bounds(a: ([f32; 3], [f32; 3]), b: ([f32; 3], [f32; 3])) -> ([f32; 3], 
 pub(crate) fn compute_pos_bounds(splats: &[Gaussian3D]) -> ([f32; 3], [f32; 3]) {
     #[cfg(feature = "rayon")]
     if splats.len() >= PRUNE_RAYON_MIN_SPLATS {
-        return splats
+        let raw = splats
             .par_chunks(16_384)
-            .map(simd::compute_pos_bounds_simd)
+            .map(simd::compute_pos_bounds_raw_simd)
             .reduce(
                 || ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]),
                 merge_bounds,
             );
+        return simd::finalize_pos_bounds(raw);
     }
     simd::compute_pos_bounds_simd(splats)
 }
@@ -576,8 +577,10 @@ pub(crate) fn prune_local_competition_detailed(
         occ[(cz + 1) * p2 + (cy + 1) * p + (cx + 1)] = 1;
     }
 
-    // Track the single highest-importance kept splat in each exterior boundary cell.
-    let mut best_in_cell: Vec<(f32, usize)> = vec![(f32::NEG_INFINITY, usize::MAX); g3];
+    // Track the single highest-importance kept splat in each exterior boundary cell:
+    // (best_importance, best_orig_idx, best_k_pos) so ties break strictly by `orig_idx`.
+    let mut best_in_cell: Vec<(f32, usize, usize)> =
+        vec![(f32::NEG_INFINITY, usize::MAX, usize::MAX); g3];
     let mut kept = Vec::with_capacity(base.kept_indices.len());
     for (k_pos, &orig_idx) in base.kept_indices.iter().enumerate() {
         let s = &splats[orig_idx];
@@ -590,7 +593,7 @@ pub(crate) fn prune_local_competition_detailed(
         if bscore > 0.0 {
             let entry = &mut best_in_cell[cid];
             if imp > entry.0 || (imp == entry.0 && orig_idx < entry.1) {
-                *entry = (imp, k_pos);
+                *entry = (imp, orig_idx, k_pos);
             }
         }
         kept.push(KeptSplatMeta {
@@ -601,7 +604,7 @@ pub(crate) fn prune_local_competition_detailed(
         });
     }
 
-    for &(_, k_pos) in &best_in_cell {
+    for &(_, _, k_pos) in &best_in_cell {
         if k_pos != usize::MAX {
             kept[k_pos].is_boundary_rep = true;
         }

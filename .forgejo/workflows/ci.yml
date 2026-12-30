@@ -41,6 +41,9 @@ jobs:
             cargo check --locked -p sub-windsplat-wasm --target wasm32-unknown-unknown
             RUSTFLAGS="-C target-feature=+simd128" cargo check --locked -p sub-windsplat-wasm --target wasm32-unknown-unknown
             cargo clippy --locked -p sub-windsplat-wasm --target wasm32-unknown-unknown -- -D warnings
+          else
+            echo "error: required rustup target 'wasm32-unknown-unknown' is not installed on CI runner" >&2
+            exit 1
           fi
       - name: Check core (all features)
         run: |

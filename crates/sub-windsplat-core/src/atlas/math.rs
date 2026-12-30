@@ -22,8 +22,8 @@ pub(crate) fn sqrt_f32(x: f32) -> f32 {
     y as f32
 }
 
-/// Fast pure-`f32` inverse square root `1 / sqrt(x)` accurate to full 24-bit `f32` precision
-/// (`< 1e-7` relative error via 2 Newton-Raphson iterations). Returns `0.0` for `x <= 0`.
+/// Fast pure-`f32` inverse square root `1 / sqrt(x)` accurate to `~4.3e-6` relative error
+/// (2 Newton-Raphson iterations from `0x5f37_5a86`). Returns `0.0` for `x <= 0`.
 #[inline(always)]
 pub(crate) fn fast_inv_sqrt_f32(x: f32) -> f32 {
     if !x.is_finite() || x <= 0.0 {
@@ -36,7 +36,7 @@ pub(crate) fn fast_inv_sqrt_f32(x: f32) -> f32 {
     y
 }
 
-/// Fast pure-`f32` square root `x * fast_inv_sqrt_f32(x)` accurate to `< 1e-7` relative error.
+/// Fast pure-`f32` square root `x * fast_inv_sqrt_f32(x)` accurate to `~4.3e-6` relative error.
 #[inline(always)]
 pub(crate) fn fast_sqrt_f32(x: f32) -> f32 {
     if !x.is_finite() || x <= 0.0 {

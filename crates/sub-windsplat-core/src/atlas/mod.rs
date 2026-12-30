@@ -45,8 +45,8 @@ pub use progressive::{
     encode_progressive_atlas_no_zstd, encode_progressive_atlas_with, extract_progressive_layer,
     read_progressive_header, ProgressiveAtlasHeader, ProgressiveAtlasInfo,
     ProgressiveAtlasOptions, ProgressiveLayerEntry, ProgressiveStreamDecoder,
-    MAX_PROGRESSIVE_LAYERS, PROGRESSIVE_HEADER_SIZE, PROGRESSIVE_LAYER_ENTRY_SIZE,
-    PROGRESSIVE_MAGIC, PROGRESSIVE_VERSION,
+    MAX_PROGRESSIVE_BYTES, MAX_PROGRESSIVE_LAYERS, PROGRESSIVE_HEADER_SIZE,
+    PROGRESSIVE_LAYER_ENTRY_SIZE, PROGRESSIVE_MAGIC, PROGRESSIVE_VERSION,
 };
 pub use prune::{
     evaluate_boundary_retention, prune_global_top_k_opacity, prune_local_competition, PruneResult,

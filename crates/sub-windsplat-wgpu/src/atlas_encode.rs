@@ -19,7 +19,7 @@ use sub_windsplat_core::atlas::{
 use sub_windsplat_core::FrameEncoder;
 use sub_windsplat_core::MAX_RECORDS;
 
-use crate::{checked_buf_bytes, create_storage_buf, WgpuError};
+use crate::{checked_buf_bytes, clamped_buf_bytes, create_storage_buf, WgpuError};
 
 /// WGSL compute shader for GPU Stage 1-2 voxelization, boundary scoring, and spherical keys.
 pub const ATLAS_GPU_ENCODE_WGSL: &str = include_str!("shaders/atlas_gpu_encode.wgsl");
@@ -227,25 +227,25 @@ impl AtlasGpuEncoder {
         let gaussians_buf = create_storage_buf(
             device,
             "subwsp-atlas-gpu-encode-in",
-            checked_buf_bytes(cap_splats, size_of::<GpuInputGaussian>()),
+            clamped_buf_bytes(cap_splats, size_of::<GpuInputGaussian>()),
             wgpu::BufferUsages::COPY_DST,
         );
         let cell_counts_buf = create_storage_buf(
             device,
             "subwsp-atlas-gpu-encode-counts",
-            checked_buf_bytes(MAX_GRID_CELLS, 4),
+            clamped_buf_bytes(MAX_GRID_CELLS, 4),
             wgpu::BufferUsages::COPY_SRC,
         );
         let cell_boundary_buf = create_storage_buf(
             device,
             "subwsp-atlas-gpu-encode-boundary",
-            checked_buf_bytes(MAX_GRID_CELLS, 4),
+            clamped_buf_bytes(MAX_GRID_CELLS, 4),
             wgpu::BufferUsages::COPY_SRC,
         );
         let metrics_buf = create_storage_buf(
             device,
             "subwsp-atlas-gpu-encode-metrics",
-            checked_buf_bytes(cap_splats, size_of::<GpuSplatMetrics>()),
+            clamped_buf_bytes(cap_splats, size_of::<GpuSplatMetrics>()),
             wgpu::BufferUsages::COPY_SRC,
         );
 
@@ -262,14 +262,14 @@ impl AtlasGpuEncoder {
         #[cfg(not(target_arch = "wasm32"))]
         let rb_counts = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("subwsp-atlas-gpu-encode-rb-counts"),
-            size: checked_buf_bytes(MAX_GRID_CELLS, 4),
+            size: clamped_buf_bytes(MAX_GRID_CELLS, 4),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
         #[cfg(not(target_arch = "wasm32"))]
         let rb_boundary = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("subwsp-atlas-gpu-encode-rb-boundary"),
-            size: checked_buf_bytes(MAX_GRID_CELLS, 4),
+            size: clamped_buf_bytes(MAX_GRID_CELLS, 4),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -349,24 +349,26 @@ impl AtlasGpuEncoder {
         Ok(())
     }
 
-    fn ensure_capacity(&mut self, device: &wgpu::Device, count: usize) {
+    fn ensure_capacity(&mut self, device: &wgpu::Device, count: usize) -> Result<(), WgpuError> {
         if count <= self.cap_splats {
-            return;
+            return Ok(());
         }
         let new_cap = count
             .checked_next_power_of_two()
             .unwrap_or(count)
             .min(MAX_RECORDS as usize);
+        let in_bytes = checked_buf_bytes(new_cap, size_of::<GpuInputGaussian>())?;
+        let m_bytes = checked_buf_bytes(new_cap, size_of::<GpuSplatMetrics>())?;
         self.gaussians_buf = create_storage_buf(
             device,
             "subwsp-atlas-gpu-encode-in",
-            checked_buf_bytes(new_cap, size_of::<GpuInputGaussian>()),
+            in_bytes,
             wgpu::BufferUsages::COPY_DST,
         );
         self.metrics_buf = create_storage_buf(
             device,
             "subwsp-atlas-gpu-encode-metrics",
-            checked_buf_bytes(new_cap, size_of::<GpuSplatMetrics>()),
+            m_bytes,
             wgpu::BufferUsages::COPY_SRC,
         );
         self.bg = Self::build_bg(
@@ -380,6 +382,7 @@ impl AtlasGpuEncoder {
         );
         self.cap_splats = new_cap;
         self.buffer_generation += 1;
+        Ok(())
     }
 
     /// Execute GPU Stage 1–2 voxelization, 6-neighbor boundary classification, importance
@@ -422,52 +425,40 @@ impl AtlasGpuEncoder {
         let total_cells = grid_res * grid_res * grid_res;
         let count = splats.len() as u32;
 
-        // Compute object AABB + bounding center/radius.
+        // Compute object AABB + AABB half-diagonal radius (matching CPU `sort.rs`).
         let mut min_p = [f32::INFINITY; 3];
         let mut max_p = [f32::NEG_INFINITY; 3];
+        let mut saw_finite = false;
         for g in splats {
-            for a in 0..3 {
-                let v = if g.pos[a].is_finite() { g.pos[a] } else { 0.0 };
-                min_p[a] = min_p[a].min(v);
-                max_p[a] = max_p[a].max(v);
+            if g.pos[0].is_finite() && g.pos[1].is_finite() && g.pos[2].is_finite() {
+                saw_finite = true;
+                for a in 0..3 {
+                    min_p[a] = min_p[a].min(g.pos[a]);
+                    max_p[a] = max_p[a].max(g.pos[a]);
+                }
             }
+        }
+        if !saw_finite {
+            min_p = [0.0; 3];
+            max_p = [0.0; 3];
         }
         let center = [
             0.5 * (min_p[0] + max_p[0]),
             0.5 * (min_p[1] + max_p[1]),
             0.5 * (min_p[2] + max_p[2]),
         ];
-        let mut max_r2 = 0.0f32;
-        for g in splats {
-            let dx = g.pos[0] - center[0];
-            let dy = g.pos[1] - center[1];
-            let dz = g.pos[2] - center[2];
-            max_r2 = max_r2.max(dx * dx + dy * dy + dz * dz);
-        }
-        let inv_radius = if max_r2 > 1e-20 {
-            1.0 / max_r2.sqrt()
-        } else {
-            0.0
-        };
+        let ex = max_p[0] - min_p[0];
+        let ey = max_p[1] - min_p[1];
+        let ez = max_p[2] - min_p[2];
+        let max_r = 0.5 * (ex * ex + ey * ey + ez * ez).sqrt();
+        let inv_max_r_q14 = if max_r > 1e-12 { 16383.0 / max_r } else { 0.0 };
         let inv_ext = [
-            if max_p[0] > min_p[0] {
-                1.0 / (max_p[0] - min_p[0])
-            } else {
-                0.0
-            },
-            if max_p[1] > min_p[1] {
-                1.0 / (max_p[1] - min_p[1])
-            } else {
-                0.0
-            },
-            if max_p[2] > min_p[2] {
-                1.0 / (max_p[2] - min_p[2])
-            } else {
-                0.0
-            },
+            if ex > 0.0 { 1.0 / ex } else { 0.0 },
+            if ey > 0.0 { 1.0 / ey } else { 0.0 },
+            if ez > 0.0 { 1.0 / ez } else { 0.0 },
         ];
 
-        self.ensure_capacity(device, splats.len());
+        self.ensure_capacity(device, splats.len())?;
         #[cfg(not(target_arch = "wasm32"))]
         if copy_to_readback
             && (self.rb_metrics.is_none() || splats.len() > self.rb_metrics_cap)
@@ -477,9 +468,10 @@ impl AtlasGpuEncoder {
                 .checked_next_power_of_two()
                 .unwrap_or(splats.len())
                 .min(MAX_RECORDS as usize);
+            let rb_bytes = checked_buf_bytes(new_cap, size_of::<GpuSplatMetrics>())?;
             self.rb_metrics = Some(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("subwsp-atlas-gpu-encode-rb-metrics"),
-                size: checked_buf_bytes(new_cap, size_of::<GpuSplatMetrics>()),
+                size: rb_bytes,
                 usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                 mapped_at_creation: false,
             }));
@@ -505,7 +497,7 @@ impl AtlasGpuEncoder {
             dispatch_row_stride: row_stride,
             bbox_min: [min_p[0], min_p[1], min_p[2], 0.0],
             inv_extent: [inv_ext[0], inv_ext[1], inv_ext[2], 0.0],
-            center_inv_radius: [center[0], center[1], center[2], inv_radius],
+            center_inv_radius: [center[0], center[1], center[2], inv_max_r_q14],
             silhouette_weight: opts.silhouette_weight.max(0.0),
             _pad0: 0,
             _pad1: 0,
@@ -557,8 +549,8 @@ impl AtlasGpuEncoder {
 
         #[cfg(not(target_arch = "wasm32"))]
         if copy_to_readback {
-            let cell_bytes = checked_buf_bytes(total_cells as usize, 4);
-            let metric_bytes = checked_buf_bytes(splats.len(), size_of::<GpuSplatMetrics>());
+            let cell_bytes = checked_buf_bytes(total_cells as usize, 4)?;
+            let metric_bytes = checked_buf_bytes(splats.len(), size_of::<GpuSplatMetrics>())?;
             let rb_m = self.rb_metrics.as_ref().ok_or(WgpuError::ReadbackFailed(
                 "encoder metrics readback buffer missing",
             ))?;
@@ -584,7 +576,7 @@ impl AtlasGpuEncoder {
         len: usize,
         sub: Option<&wgpu::SubmissionIndex>,
     ) -> Result<Vec<T>, WgpuError> {
-        let byte_len = checked_buf_bytes(len, size_of::<T>());
+        let byte_len = checked_buf_bytes(len, size_of::<T>())?;
         let slice = buf.slice(..byte_len);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |res| {
@@ -681,7 +673,12 @@ impl AtlasGpuEncoder {
         let kept_indices = if target >= n {
             (0..n).collect::<Vec<usize>>()
         } else {
-            water_fill_select_from_gpu(&gpu, target, opts.min_per_boundary_cell)
+            water_fill_select_from_gpu(
+                &gpu,
+                target,
+                opts.min_per_boundary_cell,
+                opts.silhouette_weight.max(0.0),
+            )
         };
 
         let (width, height) = choose_atlas_dimensions(kept_indices.len());
@@ -734,13 +731,15 @@ impl AtlasGpuEncoder {
     }
 }
 
-/// Deterministic silhouette-preserving water-filling using GPU-computed cell histograms,
-/// boundary flags, and boosted importance scores.
+/// Deterministic silhouette-preserving water-filling matching CPU `prune_local_competition`:
+/// uses `(6 - occ) / 6.0` boundary scores, capacity-adjusted boundary minimums, and
+/// boundary-weighted proportional spare water-filling.
 #[cfg(not(target_arch = "wasm32"))]
 fn water_fill_select_from_gpu(
     gpu: &GpuEncodeMetricsOutput,
     target: usize,
     min_per_boundary_cell: u32,
+    silhouette_weight: f32,
 ) -> Vec<usize> {
     let total_cells = gpu.cell_counts.len();
     let n = gpu.metrics.len();
@@ -759,77 +758,101 @@ fn water_fill_select_from_gpu(
         cursor[cid] = pos + 1;
     }
 
-    let mut alloc = vec![0usize; total_cells];
-    let mut remaining = target;
-    let min_b = min_per_boundary_cell as usize;
+    let bscore = |c: usize| -> f32 { (gpu.cell_boundary[c] as f32) * (1.0 / 6.0) };
 
-    // Step 1: Guarantee at least `min_per_boundary_cell` for every occupied exterior cell.
-    if min_b > 0 {
-        let mut boundary_cells: Vec<usize> = (0..total_cells)
-            .filter(|&c| gpu.cell_counts[c] > 0 && gpu.cell_boundary[c] != 0)
+    let mut alloc = vec![0usize; total_cells];
+    let mut allocated = 0usize;
+    let min_b = min_per_boundary_cell.max(1) as usize;
+
+    // Step 1: Capacity-adjusted guaranteed boundary floor matching CPU `prune.rs`.
+    let boundary_cells: Vec<usize> = (0..total_cells)
+        .filter(|&c| gpu.cell_counts[c] > 0 && gpu.cell_boundary[c] != 0)
+        .collect();
+    let total_min_b: usize = boundary_cells
+        .iter()
+        .map(|&c| (gpu.cell_counts[c] as usize).min(min_b))
+        .sum();
+
+    if total_min_b <= target {
+        for &c in &boundary_cells {
+            let take = (gpu.cell_counts[c] as usize).min(min_b);
+            alloc[c] = take;
+            allocated += take;
+        }
+    } else {
+        // Budget smaller than boundary floor: rank boundary cells by max boosted importance.
+        let mut ranked: Vec<(f32, usize)> = boundary_cells
+            .iter()
+            .map(|&c| {
+                let max_imp = buckets[offsets[c]..offsets[c + 1]]
+                    .iter()
+                    .map(|&i| gpu.metrics[i].importance)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                (max_imp, c)
+            })
             .collect();
-        if boundary_cells.len() * min_b <= remaining {
-            for &c in &boundary_cells {
-                let take = min_b.min(gpu.cell_counts[c] as usize);
-                alloc[c] = take;
-                remaining -= take;
-            }
-        } else {
-            // Budget smaller than all boundary cells: prioritize boundary cells by max importance.
-            boundary_cells.sort_unstable_by(|&a, &b| {
-                let ma = buckets[offsets[a]..offsets[a + 1]]
-                    .iter()
-                    .map(|&i| gpu.metrics[i].importance)
-                    .fold(0.0f32, f32::max);
-                let mb = buckets[offsets[b]..offsets[b + 1]]
-                    .iter()
-                    .map(|&i| gpu.metrics[i].importance)
-                    .fold(0.0f32, f32::max);
-                mb.total_cmp(&ma).then_with(|| a.cmp(&b))
-            });
-            for &c in &boundary_cells {
-                if remaining == 0 {
-                    break;
-                }
-                alloc[c] = 1;
-                remaining -= 1;
-            }
+        ranked.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for &(_, c) in ranked.iter().take(target) {
+            alloc[c] = 1;
+            allocated += 1;
         }
     }
 
-    // Step 2: Proportional water-filling of remaining budget across cells with spare capacity.
-    while remaining > 0 {
-        let total_spare: usize = (0..total_cells)
-            .map(|c| (gpu.cell_counts[c] as usize).saturating_sub(alloc[c]))
-            .sum();
-        if total_spare == 0 {
+    // Step 2: Boundary-weighted proportional water-filling matching CPU `prune.rs`.
+    let sw = silhouette_weight.max(0.0);
+    let mut rem = target.saturating_sub(allocated);
+    while rem > 0 {
+        let mut total_slack = 0usize;
+        let mut total_weight = 0.0f64;
+        for c in 0..total_cells {
+            let cap = gpu.cell_counts[c] as usize;
+            let slack = cap - alloc[c];
+            if slack > 0 {
+                total_slack += slack;
+                total_weight += (slack as f64) * (1.0 + f64::from(sw * bscore(c)));
+            }
+        }
+        if total_slack == 0 {
             break;
         }
-        let mut assigned_any = false;
-        let round_rem = remaining;
-        for c in 0..total_cells {
-            let spare = (gpu.cell_counts[c] as usize).saturating_sub(alloc[c]);
-            if spare == 0 || remaining == 0 {
-                continue;
+        if rem >= total_slack {
+            for c in 0..total_cells {
+                alloc[c] = gpu.cell_counts[c] as usize;
             }
-            let add = ((spare as u64 * round_rem as u64) / total_spare as u64) as usize;
-            let take = add.min(spare).min(remaining);
-            if take > 0 {
-                alloc[c] += take;
-                remaining -= take;
-                assigned_any = true;
+            break;
+        }
+
+        let mut added = 0usize;
+        if total_weight > 0.0 {
+            let inv_w = (rem as f64) / total_weight;
+            for c in 0..total_cells {
+                let cap = gpu.cell_counts[c] as usize;
+                let slack = cap - alloc[c];
+                if slack > 0 {
+                    let w = (slack as f64) * (1.0 + f64::from(sw * bscore(c)));
+                    let grant = ((w * inv_w) as usize).min(slack);
+                    alloc[c] += grant;
+                    added += grant;
+                }
             }
         }
-        if !assigned_any {
+        rem -= added;
+
+        if added == 0 {
+            let mut candidates: Vec<(f64, usize)> = Vec::new();
             for c in 0..total_cells {
-                if remaining == 0 {
-                    break;
-                }
-                if alloc[c] < gpu.cell_counts[c] as usize {
-                    alloc[c] += 1;
-                    remaining -= 1;
+                let cap = gpu.cell_counts[c] as usize;
+                let slack = cap - alloc[c];
+                if slack > 0 {
+                    let w = (slack as f64) * (1.0 + f64::from(sw * bscore(c)));
+                    candidates.push((w, c));
                 }
             }
+            candidates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for &(_, c) in candidates.iter().take(rem) {
+                alloc[c] += 1;
+            }
+            break;
         }
     }
 
@@ -856,8 +879,9 @@ fn water_fill_select_from_gpu(
     kept
 }
 
-/// Deterministic collision-free 1-to-1 spherical 2D rank ordering using GPU-computed
-/// `(r_q14, theta_q14, phi_q14)` keys.
+/// Deterministic collision-free 1-to-1 spherical 2D rank ordering matching CPU `sort.rs`:
+/// row-aligned radial shells (`shell_rows = ceil(H / shells)`), polar sorting per shell,
+/// and ascending `(phi, orig_idx)` ordering per `W`-wide latitudinal band.
 #[cfg(not(target_arch = "wasm32"))]
 fn spherical_order_from_gpu_metrics(
     kept: &[usize],
@@ -872,8 +896,7 @@ fn spherical_order_from_gpu_metrics(
         return kept.to_vec();
     }
 
-    // Pack (r_14, theta_14, phi_14, idx_22) or sort (r, theta, phi, orig_idx) in 4 radial shells.
-    let shells = if h >= 32 { 4usize } else { 1usize };
+    let radial_shells = if h >= 32 { 4usize } else { 1usize };
     let mut items: Vec<(u32, u32, u32, usize)> = kept
         .iter()
         .map(|&idx| {
@@ -884,25 +907,20 @@ fn spherical_order_from_gpu_metrics(
         })
         .collect();
 
-    if shells > 1 {
+    if radial_shells > 1 {
         items.sort_unstable_by_key(|&(r, theta, phi, idx)| (r, theta, phi, idx));
-    }
-
-    let mut row_idx = 0usize;
-    for s in 0..shells {
-        let start = (s * n) / shells;
-        let end = ((s + 1) * n) / shells;
-        let shell = &mut items[start..end];
-        // Sort by polar angle `theta` within each radial shell.
-        shell.sort_unstable_by_key(|&(r, theta, phi, idx)| (theta, r, phi, idx));
-        // Within each `w`-wide latitudinal row, sort by azimuth `phi` (boustrophedon scan).
-        for chunk in shell.chunks_mut(w) {
-            if (row_idx & 1) == 0 {
-                chunk.sort_unstable_by_key(|&(r, theta, phi, idx)| (phi, r, theta, idx));
-            } else {
-                chunk.sort_unstable_by_key(|&(r, theta, phi, idx)| (u32::MAX - phi, r, theta, idx));
+        let shell_rows = h.div_ceil(radial_shells);
+        let shell_len = shell_rows * w;
+        for shell in items.chunks_mut(shell_len) {
+            shell.sort_unstable_by_key(|&(r, theta, phi, idx)| (theta, phi, idx, r));
+            for band in shell.chunks_mut(w) {
+                band.sort_unstable_by_key(|&(_, _, phi, idx)| (phi, idx));
             }
-            row_idx += 1;
+        }
+    } else {
+        items.sort_unstable_by_key(|&(r, theta, phi, idx)| (theta, phi, idx, r));
+        for band in items.chunks_mut(w) {
+            band.sort_unstable_by_key(|&(_, _, phi, idx)| (phi, idx));
         }
     }
 

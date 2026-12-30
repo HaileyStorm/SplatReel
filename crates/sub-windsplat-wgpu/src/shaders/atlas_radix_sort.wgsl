@@ -1,8 +1,9 @@
 // Portable WGSL 32-bit stable hierarchical LSD radix sort (4 passes x 8 bits, 256 bins).
 //
 // Inspired by WebSplatter (`arxiv:2602.03207`) while remaining strictly compatible with
-// baseline `naga::Capabilities::empty()` (zero subgroup ops, zero spin-waits, <= 8 KiB
-// workgroup memory per entry point). Runs identically across Vulkan, Metal, DX12, WebGPU.
+// baseline `naga::Capabilities::empty()` and WebGPU §14.1 storage-binding non-aliasing
+// (each entry point uses its own non-overlapping single-group BindGroupLayout; zero
+// subgroup ops, zero spin-waits, <= 8 KiB workgroup memory per entry point).
 
 struct SortParams {
     n: u32,
@@ -16,14 +17,17 @@ struct KeyIdx {
     idx: u32,
 };
 
+// Shared dynamic-offset uniform across all three pass layouts:
+//   - Radix layout  (radix_histogram, radix_scatter): bindings 0, 1, 2, 3
+//   - Scan layout   (scan_local, scan_add)          : bindings 0, 4, 5
+//   - Extract layout(extract_indices)               : bindings 0, 1, 6
 @group(0) @binding(0) var<uniform> params: SortParams;
 @group(0) @binding(1) var<storage, read> pairs_in: array<KeyIdx>;
 @group(0) @binding(2) var<storage, read_write> pairs_out: array<KeyIdx>;
 @group(0) @binding(3) var<storage, read_write> tile_hists: array<u32>;
-
-@group(1) @binding(0) var<storage, read_write> scan_data: array<u32>;
-@group(1) @binding(1) var<storage, read_write> scan_blocks: array<u32>;
-@group(1) @binding(2) var<storage, read_write> sorted_indices: array<u32>;
+@group(0) @binding(4) var<storage, read_write> scan_data: array<u32>;
+@group(0) @binding(5) var<storage, read_write> scan_blocks: array<u32>;
+@group(0) @binding(6) var<storage, read_write> sorted_indices: array<u32>;
 
 var<workgroup> hist: array<atomic<u32>, 256>;
 var<workgroup> masks: array<atomic<u32>, 2048>;
@@ -90,7 +94,10 @@ fn scan_local(
 ) {
     let tid = lid.x;
     let gid_x = wg_id.x * 256u + tid;
-    let val = select(0u, scan_data[gid_x], gid_x < params.n);
+    var val: u32 = 0u;
+    if (gid_x < params.n) {
+        val = scan_data[gid_x];
+    }
     scan_scratch[tid] = val;
     workgroupBarrier();
 

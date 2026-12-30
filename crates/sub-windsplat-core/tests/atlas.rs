@@ -814,3 +814,157 @@ fn progressive_wsap_silhouette_first_streaming_and_adversarial() {
     let mut trailing_stream = ProgressiveStreamDecoder::new();
     assert!(trailing_stream.push_bytes(&trailing).is_err());
 }
+
+#[test]
+fn review_regressions_wsap_oom_rayon_tls_permutation_invariance_and_nan_bbox() {
+    // 1. Untrusted WSAP OOM DoS: CRC-valid 52-byte prefix declaring total_bytes = u32::MAX.
+    let mut oom_prefix = vec![0u8; 52];
+    oom_prefix[0..4].copy_from_slice(b"WSAP");
+    oom_prefix[4] = 1; // version
+    oom_prefix[5] = 1; // layer_count = 1
+    oom_prefix[8..12].copy_from_slice(&1u32.to_le_bytes()); // total_splat_count = 1
+    oom_prefix[12..16].copy_from_slice(&u32::MAX.to_le_bytes()); // adversarial 4 GiB total_bytes
+    oom_prefix[16] = FLAG_ZSTD_PLANES;
+    oom_prefix[17] = 16; // pos_bits
+    let hdr_crc = crc32c(&oom_prefix[0..28]);
+    oom_prefix[28..32].copy_from_slice(&hdr_crc.to_le_bytes());
+    oom_prefix[32] = 0; // layer_index = 0
+    oom_prefix[36..40].copy_from_slice(&52u32.to_le_bytes()); // byte_offset = 52
+    oom_prefix[40..44].copy_from_slice(&(u32::MAX - 52).to_le_bytes()); // byte_len
+    oom_prefix[44..48].copy_from_slice(&1u32.to_le_bytes()); // splat_count
+    assert!(read_progressive_header(&oom_prefix).is_err());
+    let mut oom_stream = ProgressiveStreamDecoder::new();
+    assert!(oom_stream.push_bytes(&oom_prefix).is_err());
+    assert!(oom_stream.header().is_none());
+
+    // 2. Permutation invariance of spherical_sort_2d_indexed for n > 64 on tied & canopy clouds.
+    let tied_cloud = vec![
+        Gaussian3D {
+            pos: [1.0, 2.0, 3.0],
+            ..Gaussian3D::default()
+        };
+        200
+    ];
+    let asc: Vec<usize> = (0..200).collect();
+    let rev: Vec<usize> = (0..200).rev().collect();
+    assert_eq!(
+        spherical_sort_2d_indexed(&tied_cloud, &asc),
+        spherical_sort_2d_indexed(&tied_cloud, &rev),
+        "100%-tied cloud must be strictly permutation-invariant"
+    );
+
+    let canopy = generate_synthetic_canopy_asset(2_048, 0x5047_9999, false);
+    let pruned = prune_local_competition(&canopy, &AtlasOptions::default());
+    let mut rev_kept = pruned.kept_indices.clone();
+    rev_kept.reverse();
+    assert_eq!(
+        spherical_sort_2d_indexed(&canopy, &pruned.kept_indices),
+        spherical_sort_2d_indexed(&canopy, &rev_kept),
+        "canopy cloud with tied 14-bit buckets must be strictly permutation-invariant"
+    );
+
+    // 3. Rayon TLS RefCell reentrancy regression: concurrent Zstd + rANS (>= 2048 pixels)
+    //    raw-plane decoding through both native zstd and ruzstd parallel entry points.
+    let big_cloud = generate_synthetic_canopy_asset(6_000, 0x7150_BEEF, false);
+    let (rans_blob, _) = encode_atlas_no_zstd(
+        &big_cloud,
+        &AtlasOptions {
+            retention_ratio: 0.6, // 3,600 splats >= PARALLEL_PLANE_MIN_PIXELS (2048)
+            plane_codec: PlaneCodec::Rans,
+            ..AtlasOptions::default()
+        },
+    )
+    .unwrap();
+    let (zstd_blob, _) = encode_atlas(
+        &big_cloud,
+        &AtlasOptions {
+            retention_ratio: 0.6,
+            plane_codec: PlaneCodec::Zstd,
+            zstd_level: 3,
+            ..AtlasOptions::default()
+        },
+    )
+    .unwrap();
+    let expected_rans = decode_atlas_planes_no_zstd(&rans_blob).unwrap();
+    let expected_zstd = decode_atlas_planes(&zstd_blob).unwrap();
+    for _ in 0..4 {
+        let r1 = decode_atlas_raw_planes(&rans_blob).unwrap();
+        assert_eq!(r1.unpredict_cpu().unwrap(), expected_rans);
+        let z1 = decode_atlas_raw_planes(&zstd_blob).unwrap();
+        assert_eq!(z1.unpredict_cpu().unwrap(), expected_zstd);
+        #[cfg(feature = "ruzstd")]
+        {
+            let r2 = decode_atlas_raw_planes_ruzstd(&rans_blob).unwrap();
+            assert_eq!(r2.unpredict_cpu().unwrap(), expected_rans);
+            let z2 = decode_atlas_raw_planes_ruzstd(&zstd_blob).unwrap();
+            assert_eq!(z2.unpredict_cpu().unwrap(), expected_zstd);
+        }
+    }
+
+    // 4. Pre-allocation dimension bounds check in pack_ordered_atlas (no OOM attempt).
+    let tiny = vec![Gaussian3D::default(); 4];
+    assert!(pack_ordered_atlas(&tiny, MAX_ATLAS_DIM + 1, 1, &AtlasOptions::default()).is_err());
+    assert!(pack_ordered_atlas(&tiny, 4096, 4096, &AtlasOptions::default()).is_err());
+
+    // 5. All-NaN/Inf 16k chunk must NOT pollute parallel AABB bounds with 0.0.
+    let mut nan_cloud = vec![
+        Gaussian3D {
+            pos: [f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+            ..Gaussian3D::default()
+        };
+        16_500
+    ];
+    for i in 0..500 {
+        let t = (i as f32) / 499.0;
+        nan_cloud.push(Gaussian3D {
+            pos: [10.0 + 10.0 * t, 15.0 + 5.0 * t, 20.0 + 10.0 * t],
+            ..Gaussian3D::default()
+        });
+    }
+    let serial_bounds = simd::compute_pos_bounds_scalar(&nan_cloud);
+    assert!((serial_bounds.0[0] - 10.0).abs() < 1e-5);
+    assert!((serial_bounds.1[0] - 20.0).abs() < 1e-5);
+    let (blob_nan, _) = encode_atlas(
+        &nan_cloud,
+        &AtlasOptions {
+            retention_ratio: 0.05,
+            ..AtlasOptions::default()
+        },
+    )
+    .unwrap();
+    let hdr_nan = read_atlas_header(&blob_nan).unwrap();
+    // Ensure parallel chunk reduction didn't inject 0.0 into [10..20] bounding box!
+    assert!(
+        hdr_nan.pos_min_m[0] >= 0.0 && hdr_nan.pos_max_m[0] <= 20.0 + 1e-4,
+        "unexpected bounds {:?}",
+        hdr_nan.pos_min_m
+    );
+    // Direct check on finite-only tail + all-NaN first 16k chunk via simd raw merge:
+    let mut finite_only_nan_first = vec![
+        Gaussian3D {
+            pos: [f32::NAN, f32::NAN, f32::NAN],
+            ..Gaussian3D::default()
+        };
+        16_384
+    ];
+    finite_only_nan_first.push(Gaussian3D {
+        pos: [10.0, 12.0, 14.0],
+        ..Gaussian3D::default()
+    });
+    finite_only_nan_first.push(Gaussian3D {
+        pos: [20.0, 22.0, 24.0],
+        ..Gaussian3D::default()
+    });
+    let pruned_nan = prune_local_competition(
+        &finite_only_nan_first,
+        &AtlasOptions {
+            retention_ratio: 1.0,
+            ..AtlasOptions::default()
+        },
+    );
+    assert_eq!(pruned_nan.kept_indices.len(), finite_only_nan_first.len());
+    // Directly verify chunk-0 raw SIMD bounds stay (INF, -INF) and never return 0.0!
+    let raw_nan = simd::compute_pos_bounds_raw_simd(&finite_only_nan_first[..16_384]);
+    assert!(raw_nan.0[0].is_infinite() && raw_nan.0[0] > 0.0);
+    assert!(raw_nan.1[0].is_infinite() && raw_nan.1[0] < 0.0);
+}

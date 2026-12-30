@@ -60,6 +60,12 @@ pub const PROGRESSIVE_HEADER_SIZE: usize = 32;
 pub const PROGRESSIVE_LAYER_ENTRY_SIZE: usize = 20;
 /// Maximum number of progressive LOD layers per `WSAP` container.
 pub const MAX_PROGRESSIVE_LAYERS: usize = 8;
+/// Maximum allowed `WSAP` container byte length (`64 MiB`), preventing untrusted OOM DoS from
+/// crafted `total_bytes` headers while comfortably exceeding any valid `MAX_RECORDS` container.
+pub const MAX_PROGRESSIVE_BYTES: u32 = 64 * 1024 * 1024;
+/// Maximum prefix byte length (`32 + MAX_PROGRESSIVE_LAYERS * 20 = 192` bytes).
+const MAX_PROGRESSIVE_PREFIX_BYTES: usize =
+    PROGRESSIVE_HEADER_SIZE + MAX_PROGRESSIVE_LAYERS * PROGRESSIVE_LAYER_ENTRY_SIZE;
 
 /// Options for progressive silhouette-first multi-layer `WSAP` encoding.
 #[derive(Clone, Debug, PartialEq)]
@@ -189,7 +195,8 @@ pub fn read_progressive_header(data: &[u8]) -> Result<ProgressiveAtlasHeader> {
         PROGRESSIVE_HEADER_SIZE + usize::from(layer_count) * PROGRESSIVE_LAYER_ENTRY_SIZE;
     check(data.len() >= prefix_len, "Truncated WSAP layer table")?;
     check(
-        usize::try_from(total_bytes).is_ok_and(|tb| tb >= prefix_len),
+        total_bytes <= MAX_PROGRESSIVE_BYTES
+            && usize::try_from(total_bytes).is_ok_and(|tb| tb >= prefix_len),
         "Invalid WSAP total_bytes",
     )?;
 
@@ -596,43 +603,64 @@ impl ProgressiveStreamDecoder {
 
     /// Append a received byte chunk, validating the header and any newly completed layers.
     ///
+    /// Performs bounded prefix validation BEFORE extending the internal buffer and never eagerly
+    /// reserves untrusted `total_bytes`, blocking OOM DoS from crafted headers or oversized chunks.
     /// Returns the number of unconsumed ready layers ([`Self::ready_layer_count`]).
     pub fn push_bytes(&mut self, chunk: &[u8]) -> Result<usize> {
+        if chunk.is_empty() {
+            return Ok(self.ready_layer_count());
+        }
+        let new_len = self
+            .buf
+            .len()
+            .checked_add(chunk.len())
+            .ok_or(Error::Invalid("WSAP stream buffer overflow"))?;
+        check(
+            new_len <= MAX_PROGRESSIVE_BYTES as usize,
+            "WSAP stream exceeds MAX_PROGRESSIVE_BYTES",
+        )?;
+
         if let Some(ref hdr) = self.header {
-            let new_len = self
-                .buf
-                .len()
-                .checked_add(chunk.len())
-                .ok_or(Error::Invalid("WSAP stream buffer overflow"))?;
             check(
                 new_len <= hdr.total_bytes as usize,
                 "Trailing bytes after WSAP container",
             )?;
-        }
-        self.buf.extend_from_slice(chunk);
+            self.buf.extend_from_slice(chunk);
+        } else {
+            // Validate the small prefix (`<= 192 B`) BEFORE buffering any large chunk payload.
+            let mut prefix = [0u8; MAX_PROGRESSIVE_PREFIX_BYTES];
+            let have_before = self.buf.len();
+            let prefix_fill = new_len.min(MAX_PROGRESSIVE_PREFIX_BYTES);
+            let from_buf = have_before.min(prefix_fill);
+            prefix[..from_buf].copy_from_slice(&self.buf[..from_buf]);
+            let from_chunk = prefix_fill - from_buf;
+            prefix[from_buf..prefix_fill].copy_from_slice(&chunk[..from_chunk]);
 
-        if self.header.is_none() && self.buf.len() >= PROGRESSIVE_HEADER_SIZE {
-            // Early magic + layer_count prefix check before full table arrives.
-            check(self.buf[0..4] == PROGRESSIVE_MAGIC, "Invalid WSAP magic")?;
-            let lc = self.buf[5];
-            check(
-                lc >= 1 && usize::from(lc) <= MAX_PROGRESSIVE_LAYERS,
-                "Invalid WSAP layer_count (expected 1..=8)",
-            )?;
-            let prefix_len =
-                PROGRESSIVE_HEADER_SIZE + usize::from(lc) * PROGRESSIVE_LAYER_ENTRY_SIZE;
-            if self.buf.len() >= prefix_len {
-                let hdr = read_progressive_header(&self.buf)?;
-                check(
-                    self.buf.len() <= hdr.total_bytes as usize,
-                    "Trailing bytes after WSAP container",
-                )?;
-                let target_cap = hdr.total_bytes as usize;
-                if self.buf.capacity() < target_cap {
-                    self.buf.reserve(target_cap - self.buf.len());
-                }
-                self.header = Some(hdr);
+            if prefix_fill >= 4 {
+                check(prefix[0..4] == PROGRESSIVE_MAGIC, "Invalid WSAP magic")?;
             }
+            if prefix_fill >= 6 {
+                check(
+                    prefix[4] == PROGRESSIVE_VERSION,
+                    "Unsupported WSAP version",
+                )?;
+                let lc = prefix[5];
+                check(
+                    lc >= 1 && usize::from(lc) <= MAX_PROGRESSIVE_LAYERS,
+                    "Invalid WSAP layer_count (expected 1..=8)",
+                )?;
+                let prefix_len =
+                    PROGRESSIVE_HEADER_SIZE + usize::from(lc) * PROGRESSIVE_LAYER_ENTRY_SIZE;
+                if prefix_fill >= prefix_len {
+                    let hdr = read_progressive_header(&prefix[..prefix_len])?;
+                    check(
+                        new_len <= hdr.total_bytes as usize,
+                        "Trailing bytes after WSAP container",
+                    )?;
+                    self.header = Some(hdr);
+                }
+            }
+            self.buf.extend_from_slice(chunk);
         }
 
         if let Some(ref hdr) = self.header {

@@ -22,8 +22,9 @@ use super::simd;
 use super::wire::{
     parse_atlas_container, AtlasHeader, AtlasPredictor, PlaneCodec, PlaneId, PlaneTableEntry,
     ATLAS_HEADER_SIZE, ATLAS_VERSION, FLAG_COMPACT_ROT_8BIT, FLAG_HAS_SH1, FLAG_RANS_PLANES,
-    FLAG_ZSTD_PLANES, PLANE_ENTRY_SIZE,
+    FLAG_ZSTD_PLANES, MAX_ATLAS_DIM, MAX_ATLAS_PIXELS, PLANE_ENTRY_SIZE,
 };
+use crate::wire::MAX_RECORDS;
 use super::{AtlasInfo, AtlasOptions, DecodedAtlas, Gaussian3D};
 
 /// Minimum pixel count before fanning plane codecs across `rayon` threads.
@@ -1529,9 +1530,19 @@ fn materialize_quantized_jobs(
 ) -> Result<PreparedAtlas> {
     let n = order.map_or(splats.len(), <[usize]>::len);
     check(n > 0, "Cannot pack empty atlas")?;
+    check(n <= MAX_RECORDS as usize, "Atlas splat count exceeds MAX_RECORDS")?;
     check(
         (12..=16).contains(&opts.pos_bits),
         "Invalid pos_bits (expected 12..=16)",
+    )?;
+    check(
+        width > 0 && height > 0 && width <= MAX_ATLAS_DIM && height <= MAX_ATLAS_DIM,
+        "Invalid WSA1 atlas dimensions",
+    )?;
+    let pixels_u64 = u64::from(width) * u64::from(height);
+    check(
+        pixels_u64 >= n as u64 && pixels_u64 <= MAX_ATLAS_PIXELS,
+        "Invalid WSA1 atlas pixel capacity",
     )?;
     if let Some(indices) = order {
         for &idx in indices {
@@ -1540,10 +1551,7 @@ fn materialize_quantized_jobs(
     }
     let w = width as usize;
     let h = height as usize;
-    let pixels = w
-        .checked_mul(h)
-        .ok_or(Error::Invalid("Atlas pixel count overflow"))?;
-    check(pixels >= n, "Atlas dimensions smaller than splat count")?;
+    let pixels = pixels_u64 as usize;
 
     let bounds = compute_attribute_bounds_indexed(splats, order, opts.include_sh1);
     let qmax = (1u32 << opts.pos_bits) - 1;
@@ -2002,20 +2010,40 @@ pub(crate) fn pack_ordered_atlas_parallel_zstd(
     let kept_len = order.map_or(splats.len(), <[usize]>::len);
     let prepared = materialize_quantized_jobs(splats, order, width, height, opts)?;
     if prepared.pixels < PARALLEL_PLANE_MIN_PIXELS {
-        return with_tls_zstd(|z| {
-            pack_ordered_atlas(
-                splats,
-                order,
-                width,
-                height,
-                opts,
-                input_splat_count,
-                occupied_cells,
-                boundary_cells_total,
-                boundary_cells_retained,
-                Some(z),
-            )
-        });
+        // Sequential leaf compression: TLS RefCell is borrowed ONLY inside the leaf `compress`
+        // call, never across any Rayon call.
+        let w = prepared.w;
+        let h = prepared.h;
+        let forced_pred = opts.predictor;
+        let level = opts.zstd_level;
+        let mut encoded_planes = Vec::with_capacity(26);
+        for job in prepared.jobs {
+            for (plane_id, predictor, raw) in predict_job(job, w, h, forced_pred) {
+                let raw_len = raw.len();
+                let payload = with_tls_zstd(|codec| codec.compress(&raw, level))?;
+                let entry = PlaneTableEntry {
+                    plane_id,
+                    predictor,
+                    uncompressed_len: u32::try_from(raw_len)
+                        .map_err(|_| Error::Invalid("WSA1 plane length overflow"))?,
+                    compressed_len: u32::try_from(payload.len())
+                        .map_err(|_| Error::Invalid("WSA1 compressed plane overflow"))?,
+                };
+                encoded_planes.push((entry, payload));
+            }
+        }
+        return finalize_wsa1_container(
+            prepared.bounds,
+            width,
+            height,
+            kept_len,
+            opts,
+            input_splat_count,
+            occupied_cells,
+            boundary_cells_total,
+            boundary_cells_retained,
+            encoded_planes,
+        );
     }
 
     let w = prepared.w;
@@ -2629,19 +2657,30 @@ pub(crate) fn decode_atlas_raw_planes_parallel_zstd(data: &[u8]) -> Result<Decod
     let pixels = header.atlas_pixels();
     let codec = header.plane_codec();
 
-    if pixels < PARALLEL_PLANE_MIN_PIXELS || codec != PlaneCodec::Zstd {
-        return with_tls_zstd(|z| decode_atlas_raw_planes_with(data, z));
+    // Non-Zstd planes (Raw/rANS) never touch TLS ZstdCodec (prevents RefCell reentrancy).
+    if codec != PlaneCodec::Zstd {
+        let mut none = super::NoZstdCodec;
+        return decode_atlas_raw_planes_with(data, &mut none);
+    }
+
+    if pixels < PARALLEL_PLANE_MIN_PIXELS {
+        let mut raw_slots: [Option<(AtlasPredictor, Vec<u8>)>; PlaneId::COUNT] =
+            core::array::from_fn(|_| None);
+        for (entry, payload) in parsed.entries {
+            let mut buf = vec![0u8; pixels];
+            with_tls_zstd(|dec| dec.decompress_exact(payload, &mut buf))?;
+            raw_slots[entry.plane_id as usize] = Some((entry.predictor, buf));
+        }
+        return assemble_raw_planes(header, raw_slots);
     }
 
     let decoded: Result<Vec<(PlaneId, AtlasPredictor, Vec<u8>)>> = parsed
         .entries
         .into_par_iter()
         .map(|(entry, payload)| {
-            with_tls_zstd(|dec| {
-                let mut buf = vec![0u8; pixels];
-                dec.decompress_exact(payload, &mut buf)?;
-                Ok((entry.plane_id, entry.predictor, buf))
-            })
+            let mut buf = vec![0u8; pixels];
+            with_tls_zstd(|dec| dec.decompress_exact(payload, &mut buf))?;
+            Ok((entry.plane_id, entry.predictor, buf))
         })
         .collect();
 
@@ -2663,19 +2702,30 @@ pub(crate) fn decode_atlas_raw_planes_parallel_ruzstd(
     let pixels = header.atlas_pixels();
     let codec = header.plane_codec();
 
-    if pixels < PARALLEL_PLANE_MIN_PIXELS || codec != PlaneCodec::Zstd {
-        return with_tls_ruzstd(|dec| decode_atlas_raw_planes_with(data, dec));
+    // Non-Zstd planes (Raw/rANS) never touch TLS RuzstdDecoder (prevents RefCell reentrancy).
+    if codec != PlaneCodec::Zstd {
+        let mut none = super::NoZstdCodec;
+        return decode_atlas_raw_planes_with(data, &mut none);
+    }
+
+    if pixels < PARALLEL_PLANE_MIN_PIXELS {
+        let mut raw_slots: [Option<(AtlasPredictor, Vec<u8>)>; PlaneId::COUNT] =
+            core::array::from_fn(|_| None);
+        for (entry, payload) in parsed.entries {
+            let mut buf = vec![0u8; pixels];
+            with_tls_ruzstd(|dec| dec.decompress_exact(payload, &mut buf))?;
+            raw_slots[entry.plane_id as usize] = Some((entry.predictor, buf));
+        }
+        return assemble_raw_planes(header, raw_slots);
     }
 
     let decoded: Result<Vec<(PlaneId, AtlasPredictor, Vec<u8>)>> = parsed
         .entries
         .into_par_iter()
         .map(|(entry, payload)| {
-            with_tls_ruzstd(|dec| {
-                let mut buf = vec![0u8; pixels];
-                dec.decompress_exact(payload, &mut buf)?;
-                Ok((entry.plane_id, entry.predictor, buf))
-            })
+            let mut buf = vec![0u8; pixels];
+            with_tls_ruzstd(|dec| dec.decompress_exact(payload, &mut buf))?;
+            Ok((entry.plane_id, entry.predictor, buf))
         })
         .collect();
 

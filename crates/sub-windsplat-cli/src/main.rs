@@ -52,9 +52,12 @@ Options before the first frame (pack):
   --               end of options
 Options for accelerate:
   --no-growth      reject an accelerated stream larger than its WSP5 input
-Options for atlas-pack / atlas-bench:
-  --synthetic N        generate N synthetic object-centric 3DGS Gaussians (atlas-pack)
+Options for atlas-pack / atlas-pack-lod / atlas-bench:
+  --synthetic N        generate N synthetic object-centric 3DGS Gaussians (pack/pack-lod)
+  --count N            synthetic Gaussian count, default 100000 (atlas-bench)
+  --iters K            timed median iterations, default 3 (atlas-bench)
   --seed S             deterministic RNG seed for synthetic generation, default 1
+  --layers F0,F1,...   comma-separated layer fractions (1..=8), default 0.15,0.35,0.50 (pack-lod)
   --grid G             Stage 1 coarse voxel grid resolution 4..=64, default 32
   --retention R        Stage 1 retention ratio in (0, 1], default 0.5
   --target N           Stage 1 explicit target splat budget (overrides --retention)
@@ -1004,6 +1007,37 @@ mod atlas_cli {
                 ]) as f32,
             }
         }
+        fn read_le_usize(self, bytes: &[u8]) -> Result<usize> {
+            let val: i64 = match self {
+                Self::I8 => i64::from(bytes[0] as i8),
+                Self::U8 => i64::from(bytes[0]),
+                Self::I16 => i64::from(i16::from_le_bytes([bytes[0], bytes[1]])),
+                Self::U16 => i64::from(u16::from_le_bytes([bytes[0], bytes[1]])),
+                Self::I32 => i64::from(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
+                Self::U32 => i64::from(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
+                Self::F32 | Self::F64 => {
+                    return Err(err("PLY list count property must be an integer type"))
+                }
+            };
+            if val < 0 {
+                return Err(err("Negative PLY list count"));
+            }
+            usize::try_from(val).map_err(|_| err("PLY list count overflows usize"))
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum PlyPropSpec {
+        Scalar(PlyScalar),
+        List {
+            count_ty: PlyScalar,
+            item_ty: PlyScalar,
+        },
+    }
+
+    struct PlyPreElement {
+        count: usize,
+        props: Vec<PlyPropSpec>,
     }
 
     #[derive(Clone, Copy)]
@@ -1013,11 +1047,12 @@ mod atlas_cli {
         Rot(usize),
         Opacity,
         ShDc(usize),
-        ShRest(usize),
+        /// `(basis_idx 0..3, rgb_channel 0..3)` mapped from standard channel-major `f_rest_*`.
+        ShRest(usize, usize),
         Ignore,
     }
 
-    fn classify_ply_property(name: &str) -> PlyField {
+    fn classify_ply_property(name: &str, sh_channel_stride: usize) -> PlyField {
         match name {
             "x" => PlyField::Pos(0),
             "y" => PlyField::Pos(1),
@@ -1034,10 +1069,14 @@ mod atlas_cli {
             "f_dc_1" => PlyField::ShDc(1),
             "f_dc_2" => PlyField::ShDc(2),
             _ => {
-                if let Some(rest) = name.strip_prefix("f_rest_") {
-                    if let Ok(idx) = rest.parse::<usize>() {
-                        if idx < 9 {
-                            return PlyField::ShRest(idx);
+                if sh_channel_stride >= 3 {
+                    if let Some(rest) = name.strip_prefix("f_rest_") {
+                        if let Ok(idx) = rest.parse::<usize>() {
+                            let ch = idx / sh_channel_stride;
+                            let basis = idx % sh_channel_stride;
+                            if ch < 3 && basis < 3 {
+                                return PlyField::ShRest(basis, ch);
+                            }
                         }
                     }
                 }
@@ -1046,17 +1085,17 @@ mod atlas_cli {
         }
     }
 
-    fn read_ply_gaussians(path: &Path) -> Result<Vec<Gaussian3D>> {
-        let data = fs::read(path)
-            .map_err(|_| err(format!("Cannot read PLY file: {}", path.display())))?;
-
+    fn parse_ply_gaussians(data: &[u8]) -> Result<Vec<Gaussian3D>> {
         // Find `end_header\n` (or `\r\n`) cleanly in raw bytes so binary payload starts right after.
         let mut pos = 0usize;
         let mut format: Option<PlyFormat> = None;
         let mut vertex_count: Option<usize> = None;
+        let mut saw_vertex = false;
         let mut in_vertex = false;
-        let mut props: Vec<(PlyScalar, PlyField)> = Vec::new();
-        let mut has_any_sh1 = false;
+        let mut pre_elements: Vec<PlyPreElement> = Vec::new();
+        let mut raw_vertex_props: Vec<(PlyScalar, String)> = Vec::new();
+        let mut f_rest_count = 0usize;
+        let mut max_f_rest_idx: Option<usize> = None;
         let mut saw_end = false;
 
         let mut line_idx = 0usize;
@@ -1105,25 +1144,55 @@ mod atlas_cli {
                     return Err(err(format!("Unsupported PLY format: {other}")));
                 }
                 ["element", "vertex", count_str] => {
+                    if saw_vertex {
+                        return Err(err("Duplicate PLY element vertex"));
+                    }
                     let n: usize = count_str
                         .parse()
                         .map_err(|_| err("Invalid PLY vertex count"))?;
                     vertex_count = Some(n);
+                    saw_vertex = true;
                     in_vertex = true;
                 }
-                ["element", ..] => {
+                ["element", _other, count_str] => {
                     in_vertex = false;
+                    if !saw_vertex {
+                        let cnt: usize = count_str
+                            .parse()
+                            .map_err(|_| err("Invalid PLY element count"))?;
+                        pre_elements.push(PlyPreElement {
+                            count: cnt,
+                            props: Vec::new(),
+                        });
+                    }
                 }
                 ["property", "list", ..] if in_vertex => {
                     return Err(err("PLY list properties on vertex element are unsupported"));
                 }
+                ["property", "list", count_ty, item_ty, _name] if !saw_vertex => {
+                    let elem = pre_elements
+                        .last_mut()
+                        .ok_or_else(|| err("PLY property before any element declaration"))?;
+                    elem.props.push(PlyPropSpec::List {
+                        count_ty: PlyScalar::parse(count_ty)?,
+                        item_ty: PlyScalar::parse(item_ty)?,
+                    });
+                }
                 ["property", ty, name] if in_vertex => {
                     let scalar = PlyScalar::parse(ty)?;
-                    let field = classify_ply_property(name);
-                    if matches!(field, PlyField::ShRest(_)) {
-                        has_any_sh1 = true;
+                    if let Some(rest) = name.strip_prefix("f_rest_") {
+                        if let Ok(idx) = rest.parse::<usize>() {
+                            f_rest_count += 1;
+                            max_f_rest_idx = Some(max_f_rest_idx.map_or(idx, |m| m.max(idx)));
+                        }
                     }
-                    props.push((scalar, field));
+                    raw_vertex_props.push((scalar, (*name).to_string()));
+                }
+                ["property", ty, _name] if !saw_vertex => {
+                    let elem = pre_elements
+                        .last_mut()
+                        .ok_or_else(|| err("PLY property before any element declaration"))?;
+                    elem.props.push(PlyPropSpec::Scalar(PlyScalar::parse(ty)?));
                 }
                 _ => {}
             }
@@ -1142,18 +1211,116 @@ mod atlas_cli {
                 "PLY vertex count {n} exceeds MAX_RECORDS ({MAX_RECORDS})"
             )));
         }
-        if props.is_empty() {
+        if raw_vertex_props.is_empty() {
             return Err(err("PLY vertex element declares no properties"));
+        }
+
+        // Standard 3DGS PLY stores `f_rest_*` in channel-major order:
+        // R[0..K], G[0..K], B[0..K] where K = n_rest / 3 (e.g. 45 -> 15, 24 -> 8, 9 -> 3).
+        let n_rest = max_f_rest_idx.map_or(0, |m| (m + 1).max(f_rest_count));
+        let sh_channel_stride = if n_rest >= 9 && n_rest.is_multiple_of(3) {
+            n_rest / 3
+        } else {
+            0
+        };
+
+        let mut has_pos = [false; 3];
+        let mut has_any_sh1 = false;
+        let mut props: Vec<(PlyScalar, PlyField)> = Vec::with_capacity(raw_vertex_props.len());
+        for (scalar, name) in &raw_vertex_props {
+            let field = classify_ply_property(name, sh_channel_stride);
+            match field {
+                PlyField::Pos(a) => has_pos[a] = true,
+                PlyField::ShRest(_, _) => has_any_sh1 = true,
+                _ => {}
+            }
+            props.push((*scalar, field));
+        }
+        if !has_pos[0] || !has_pos[1] || !has_pos[2] {
+            return Err(err(
+                "PLY vertex element is missing required x, y, or z position property",
+            ));
         }
 
         let mut out = Vec::with_capacity(n);
         match fmt {
             PlyFormat::BinaryLittleEndian => {
+                // Skip any elements declared before `element vertex`.
+                let mut payload = &data[pos..];
+                for pre in &pre_elements {
+                    if pre.count == 0 {
+                        continue;
+                    }
+                    let all_scalar = pre
+                        .props
+                        .iter()
+                        .all(|p| matches!(p, PlyPropSpec::Scalar(_)));
+                    if all_scalar {
+                        let elem_stride: usize = pre
+                            .props
+                            .iter()
+                            .map(|p| match p {
+                                PlyPropSpec::Scalar(s) => s.byte_size(),
+                                PlyPropSpec::List { .. } => 0,
+                            })
+                            .sum();
+                        let skip = pre
+                            .count
+                            .checked_mul(elem_stride)
+                            .ok_or_else(|| err("Pre-vertex PLY element byte size overflow"))?;
+                        if payload.len() < skip {
+                            return Err(err("Truncated binary PLY before vertex element"));
+                        }
+                        payload = &payload[skip..];
+                    } else {
+                        let mut cursor = 0usize;
+                        for _ in 0..pre.count {
+                            for prop in &pre.props {
+                                match *prop {
+                                    PlyPropSpec::Scalar(s) => {
+                                        let sz = s.byte_size();
+                                        cursor = cursor
+                                            .checked_add(sz)
+                                            .ok_or_else(|| err("PLY offset overflow"))?;
+                                        if cursor > payload.len() {
+                                            return Err(err(
+                                                "Truncated binary PLY before vertex element",
+                                            ));
+                                        }
+                                    }
+                                    PlyPropSpec::List { count_ty, item_ty } => {
+                                        let csz = count_ty.byte_size();
+                                        if cursor + csz > payload.len() {
+                                            return Err(err(
+                                                "Truncated binary PLY list before vertex element",
+                                            ));
+                                        }
+                                        let list_len =
+                                            count_ty.read_le_usize(&payload[cursor..cursor + csz])?;
+                                        cursor += csz;
+                                        let list_bytes = list_len
+                                            .checked_mul(item_ty.byte_size())
+                                            .ok_or_else(|| err("PLY list byte length overflow"))?;
+                                        cursor = cursor
+                                            .checked_add(list_bytes)
+                                            .ok_or_else(|| err("PLY offset overflow"))?;
+                                        if cursor > payload.len() {
+                                            return Err(err(
+                                                "Truncated binary PLY list before vertex element",
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        payload = &payload[cursor..];
+                    }
+                }
+
                 let stride: usize = props.iter().map(|(s, _)| s.byte_size()).sum();
                 let needed = n
                     .checked_mul(stride)
                     .ok_or_else(|| err("PLY payload byte length overflow"))?;
-                let payload = &data[pos..];
                 if payload.len() < needed {
                     return Err(err(format!(
                         "Truncated binary PLY payload: expected {needed} bytes, got {}",
@@ -1169,7 +1336,7 @@ mod atlas_cli {
                     let mut rot_off = [None; 4];
                     let mut opacity_off = None;
                     let mut sh_dc_off = [None; 3];
-                    let mut sh_rest_off = [None; 9];
+                    let mut sh_rest_off = [[None; 3]; 3];
                     let mut off = 0usize;
                     for &(_, field) in &props {
                         match field {
@@ -1178,7 +1345,7 @@ mod atlas_cli {
                             PlyField::Rot(a) => rot_off[a] = Some(off),
                             PlyField::Opacity => opacity_off = Some(off),
                             PlyField::ShDc(a) => sh_dc_off[a] = Some(off),
-                            PlyField::ShRest(idx) => sh_rest_off[idx] = Some(off),
+                            PlyField::ShRest(basis, ch) => sh_rest_off[basis][ch] = Some(off),
                             PlyField::Ignore => {}
                         }
                         off += 4;
@@ -1199,19 +1366,19 @@ mod atlas_cli {
                         let sh_rest = if has_any_sh1 {
                             Some([
                                 [
-                                    read_f32_opt(row, sh_rest_off[0], 0.0),
-                                    read_f32_opt(row, sh_rest_off[1], 0.0),
-                                    read_f32_opt(row, sh_rest_off[2], 0.0),
+                                    read_f32_opt(row, sh_rest_off[0][0], 0.0),
+                                    read_f32_opt(row, sh_rest_off[0][1], 0.0),
+                                    read_f32_opt(row, sh_rest_off[0][2], 0.0),
                                 ],
                                 [
-                                    read_f32_opt(row, sh_rest_off[3], 0.0),
-                                    read_f32_opt(row, sh_rest_off[4], 0.0),
-                                    read_f32_opt(row, sh_rest_off[5], 0.0),
+                                    read_f32_opt(row, sh_rest_off[1][0], 0.0),
+                                    read_f32_opt(row, sh_rest_off[1][1], 0.0),
+                                    read_f32_opt(row, sh_rest_off[1][2], 0.0),
                                 ],
                                 [
-                                    read_f32_opt(row, sh_rest_off[6], 0.0),
-                                    read_f32_opt(row, sh_rest_off[7], 0.0),
-                                    read_f32_opt(row, sh_rest_off[8], 0.0),
+                                    read_f32_opt(row, sh_rest_off[2][0], 0.0),
+                                    read_f32_opt(row, sh_rest_off[2][1], 0.0),
+                                    read_f32_opt(row, sh_rest_off[2][2], 0.0),
                                 ],
                             ])
                         } else {
@@ -1258,7 +1425,7 @@ mod atlas_cli {
                                 PlyField::Rot(a) => g.rot[a] = val,
                                 PlyField::Opacity => g.opacity = val,
                                 PlyField::ShDc(a) => g.sh_dc[a] = val,
-                                PlyField::ShRest(idx) => sh_rest[idx / 3][idx % 3] = val,
+                                PlyField::ShRest(basis, ch) => sh_rest[basis][ch] = val,
                                 PlyField::Ignore => {}
                             }
                         }
@@ -1272,13 +1439,18 @@ mod atlas_cli {
             PlyFormat::Ascii => {
                 let body = std::str::from_utf8(&data[pos..])
                     .map_err(|_| err("Invalid UTF-8 in ASCII PLY body"))?;
+                let mut skip_lines: usize = pre_elements.iter().map(|e| e.count).sum();
                 for line in body.lines() {
-                    if out.len() >= n {
-                        break;
-                    }
                     let line = line.trim();
                     if line.is_empty() {
                         continue;
+                    }
+                    if skip_lines > 0 {
+                        skip_lines -= 1;
+                        continue;
+                    }
+                    if out.len() >= n {
+                        break;
                     }
                     let mut tokens = line.split_whitespace();
                     let mut g = Gaussian3D::default();
@@ -1296,7 +1468,7 @@ mod atlas_cli {
                             PlyField::Rot(a) => g.rot[a] = val,
                             PlyField::Opacity => g.opacity = val,
                             PlyField::ShDc(a) => g.sh_dc[a] = val,
-                            PlyField::ShRest(idx) => sh_rest[idx / 3][idx % 3] = val,
+                            PlyField::ShRest(basis, ch) => sh_rest[basis][ch] = val,
                             PlyField::Ignore => {}
                         }
                     }
@@ -1304,6 +1476,9 @@ mod atlas_cli {
                         g.sh_rest = Some(sh_rest);
                     }
                     out.push(g);
+                }
+                if skip_lines > 0 {
+                    return Err(err("Truncated ASCII PLY before vertex element"));
                 }
                 if out.len() != n {
                     return Err(err(format!(
@@ -1316,13 +1491,21 @@ mod atlas_cli {
         Ok(out)
     }
 
-    fn write_ply_gaussians(
-        file: &mut File,
+    fn read_ply_gaussians(path: &Path) -> Result<(Vec<Gaussian3D>, usize)> {
+        let data = fs::read(path)
+            .map_err(|_| err(format!("Cannot read PLY file: {}", path.display())))?;
+        let file_len = data.len();
+        let splats = parse_ply_gaussians(&data)?;
+        Ok((splats, file_len))
+    }
+
+    fn write_ply_gaussians_to<W: Write>(
+        writer: W,
         splats: &[Gaussian3D],
         has_sh1: bool,
         ascii: bool,
     ) -> Result<()> {
-        let mut w = BufWriter::with_capacity(256 * 1024, file);
+        let mut w = BufWriter::with_capacity(256 * 1024, writer);
         writeln!(w, "ply")?;
         if ascii {
             writeln!(w, "format ascii 1.0")?;
@@ -1330,9 +1513,7 @@ mod atlas_cli {
             writeln!(w, "format binary_little_endian 1.0")?;
         }
         writeln!(w, "element vertex {}", splats.len())?;
-        for name in [
-            "x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2",
-        ] {
+        for name in ["x", "y", "z", "f_dc_0", "f_dc_1", "f_dc_2"] {
             writeln!(w, "property float {name}")?;
         }
         if has_sh1 {
@@ -1355,9 +1536,10 @@ mod atlas_cli {
                     s.pos[0], s.pos[1], s.pos[2], s.sh_dc[0], s.sh_dc[1], s.sh_dc[2]
                 )?;
                 if has_sh1 {
+                    // Standard 3DGS PLY channel-major layout: R[0..3], G[0..3], B[0..3].
                     let sh = s.sh_rest.unwrap_or([[0.0; 3]; 3]);
-                    for row in &sh {
-                        write!(w, " {} {} {}", row[0], row[1], row[2])?;
+                    for ch in 0..3 {
+                        write!(w, " {} {} {}", sh[0][ch], sh[1][ch], sh[2][ch])?;
                     }
                 }
                 writeln!(
@@ -1387,10 +1569,11 @@ mod atlas_cli {
                         buf.extend_from_slice(&v.to_le_bytes());
                     }
                     if has_sh1 {
+                        // Standard 3DGS PLY channel-major layout: R[0..3], G[0..3], B[0..3].
                         let sh = s.sh_rest.unwrap_or([[0.0; 3]; 3]);
-                        for row in &sh {
-                            for &v in row {
-                                buf.extend_from_slice(&v.to_le_bytes());
+                        for ch in 0..3 {
+                            for row in &sh {
+                                buf.extend_from_slice(&row[ch].to_le_bytes());
                             }
                         }
                     }
@@ -1407,6 +1590,15 @@ mod atlas_cli {
         }
         w.flush()?;
         Ok(())
+    }
+
+    fn write_ply_gaussians(
+        file: &mut File,
+        splats: &[Gaussian3D],
+        has_sh1: bool,
+        ascii: bool,
+    ) -> Result<()> {
+        write_ply_gaussians_to(file, splats, has_sh1, ascii)
     }
 
     fn parse_f32(s: &str, name: &str) -> Result<f32> {
@@ -1525,28 +1717,30 @@ mod atlas_cli {
             i += 1;
         }
 
-        let (splats, out_path): (Vec<Gaussian3D>, PathBuf) = match synthetic_count {
-            Some(n) => {
-                if n == 0 || positional.len() != 1 {
-                    return Err(err(
-                        "Usage: sub-windsplat atlas-pack --synthetic N OUT.wsa [options]",
-                    ));
+        let (splats, out_path, actual_input_bytes): (Vec<Gaussian3D>, PathBuf, Option<usize>) =
+            match synthetic_count {
+                Some(n) => {
+                    if n == 0 || positional.len() != 1 {
+                        return Err(err(
+                            "Usage: sub-windsplat atlas-pack --synthetic N OUT.wsa [options]",
+                        ));
+                    }
+                    (
+                        generate_synthetic_canopy_asset(n, seed, opts.include_sh1),
+                        PathBuf::from(&positional[0]),
+                        None,
+                    )
                 }
-                (
-                    generate_synthetic_canopy_asset(n, seed, opts.include_sh1),
-                    PathBuf::from(&positional[0]),
-                )
-            }
-            None => {
-                if positional.len() != 2 {
-                    return Err(err(
-                        "Usage: sub-windsplat atlas-pack IN.ply OUT.wsa [options]",
-                    ));
+                None => {
+                    if positional.len() != 2 {
+                        return Err(err(
+                            "Usage: sub-windsplat atlas-pack IN.ply OUT.wsa [options]",
+                        ));
+                    }
+                    let (loaded, file_len) = read_ply_gaussians(Path::new(&positional[0]))?;
+                    (loaded, PathBuf::from(&positional[1]), Some(file_len))
                 }
-                let loaded = read_ply_gaussians(Path::new(&positional[0]))?;
-                (loaded, PathBuf::from(&positional[1]))
-            }
-        };
+            };
 
         let t0 = Instant::now();
         let (encoded, info) = encode_atlas(&splats, &opts)?;
@@ -1565,7 +1759,7 @@ mod atlas_cli {
             100.0
         };
         println!(
-            "WSA1 | {} -> {} splats | atlas {}x{} | codec {} | pos {}b | boundary {:.2}% ({}/{})\nraw_ply {} bytes -> wsa1 {} bytes ({:.2}x) in {:.2} ms",
+            "WSA1 | {} -> {} splats | atlas {}x{} | codec {} | pos {}b | boundary {:.2}% ({}/{})",
             info.input_splat_count,
             info.kept_splat_count,
             info.header.atlas_width,
@@ -1575,11 +1769,26 @@ mod atlas_cli {
             b_pct,
             info.boundary_cells_retained,
             info.boundary_cells_total,
-            raw_ply,
-            encoded.len(),
-            ratio_ply,
-            elapsed_ms
         );
+        if let Some(in_bytes) = actual_input_bytes {
+            let ratio_in = (in_bytes as f64) / (encoded.len().max(1) as f64);
+            println!(
+                "input {} bytes -> wsa1 {} bytes ({:.2}x vs input, {:.2}x vs 236B/splat PLY) in {:.2} ms",
+                in_bytes,
+                encoded.len(),
+                ratio_in,
+                ratio_ply,
+                elapsed_ms
+            );
+        } else {
+            println!(
+                "raw_ply {} bytes -> wsa1 {} bytes ({:.2}x) in {:.2} ms",
+                raw_ply,
+                encoded.len(),
+                ratio_ply,
+                elapsed_ms
+            );
+        }
         Ok(())
     }
 
@@ -1957,6 +2166,18 @@ mod atlas_cli {
                 "--target" if i + 1 < args.len() => {
                     i += 1;
                     opts.target_splats = Some(parse_u32(&args[i])?);
+                }
+                "--no-prune" => {
+                    opts.retention_ratio = 1.0;
+                    opts.target_splats = None;
+                }
+                "--silhouette-weight" if i + 1 < args.len() => {
+                    i += 1;
+                    opts.silhouette_weight = parse_f32(&args[i], "--silhouette-weight")?;
+                }
+                "--min-boundary" if i + 1 < args.len() => {
+                    i += 1;
+                    opts.min_per_boundary_cell = parse_u32(&args[i])?;
                 }
                 "--pos-bits" if i + 1 < args.len() => {
                     i += 1;
@@ -2521,30 +2742,30 @@ mod atlas_cli {
             i += 1;
         }
 
-        let (splats, out_path): (Vec<Gaussian3D>, PathBuf) = match synthetic_count {
-            Some(n) => {
-                if n == 0 || positional.len() != 1 {
-                    return Err(err(
-                        "Usage: sub-windsplat atlas-pack-lod --synthetic N OUT.wsap [--layers F0,F1,...] [options]",
-                    ));
+        let (splats, out_path, actual_input_bytes): (Vec<Gaussian3D>, PathBuf, Option<usize>) =
+            match synthetic_count {
+                Some(n) => {
+                    if n == 0 || positional.len() != 1 {
+                        return Err(err(
+                            "Usage: sub-windsplat atlas-pack-lod --synthetic N OUT.wsap [--layers F0,F1,...] [options]",
+                        ));
+                    }
+                    (
+                        generate_synthetic_canopy_asset(n, seed, base_opts.include_sh1),
+                        PathBuf::from(&positional[0]),
+                        None,
+                    )
                 }
-                (
-                    generate_synthetic_canopy_asset(n, seed, base_opts.include_sh1),
-                    PathBuf::from(&positional[0]),
-                )
-            }
-            None => {
-                if positional.len() != 2 {
-                    return Err(err(
-                        "Usage: sub-windsplat atlas-pack-lod IN.ply OUT.wsap [--layers F0,F1,...] [options]",
-                    ));
+                None => {
+                    if positional.len() != 2 {
+                        return Err(err(
+                            "Usage: sub-windsplat atlas-pack-lod IN.ply OUT.wsap [--layers F0,F1,...] [options]",
+                        ));
+                    }
+                    let (loaded, file_len) = read_ply_gaussians(Path::new(&positional[0]))?;
+                    (loaded, PathBuf::from(&positional[1]), Some(file_len))
                 }
-                (
-                    read_ply_gaussians(Path::new(&positional[0]))?,
-                    PathBuf::from(&positional[1]),
-                )
-            }
-        };
+            };
 
         let prog_opts = ProgressiveAtlasOptions {
             layer_fractions,
@@ -2570,7 +2791,7 @@ mod atlas_cli {
         let l0_byte_pct = 100.0 * (info.header.layers[0].byte_len as f64)
             / (encoded.len().max(1) as f64);
         println!(
-            "WSAP{} | {} -> {} splats | {} layers | layer0 {:.1}% bytes, silhouette {:.2}% ({}/{})\nraw_ply {} bytes -> wsap {} bytes ({:.2}x) in {:.2} ms",
+            "WSAP{} | {} -> {} splats | {} layers | layer0 {:.1}% bytes, silhouette {:.2}% ({}/{})",
             info.header.version,
             info.input_splat_count,
             info.header.total_splat_count,
@@ -2579,11 +2800,26 @@ mod atlas_cli {
             l0_pct,
             info.layer0_boundary_cells_retained,
             info.boundary_cells_total,
-            raw_ply,
-            encoded.len(),
-            ratio_ply,
-            elapsed_ms
         );
+        if let Some(in_bytes) = actual_input_bytes {
+            let ratio_in = (in_bytes as f64) / (encoded.len().max(1) as f64);
+            println!(
+                "input {} bytes -> wsap {} bytes ({:.2}x vs input, {:.2}x vs 236B/splat PLY) in {:.2} ms",
+                in_bytes,
+                encoded.len(),
+                ratio_in,
+                ratio_ply,
+                elapsed_ms
+            );
+        } else {
+            println!(
+                "raw_ply {} bytes -> wsap {} bytes ({:.2}x) in {:.2} ms",
+                raw_ply,
+                encoded.len(),
+                ratio_ply,
+                elapsed_ms
+            );
+        }
         Ok(())
     }
 
@@ -2824,5 +3060,129 @@ mod atlas_cli {
             max_det_err
         );
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn ply_sh1_channel_major_roundtrip_9_and_45_coeffs() {
+            // Distinct values across all (basis 0..3, channel 0..3) entries so any transpose or
+            // degree-3 stride error fails immediately.
+            let expected_sh1 = [
+                [0.11f32, 0.21, 0.31], // basis 0: R, G, B
+                [0.12f32, 0.22, 0.32], // basis 1: R, G, B
+                [0.13f32, 0.23, 0.33], // basis 2: R, G, B
+            ];
+            let g = Gaussian3D {
+                pos: [1.5, -2.25, 3.75],
+                scale: [-3.1, -3.4, -2.8],
+                rot: [1.0, 0.0, 0.0, 0.0],
+                opacity: 1.75,
+                sh_dc: [0.4, 0.5, 0.6],
+                sh_rest: Some(expected_sh1),
+            };
+
+            // 1. 9-coeff channel-major roundtrip (binary and ASCII).
+            for ascii in [false, true] {
+                let mut bytes = Vec::new();
+                write_ply_gaussians_to(&mut bytes, &[g], true, ascii).unwrap();
+                let parsed = parse_ply_gaussians(&bytes).unwrap();
+                assert_eq!(parsed.len(), 1);
+                assert_eq!(parsed[0].pos, g.pos);
+                assert_eq!(parsed[0].sh_rest, Some(expected_sh1));
+            }
+
+            // 2. Standard degree-3 45-coeff channel-major binary PLY (stride 15: R=0..3, G=15..18, B=30..33).
+            let mut hdr = String::from(
+                "ply\nformat binary_little_endian 1.0\nelement vertex 1\n\
+                 property float x\nproperty float y\nproperty float z\n\
+                 property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n",
+            );
+            for k in 0..45 {
+                hdr.push_str(&format!("property float f_rest_{k}\n"));
+            }
+            hdr.push_str(
+                "property float opacity\nproperty float scale_0\nproperty float scale_1\n\
+                 property float scale_2\nproperty float rot_0\nproperty float rot_1\n\
+                 property float rot_2\nproperty float rot_3\nend_header\n",
+            );
+            let mut ply45 = hdr.into_bytes();
+            for v in g.pos {
+                ply45.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in g.sh_dc {
+                ply45.extend_from_slice(&v.to_le_bytes());
+            }
+            let mut rest45 = [0.0f32; 45];
+            for ch in 0..3 {
+                for basis in 0..3 {
+                    rest45[ch * 15 + basis] = expected_sh1[basis][ch];
+                }
+                // Fill degree-2/3 entries with sentinels that must NOT bleed into SH1.
+                for higher in 3..15 {
+                    rest45[ch * 15 + higher] = 99.0 + (ch * 15 + higher) as f32;
+                }
+            }
+            for v in rest45 {
+                ply45.extend_from_slice(&v.to_le_bytes());
+            }
+            ply45.extend_from_slice(&g.opacity.to_le_bytes());
+            for v in g.scale {
+                ply45.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in g.rot {
+                ply45.extend_from_slice(&v.to_le_bytes());
+            }
+            let parsed45 = parse_ply_gaussians(&ply45).unwrap();
+            assert_eq!(parsed45.len(), 1);
+            assert_eq!(parsed45[0].sh_rest, Some(expected_sh1));
+        }
+
+        #[test]
+        fn ply_skips_pre_vertex_elements_binary_and_ascii() {
+            // Binary PLY with both a fixed-size scalar pre-element and a list pre-element.
+            let hdr = "ply\nformat binary_little_endian 1.0\n\
+                       element camera 1\nproperty float focal\nproperty int width\n\
+                       element meta 2\nproperty list uchar ushort indices\n\
+                       element vertex 1\nproperty float x\nproperty float y\nproperty float z\n\
+                       end_header\n";
+            let mut bin = hdr.as_bytes().to_vec();
+            bin.extend_from_slice(&50.0f32.to_le_bytes());
+            bin.extend_from_slice(&1920i32.to_le_bytes());
+            // meta[0]: 2 u16 items; meta[1]: 1 u16 item.
+            bin.push(2u8);
+            bin.extend_from_slice(&10u16.to_le_bytes());
+            bin.extend_from_slice(&20u16.to_le_bytes());
+            bin.push(1u8);
+            bin.extend_from_slice(&30u16.to_le_bytes());
+            // vertex[0]:
+            for v in [4.25f32, -1.5, 9.0] {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+            let parsed_bin = parse_ply_gaussians(&bin).unwrap();
+            assert_eq!(parsed_bin.len(), 1);
+            assert_eq!(parsed_bin[0].pos, [4.25, -1.5, 9.0]);
+
+            // ASCII PLY with pre-vertex element lines.
+            let ascii = "ply\nformat ascii 1.0\n\
+                         element camera 2\nproperty float focal\n\
+                         element vertex 1\nproperty float x\nproperty float y\nproperty float z\n\
+                         end_header\n\
+                         50.0\n60.0\n\
+                         7.5 -3.25 2.0\n";
+            let parsed_ascii = parse_ply_gaussians(ascii.as_bytes()).unwrap();
+            assert_eq!(parsed_ascii.len(), 1);
+            assert_eq!(parsed_ascii[0].pos, [7.5, -3.25, 2.0]);
+        }
+
+        #[test]
+        fn ply_rejects_missing_xyz_position_properties() {
+            let missing_z = "ply\nformat ascii 1.0\nelement vertex 1\n\
+                             property float x\nproperty float y\nend_header\n1.0 2.0\n";
+            let res = parse_ply_gaussians(missing_z.as_bytes());
+            assert!(res.is_err(), "PLY missing z property must return Err");
+        }
     }
 }
