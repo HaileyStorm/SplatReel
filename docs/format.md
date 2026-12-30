@@ -101,9 +101,28 @@ rejects noncanonical ties, unrepresentable center layouts, overlaps and
 unsupported shape variations from this mode; they still have an ordered or
 literal representation.
 
+### Encoder choices, not new wire rules
+
+The [second revision](round2/README.md) sets the short flag below 8,192
+surface points (excluding overlays). Its metadata Zstd level is 2 below
+4,096 points, 5 from 4,096 to 8,191 and 3 above that. A reader must follow
+the flag, never infer the layout from the count. Earlier encoders used a
+different threshold.
+
+For ordered packets of at least 4,096 records, [planes.rs](../crates/sub-windsplat-core/src/flux/planes.rs)
+prices byte, first difference, temporal delta and differenced temporal
+delta on eight evenly placed 512-record strips. A missing reference byte
+counts as zero. Only the winning transform for each byte position runs
+over the full input. First differences carry across block boundaries,
+and all subtractions wrap modulo 256. The explicit masks still drive the
+original inverse. A bad sample can increase size but cannot lose data.
+
 ### Runtime boundaries
 
-One decoder caches one independent drawing. Returned slices are borrowed;
+One decoder caches one independent drawing. It also owns reusable surface
+workspace: point storage, planes, a width-sized frontier, counts and entropy
+tables. Capacity can reflect the largest drawing decoded so far and is freed
+when the decoder is dropped. Returned slices are borrowed;
 copy or consume them before the next mutable call. A failed anchor cannot
 poison the cache. When the Rayon feature is enabled, range callbacks can
 finish out of order; index the destination by drawing number. The worker

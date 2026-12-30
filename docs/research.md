@@ -149,3 +149,59 @@ separate from the animation score.
   infer multiple min/max factors on occlusion boundaries. Both should
   compete against the cheap predictor with **all** side information
   charged. Neither is counted as a result here.
+
+## Round 2: spend work where it changes the answer
+
+The [new results](round2/README.md) separate improvements to the algorithm
+from a change in the test population. Two useful reference points were
+[Tavakoli's December 2026 3DGSComp tutorial](https://arxiv.org/abs/2612.09004)
+and its [small implementation](https://github.com/hrtavakoli/3DGSComp),
+which make the cost of per-channel static rANS explicit, and
+[GS-NFS, June 2026](https://arxiv.org/abs/2606.05650), which puts parallel
+data movement at the center of dynamic splat streaming. Neither provides a
+direct comparison: the former quantizes attributes; the latter targets
+GPU streaming and rendering quality. We need every original word on CPU.
+
+**Try to disprove the need for a table.** A small alphabet does not imply a
+cheap decoder. The frequency model has to be read, the inverse table filled
+and the working set touched even when a drawing contains few symbols.
+The short representation puts corrections alongside metadata in one Zstd
+frame. We extended that path to 8,191 surface points, reusing the existing
+flag. Applying a longer level-5 match search universally was unattractive
+in development: on a walk sequence it cost nearly twice the encoding time
+for about a tenth of a percent fewer bytes. Keep it only in the upper
+part of the compact range. These thresholds are encoder heuristics, not
+mathematical constants.
+
+**Move decisions out of the point loop.** An entire drawing already tells
+the decoder whether it uses a palette, one-sided derivatives or the alternate
+field. Dispatch once on those flags. Keep a frontier sized to the padded
+image width; a unit cell writes one slot. Suppress unnecessary slope work
+when the flat mode has no escapes. Allocate overlay storage only as needed.
+Making a fresh lookup workspace for every drawing still left setup overhead,
+so a decoder owns its scratch buffers across draws. Independent decoders
+need no locks or thread-local state. The tradeoff is retained capacity.
+
+**Price filters the way a database samples pages.** A stride through a flat
+array can miss the short runs a real compressor sees. Instead take eight
+contiguous strips spanning the drawing. Score the possible transforms on
+those strips, then apply just the selected filter per byte column in blocks,
+carrying the previous value over block boundaries. Above 4,096 records,
+the expensive candidate comparison touches a bounded sample even as the
+final pass grows. The ordered packet already transmits its choices.
+An adversarial distribution can mislead the *price*, never the inverse.
+The capture control demonstrates the cost: 55.2% less encode time versus
+first Flux, but a 0.33% bigger file.
+
+**Change traversal without changing arithmetic.** For the motion model,
+reassemble up to four changing byte columns in one loop. For the patch
+model, process complete groups of ranks two through four directly, keeping
+the original order of floating-point additions. The rounding corrections
+depend on that order. Keep a general path at the edges. The new deer rig
+did not benefit, so this is not a general claim about skeletal animation.
+
+The next useful stress test is a fresh set of skinned and particle effects
+with changing topology. A promising direction is to price a lane twice:
+once as independent vertices and once conditioned on a locally predicted
+surface area. Charge the index and inverse cost of selecting between them.
+The present results do not include that experiment.

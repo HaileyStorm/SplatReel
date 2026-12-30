@@ -1,0 +1,7 @@
+id,passes,wsp_version,level,group,identical_stream,raw_bytes,subwindsplat_bytes,flux_bytes,subwindsplat_encode_ms,flux_encode_ms,subwindsplat_sequential_ms,flux_sequential_ms,subwindsplat_shuffled_ms,flux_shuffled_ms
+cosmos,5,6,9,4,true,9436368,1094402,988862,2030.433,108.128,59.992,63.497,89.503,69.490
+charge,5,6,9,4,true,8238672,972262,932977,2374.873,172.431,55.873,77.702,93.194,68.025
+boy,5,6,9,4,true,146528,31404,25415,54.626,3.269,1.003,0.597,1.456,1.074
+hits,5,6,9,4,true,119216,49162,47410,50.625,2.683,0.869,1.133,0.984,1.149
+mushroom,5,6,9,4,true,375648,76645,63044,78.987,3.832,1.530,1.505,2.140,1.571
+deer,5,2,16,12,true,1076224,541973,563003,369.801,6.517,1.622,1.756,2.512,2.555

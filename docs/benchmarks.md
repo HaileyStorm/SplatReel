@@ -1,5 +1,7 @@
 # Round 1: Flux vs Rust SubWindSplat · Windows x64 · 30 December 2026
 
+[See round 2 for the newer codec and six new held-out animations.](round2/README.md)
+
 **Baseline:** [sub-net/SubWindSplat v0.9.1, Rust, 117bc25](https://github.com/sub-net/SubWindSplat/tree/117bc252fb487ea84fb2f31fd652204d93f771b4),
 the implementation we started from. The comparison calls its Rust
 encoder and decoder in the same process as Flux. The original upstream

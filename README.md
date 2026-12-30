@@ -6,36 +6,42 @@ same drawing order, including timing, holds and camera values.
 
 ## Results
 
-**23.2% smaller files and 30.8× faster encoding** than
+**5.25% smaller files and 16.7× faster encoding** than
 [SubWindSplat v0.9.1 (Rust)](https://github.com/sub-net/SubWindSplat/tree/117bc252fb487ea84fb2f31fd652204d93f771b4)
-across three reserved sequences in round one. Shuffled playback took **18.9%
-less time**; sequential playback took **12.0% more**. These are CPU
-measurements on one Windows laptop, not GPU or rendering speeds.
+on six new held-out animations. Jumping between drawings took **24.2% less
+time**. Playing straight through took **20.9% more time**.
 
-**Which baseline?** We built Flux on the already optimized Rust port,
-SubWindSplat. Its upstream is [WindSplat v0.6.0 (C++17)](https://github.com/waltwildwest/wind-splat).
-WSP2 and WSP6 name file formats shared by both implementations. Every timing
-below compares Flux to **Rust SubWindSplat**. The Rust project's
-[separate comparison with C++](docs/subwindsplat.md#decode-performance)
-reported faster decoding on its own machine. We did not time C++ here.
-
-| Reserved animation | Rust SubWindSplat | Flux | Size saved | Encode speedup |
+| Held-out set | Rust SubWindSplat | Flux | Bytes saved | Encode speedup |
 |:--|--:|--:|--:|--:|
-| Film · Elephants Dream teaser | 397,143 B | 374,933 B | 5.6% | 14.1× |
-| Sprite · isometric run | 839,855 B | 794,360 B | 5.4% | 29.4× |
-| Rig · Fox Run surface samples | 1,094,736 B | 622,253 B | 43.2% | 65.6× |
-| **Total · 120 drawings** | **2,331,734 B** | **1,791,546 B** | **23.2%** | **30.8×** |
+| [Current Flux · 203 drawings](docs/round2/README.md) | 2,765,848 B | 2,620,711 B | **5.25%** | **16.7×** |
+| [First Flux · 120 different drawings](docs/benchmarks.md) | 2,331,734 B | 1,791,546 B | **23.2%** | **30.8×** |
 
-The sampled rig drives most of the size saving. The film and sprite offer a
-better guide for 2D assets. The tests compare full files and summed
-per-clip medians over five alternating single-thread passes. Rust SubWindSplat's WSP6 encoder used the
-four-stage level-9 pipeline, WSP2 used level 16 and Flux used its own
-predictors with Zstd levels 1–3. Those are the reference presets, not
-equal-effort settings. All **559 drawings from 11 inputs** round-tripped
-byte for byte, including the development data and a static scan.
+The new set covers two story films, three sprite sets and a skinned game
+character. Both films shrank (4.0% and 9.6%), as did all three sprite sets
+(3.6–19.1%). The deer rig grew 3.9%. The original set included a heavily
+sampled Fox rig that saved 43.2% and drove most of that round’s advantage.
 
-[Benchmark report](docs/benchmarks.md) · [Raw timings](docs/measurements.csv) ·
-[Sizes and checksums](docs/streams.csv) · [How the format works](docs/format.md)
+**What changed between versions?** On the same six new clips, current Flux
+used 8.1% less encode time, 7.7% less sequential decode time and 13.9% less
+shuffled decode time than first Flux, with 0.32% fewer bytes. Both versions
+read each other’s files across all **946 drawings from 23 inputs**.
+
+**Which baseline?** We built Flux on the optimized Rust port,
+[SubWindSplat](https://github.com/sub-net/SubWindSplat/tree/117bc252fb487ea84fb2f31fd652204d93f771b4).
+Its upstream is [WindSplat v0.6.0 (C++17)](https://github.com/waltwildwest/wind-splat/tree/210b182779325397716ea521abb6f076a5ea2064).
+WSP2 and WSP6 are file formats shared by both. SubWindSplat
+[reported faster decoding than C++](docs/subwindsplat.md#decode-performance)
+on its own Linux tests. We timed **Rust SubWindSplat** here, not C++.
+
+These are single-thread CPU tests on one Windows laptop. We compare
+complete files and summed per-clip medians over five alternating passes.
+SubWindSplat ran its WSP6 four-stage level-9 pipeline or WSP2 level 16.
+Flux uses its own predictors and lower compression levels. The presets
+do different amounts of work. Timings exclude fitting and rendering.
+
+[Per-clip results and reproduction](docs/round2/README.md) ·
+[Raw comparison](docs/round2/subwindsplat.csv) ·
+[First round](docs/benchmarks.md) · [How it works](docs/format.md)
 
 ## Try it with a real clip
 
@@ -97,7 +103,7 @@ players, WebGPU, Wasm and C bindings do not decode FLX1.
 
 - [Rust API and wire format](docs/format.md) · [Codec implementation](crates/sub-windsplat-core/src/flux)
 - [Research notes and design experiments](docs/research.md) · [Baseline architecture](docs/architecture.md)
-- [Original SubWindSplat documentation](docs/subwindsplat.md) · [Reproduce the benchmarks](docs/benchmarks.md#reproduce)
+- [Original SubWindSplat documentation](docs/subwindsplat.md) · [Reproduce the benchmarks](docs/round2/README.md#reproduce)
 
 FluxSplat builds on [SubWindSplat](https://github.com/sub-net/SubWindSplat/tree/117bc252fb487ea84fb2f31fd652204d93f771b4)
 and [WindSplat](https://github.com/waltwildwest/wind-splat).
