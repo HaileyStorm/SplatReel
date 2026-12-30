@@ -1,5 +1,4 @@
 use alloc::boxed::Box;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::codec::{FrameDecoder, FrameEncoder};
@@ -59,6 +58,9 @@ pub(crate) fn accelerate_packet<E: FrameEncoder>(
     packet: &[u8],
     sites: &[Site],
     prior: Option<&forest::Map>,
+    predecoded_residual: Option<&[u8]>,
+    map_storage: &mut Vec<u8>,
+    models_scratch: &mut Vec<u32>,
     opt: &TreeOptions,
     z: &mut E,
 ) -> Result<(Vec<u8>, u32, bool)> {
@@ -86,93 +88,108 @@ pub(crate) fn accelerate_packet<E: FrameEncoder>(
     let end = color_start + color_len;
     let base = original_coding & !8u32;
 
-    let mut residual = vec![0u8; PLANES * n];
-    {
-        let past_map = if (original_coding & 8) != 0 {
-            prior
-        } else {
-            None
-        };
-        let mut r = forest::Walker::new(
-            grid,
-            &field,
-            past_map,
-            None,
-            Some(&mut residual),
-            n,
-            split,
-            Vec::new(),
-        );
-        r.decode_range(&raw[old_start..old_start + tree_size])?;
-    }
-    residual[n * 4..n * 5].copy_from_slice(&raw[data_start..data_start + n]);
-    residual[n * 6..n * 7].copy_from_slice(&raw[data_start + n..data_start + 2 * n]);
-
-    if (original_coding & 16) != 0 {
-        rans::context::decode::<true>(&raw[color_start..end], &mut residual, n, split, None)?;
+    let mut local_residual = Vec::new();
+    let residual_slice: &[u8] = if let Some(res) = predecoded_residual {
+        res
     } else {
-        rans::context::decode::<false>(&raw[color_start..end], &mut residual, n, split, None)?;
-    }
+        local_residual.resize(PLANES * n, 0);
+        {
+            let past_map = if (original_coding & 8) != 0 {
+                prior
+            } else {
+                None
+            };
+            let storage = core::mem::take(map_storage);
+            let mut r = forest::Walker::new(
+                grid,
+                &field,
+                past_map,
+                None,
+                Some(&mut local_residual),
+                n,
+                split,
+                storage,
+            );
+            r.decode_range(&raw[old_start..old_start + tree_size])?;
+            *map_storage = r.map.tree;
+        }
+        local_residual[n * 4..n * 5].copy_from_slice(&raw[data_start..data_start + n]);
+        local_residual[n * 6..n * 7].copy_from_slice(&raw[data_start + n..data_start + 2 * n]);
+
+        if (original_coding & 16) != 0 {
+            rans::context::decode::<true>(
+                &raw[color_start..end],
+                &mut local_residual,
+                n,
+                split,
+                Some(models_scratch),
+            )?;
+        } else {
+            rans::context::decode::<false>(
+                &raw[color_start..end],
+                &mut local_residual,
+                n,
+                split,
+                Some(models_scratch),
+            )?;
+        }
+        &local_residual
+    };
 
     let tuned = if (original_coding & 16) != 0 {
-        rans::context::encode::<true>(&residual, n, split, true)
+        rans::context::encode::<true>(residual_slice, n, split, true)
     } else {
-        rans::context::encode::<false>(&residual, n, split, true)
+        rans::context::encode::<false>(residual_slice, n, split, true)
     };
 
     let mut fast = Vec::new();
     let mut code = original_coding;
     let max_level = z.max_level();
 
-    let mut try_packet = |key_tree: Option<&forest::Map>| -> Result<()> {
-        let mut current = forest::Walker::new(
-            grid,
-            &field,
-            key_tree,
-            Some(sites),
-            None,
-            n,
-            split,
-            Vec::new(),
-        );
-        let tree = current.encode_batch()?;
-        if tree.is_empty() || tree.len() > 3 * n {
-            return Ok(());
-        }
-        let mut b = Vec::with_capacity(raw.len() + 2560);
-        b.extend_from_slice(&raw[..at]);
-        set_u32(&mut b, 4, tuned.len() as u32);
-        put_u32(&mut b, tree.len() as u32);
-        b.extend_from_slice(&tree);
-        b.extend_from_slice(&raw[data_start..color_start]);
-        b.extend_from_slice(&tuned);
-        b.extend_from_slice(&raw[end..]);
+    let storage = core::mem::take(map_storage);
+    let mut current = forest::Walker::new(grid, &field, None, Some(sites), None, n, split, storage);
+    if current.map.build(sites, split) {
+        let mut try_tree = |tree: &[u8], has_prior: bool| -> Result<()> {
+            if tree.is_empty() || tree.len() > 3 * n {
+                return Ok(());
+            }
+            let mut b = Vec::with_capacity(raw.len() + 2560);
+            b.extend_from_slice(&raw[..at]);
+            set_u32(&mut b, 4, tuned.len() as u32);
+            put_u32(&mut b, tree.len() as u32);
+            b.extend_from_slice(tree);
+            b.extend_from_slice(&raw[data_start..color_start]);
+            b.extend_from_slice(&tuned);
+            b.extend_from_slice(&raw[end..]);
 
-        let mut attempt = |level: i32| -> Result<()> {
-            let pack = z.compress(&b, level)?;
-            if fast.is_empty() || pack.len() < fast.len() {
-                fast = pack;
-                code = base | 32 | if key_tree.is_some() { 8 } else { 0 };
+            let mut attempt = |level: i32| -> Result<()> {
+                if z.compress_into_if_smaller(&b, level, &mut fast)? {
+                    code = base | 32 | if has_prior { 8 } else { 0 };
+                }
+                Ok(())
+            };
+            attempt(opt.level)?;
+            if opt.tight {
+                for level in [19, 22] {
+                    if level != opt.level && level <= max_level {
+                        attempt(level)?;
+                    }
+                }
             }
             Ok(())
         };
-        attempt(opt.level)?;
-        if opt.tight {
-            for level in [19, 22] {
-                if level != opt.level && level <= max_level {
-                    attempt(level)?;
-                }
+
+        let self_tree = current.encode_batch_prebuilt()?;
+        try_tree(&self_tree, false)?;
+        if !key {
+            if let Some(pr) = prior {
+                current.reset_walk(Some(pr));
+                let guided_tree = current.encode_batch_prebuilt()?;
+                try_tree(&guided_tree, true)?;
             }
         }
-        Ok(())
-    };
-
-    try_packet(None)?;
-    if !key {
-        if let Some(pr) = prior {
-            try_packet(Some(pr))?;
-        }
     }
+    *map_storage = current.map.tree;
 
     if !fast.is_empty() {
         Ok((fast, code, true))
@@ -375,7 +392,6 @@ fn rebuild<const INK: bool, const DELTA: bool, const DEVICE_DEPTH: bool>(
     past: &Directory,
     sites: &mut [ComputeSite],
     anchor: &[ComputeSite],
-    mut tree: Option<&mut forest::Map>,
 ) -> Result<()> {
     let field = &in_res.field;
     if INK {
@@ -472,21 +488,15 @@ fn rebuild<const INK: bool, const DELTA: bool, const DEVICE_DEPTH: bool>(
 
         let mut link = 0u32;
         let mut ref_idx = 0u32;
-        if INK {
-            if parent != 0 {
-                let under = sites[(parent - 1) as usize];
-                pred.r = lattice::nudge(pred.r, (under.pigment) as u8);
-                pred.g = (i32::from(pred.g)
-                    + (i32::from((under.pigment >> 8) as u8) - i32::from(pred.g)) / 3)
-                    as u8;
-                pred.b = lattice::nudge(pred.b, (under.pigment >> 16) as u8);
-                if separation(xy, under.xy) <= separation(xy, sites[i - 1].xy) {
-                    link = parent;
-                }
-            }
-            if let Some(ref mut tr) = tree {
-                tr.ink[(y as usize) * (g.width as usize / 8) + (x as usize / 8)] |=
-                    1u8 << (x & 7);
+        if INK && parent != 0 {
+            let under = sites[(parent - 1) as usize];
+            pred.r = lattice::nudge(pred.r, (under.pigment) as u8);
+            pred.g = (i32::from(pred.g)
+                + (i32::from((under.pigment >> 8) as u8) - i32::from(pred.g)) / 3)
+                as u8;
+            pred.b = lattice::nudge(pred.b, (under.pigment >> 16) as u8);
+            if separation(xy, under.xy) <= separation(xy, sites[i - 1].xy) {
+                link = parent;
             }
         }
 
@@ -580,6 +590,7 @@ pub struct ComputeInput<S: StreamSource, D: FrameDecoder> {
     delta_dir: Directory,
     centers: Vec<u32>,
     key: u32,
+    anchor_device_depth: Option<bool>,
 }
 
 impl<S: StreamSource, D: FrameDecoder> ComputeInput<S, D> {
@@ -598,6 +609,7 @@ impl<S: StreamSource, D: FrameDecoder> ComputeInput<S, D> {
             delta_dir: Directory::default(),
             centers: Vec::new(),
             key: u32::MAX,
+            anchor_device_depth: None,
         })
     }
 
@@ -631,11 +643,16 @@ impl<S: StreamSource, D: FrameDecoder> ComputeInput<S, D> {
         let key = e.key as usize == i;
         if key {
             self.key = u32::MAX;
+            self.anchor_device_depth = None;
         } else {
             let anchor_count = self.reader.index()[e.key as usize].count as usize;
             check(
                 e.key == self.key && anchor.is_some_and(|a| a.len() >= anchor_count),
                 "Unprepared reference",
+            )?;
+            check(
+                self.anchor_device_depth == Some(device_depth),
+                "Mismatched device_depth mode",
             )?;
         }
         let n = e.count as usize;
@@ -653,12 +670,12 @@ impl<S: StreamSource, D: FrameDecoder> ComputeInput<S, D> {
         }
 
         self.reader.inflate(i)?;
-        self.centers.resize(n, 0);
-        if preserve {
-            core::mem::swap(&mut self.reader.scratch.nodes, &mut self.reader.scratch.key_nodes);
+        if self.centers.len() < n {
+            self.centers.resize(n, 0);
         }
+        let raw_slice = &self.reader.raw[..self.reader.raw_len];
         let in_res = lattice::read_planes(
-            &self.reader.raw,
+            raw_slice,
             n,
             grid,
             None,
@@ -667,35 +684,27 @@ impl<S: StreamSource, D: FrameDecoder> ComputeInput<S, D> {
             &mut self.reader.tree,
             &mut self.reader.scratch,
             preserve,
-            Some(&mut self.centers),
+            Some(&mut self.centers[..n]),
         )?;
-        if preserve {
-            core::mem::swap(&mut self.reader.scratch.nodes, &mut self.reader.scratch.key_nodes);
-        }
         let has_tree = preserve && self.reader.tree.is_some();
-        if let Some(ref mut tr) = self.reader.tree {
-            if preserve {
-                tr.ink.clear();
-                tr.ink.resize((grid.grid / 8) as usize, 0);
-            }
-        }
 
         before_writes();
 
-        let patches = (self.reader.raw.len() - in_res.end) / 8;
+        let raw_slice = &self.reader.raw[..self.reader.raw_len];
+        let patches = (raw_slice.len() - in_res.end) / 8;
         check(edits.len() >= patches, "ComputePatch buffer too small")?;
         for (j, slot) in edits.iter_mut().take(patches).enumerate() {
             let off = in_res.end + j * 8;
-            let to = read_u32(&self.reader.raw, off);
-            let from = read_u32(&self.reader.raw, off + 4);
+            let to = read_u32(raw_slice, off);
+            let from = read_u32(raw_slice, off + 4);
             check(to < e.count && from < e.count, "Invalid permutation")?;
             *slot = ComputePatch { to, from };
         }
 
-        let d = in_res.lanes(&self.reader.raw, &self.reader.scratch);
-        let rgb = in_res.rgb(&self.reader.raw, &self.reader.scratch);
+        let d = in_res.lanes(raw_slice, &self.reader.scratch);
+        let rgb = in_res.rgb(raw_slice, &self.reader.scratch);
         let direct = if in_res.has_direct {
-            Some(self.centers.as_slice())
+            Some(&self.centers[..n])
         } else {
             None
         };
@@ -704,11 +713,6 @@ impl<S: StreamSource, D: FrameDecoder> ComputeInput<S, D> {
         if key {
             self.anchor_dir.reset(grid, e.count);
             let dummy = Directory::default();
-            let tree_ref = if has_tree {
-                self.reader.tree.as_deref_mut()
-            } else {
-                None
-            };
             if device_depth {
                 rebuild::<false, false, true>(
                     grid,
@@ -721,7 +725,6 @@ impl<S: StreamSource, D: FrameDecoder> ComputeInput<S, D> {
                     &dummy,
                     sites,
                     anchor_slice,
-                    None,
                 )?;
                 rebuild::<true, false, true>(
                     grid,
@@ -734,7 +737,6 @@ impl<S: StreamSource, D: FrameDecoder> ComputeInput<S, D> {
                     &dummy,
                     sites,
                     anchor_slice,
-                    tree_ref,
                 )?;
             } else {
                 rebuild::<false, false, false>(
@@ -748,7 +750,6 @@ impl<S: StreamSource, D: FrameDecoder> ComputeInput<S, D> {
                     &dummy,
                     sites,
                     anchor_slice,
-                    None,
                 )?;
                 rebuild::<true, false, false>(
                     grid,
@@ -761,7 +762,6 @@ impl<S: StreamSource, D: FrameDecoder> ComputeInput<S, D> {
                     &dummy,
                     sites,
                     anchor_slice,
-                    tree_ref,
                 )?;
             }
         } else {
@@ -778,7 +778,6 @@ impl<S: StreamSource, D: FrameDecoder> ComputeInput<S, D> {
                     &self.anchor_dir,
                     sites,
                     anchor_slice,
-                    None,
                 )?;
                 rebuild::<true, true, true>(
                     grid,
@@ -791,7 +790,6 @@ impl<S: StreamSource, D: FrameDecoder> ComputeInput<S, D> {
                     &self.anchor_dir,
                     sites,
                     anchor_slice,
-                    None,
                 )?;
             } else {
                 rebuild::<false, true, false>(
@@ -805,7 +803,6 @@ impl<S: StreamSource, D: FrameDecoder> ComputeInput<S, D> {
                     &self.anchor_dir,
                     sites,
                     anchor_slice,
-                    None,
                 )?;
                 rebuild::<true, true, false>(
                     grid,
@@ -818,7 +815,6 @@ impl<S: StreamSource, D: FrameDecoder> ComputeInput<S, D> {
                     &self.anchor_dir,
                     sites,
                     anchor_slice,
-                    None,
                 )?;
             }
         }
@@ -845,6 +841,7 @@ impl<S: StreamSource, D: FrameDecoder> ComputeInput<S, D> {
 
         if key {
             self.key = i as u32;
+            self.anchor_device_depth = Some(device_depth);
         }
         Ok(ComputeFrame {
             count: e.count,

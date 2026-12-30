@@ -5,10 +5,10 @@ use sub_windsplat_core::parallel;
 #[cfg(feature = "ruzstd")]
 use sub_windsplat_core::RuzstdDecoder;
 use sub_windsplat_core::{
-    accelerate_with, checksum, encode_with, grid::Pose, lattice, ordered, rans, spatial,
-    track_with, tree_with, ComputeInput, ComputePatch, ComputeSite, Decoder, Drawing, FrameDecoder,
-    FrameEncoder, Grid, Options, Point, Timing, TrackOptions, TreeOptions, WriteSeekSink,
-    ZstdCodec,
+    accelerate_with, checksum, encode_with, forest, grid::{self, Pose}, lattice, ordered, rans,
+    spatial, track_with, tree_with, ComputeInput, ComputePatch, ComputeSite, Decoder, Drawing,
+    FrameDecoder, FrameEncoder, Grid, Options, Point, Timing, TrackOptions, TreeOptions,
+    WriteSeekSink, ZstdCodec,
 };
 
 /// Generate a valid 16-byte registered drawing with multi-scale quadtree leaves (scales 0..3),
@@ -761,4 +761,433 @@ fn rejects_corrupt_streams_oob_key_overflow_and_sink_reuse() {
     let mut book = lattice::ShapeBook::default();
     assert!(book.build(&[], grid));
     assert!(book.build(&[], grid));
+}
+
+#[test]
+fn compute_input_rejects_mixed_device_depth_mode() {
+    let opts = Options {
+        stride: 16,
+        width: 256,
+        height: 256,
+        group: 4,
+        level: 3,
+        motion: true,
+        lattice: true,
+        plan: true,
+        ..Options::default()
+    };
+    let frames: Vec<Drawing> = (0..3u32)
+        .map(|f| Drawing {
+            timing: Timing {
+                frame: f,
+                hold: 1,
+                lens: [0.0; 4],
+            },
+            // Keep `frame_idx = 0` so quadtree tile structure matches across frames and motion
+            // compensation produces genuine delta drawings referencing key 0.
+            records: make_registered_frame(256, 256, (f as i32) * 2, f as i32, 0, true),
+            cut: false,
+        })
+        .collect();
+
+    let mut z = ZstdCodec::new().unwrap();
+    let mut wsp3 = Vec::new();
+    encode_with(
+        &mut wsp3,
+        &opts,
+        frames.len() as u32,
+        |i| Ok(frames[i as usize].clone()),
+        &mut z,
+    )
+    .unwrap();
+    let mut wsp4 = Vec::new();
+    track_with(
+        &mut wsp4,
+        wsp3.as_slice(),
+        ZstdCodec::new().unwrap(),
+        &mut z,
+        &TrackOptions {
+            level: 3,
+            tight: false,
+            cuts: Vec::new(),
+        },
+        None::<fn(u32, &[sub_windsplat_core::TrackPoint])>,
+    )
+    .unwrap();
+    let mut wsp5 = Vec::new();
+    tree_with(
+        &mut wsp5,
+        wsp4.as_slice(),
+        ZstdCodec::new().unwrap(),
+        &mut z,
+        &TreeOptions {
+            level: 3,
+            tight: false,
+        },
+    )
+    .unwrap();
+    let mut wsp6 = Vec::new();
+    accelerate_with(
+        &mut wsp6,
+        wsp5.as_slice(),
+        ZstdCodec::new().unwrap(),
+        &mut z,
+        &TreeOptions {
+            level: 3,
+            tight: false,
+        },
+    )
+    .unwrap();
+
+    let mut ci = ComputeInput::new(wsp6.as_slice(), ZstdCodec::new().unwrap()).unwrap();
+    // Ensure we actually have at least one delta drawing referencing key 0.
+    let delta_idx = ci
+        .index()
+        .iter()
+        .enumerate()
+        .find(|(i, e)| e.key as usize != *i)
+        .map(|(i, _)| i)
+        .expect("expected at least one delta drawing");
+    let key_idx = ci.index()[delta_idx].key as usize;
+    let max_count = ci.index().iter().map(|e| e.count as usize).max().unwrap();
+    let mut anchor_sites = vec![ComputeSite::default(); max_count];
+    let mut working_sites = vec![ComputeSite::default(); max_count];
+    let mut edits = vec![ComputePatch::default(); max_count / 2 + 16];
+
+    // Latch key with device_depth=true, then attempt delta with device_depth=false -> Err.
+    ci.prepare(key_idx, &mut anchor_sites, None, &mut edits, true, || {})
+        .unwrap();
+    assert!(ci
+        .prepare(
+            delta_idx,
+            &mut working_sites,
+            Some(&anchor_sites),
+            &mut edits,
+            false,
+            || {},
+        )
+        .is_err());
+    // Matching device_depth=true must succeed.
+    ci.prepare(
+        delta_idx,
+        &mut working_sites,
+        Some(&anchor_sites),
+        &mut edits,
+        true,
+        || {},
+    )
+    .unwrap();
+
+    // Re-latch key with device_depth=false, then attempt delta with device_depth=true -> Err.
+    ci.prepare(key_idx, &mut anchor_sites, None, &mut edits, false, || {})
+        .unwrap();
+    assert!(ci
+        .prepare(
+            delta_idx,
+            &mut working_sites,
+            Some(&anchor_sites),
+            &mut edits,
+            true,
+            || {},
+        )
+        .is_err());
+    // Matching device_depth=false must succeed.
+    ci.prepare(
+        delta_idx,
+        &mut working_sites,
+        Some(&anchor_sites),
+        &mut edits,
+        false,
+        || {},
+    )
+    .unwrap();
+}
+
+#[test]
+fn low_level_reuse_and_misaligned_base_guards() {
+    // 1. ordered::undo_ordered with misaligned base (len % 4 != 0) under word_trial mode -> Err, no panic.
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&4u32.to_le_bytes()); // count = 4 records
+    payload.extend_from_slice(&13u32.to_le_bytes()); // mode = 1 | 4 (word_trial) | 8 (temporal)
+    payload.extend_from_slice(&0u32.to_le_bytes()); // word_trial extra u32 header
+    payload.resize(12 + 4 * 32, 0);
+    let mut out = Vec::new();
+    let misaligned_base = vec![0u8; 5];
+    assert!(ordered::undo_ordered(&payload, &misaligned_base, &mut out, 32).is_err());
+
+    // 2. grid::register_pose clears stale patches on reuse.
+    let opts = Options {
+        stride: 16,
+        width: 128,
+        height: 128,
+        ..Options::default()
+    };
+    let grid = Grid::new(&opts);
+    let raw0 = make_registered_frame(128, 128, 0, 0, 0, false);
+    let raw1 = make_registered_frame(128, 128, 2, 1, 1, false);
+    let mut sites_reused = Vec::new();
+    let mut patches_reused = vec![0xAAu8; 24];
+    assert!(grid::register_pose(&raw0, grid, &mut sites_reused, &mut patches_reused));
+    assert!(grid::register_pose(&raw1, grid, &mut sites_reused, &mut patches_reused));
+    let mut sites_fresh = Vec::new();
+    let mut patches_fresh = Vec::new();
+    assert!(grid::register_pose(&raw1, grid, &mut sites_fresh, &mut patches_fresh));
+    assert_eq!(sites_reused, sites_fresh);
+    assert_eq!(patches_reused, patches_fresh);
+
+    // 3. forest::Map::build clears stale occupancy tree on reuse.
+    let mut sites0 = Vec::new();
+    let mut p0 = Vec::new();
+    assert!(grid::register_pose(&raw0, grid, &mut sites0, &mut p0));
+    let split0 = sites0
+        .iter()
+        .position(|s| lattice::kind(s, grid) == 4)
+        .unwrap_or(sites0.len());
+    let split1 = sites_fresh
+        .iter()
+        .position(|s| lattice::kind(s, grid) == 4)
+        .unwrap_or(sites_fresh.len());
+
+    let mut map_reused = forest::Map::new(grid, Vec::new());
+    assert!(map_reused.build(&sites0, split0));
+    assert!(map_reused.build(&sites_fresh, split1));
+    let mut map_fresh = forest::Map::new(grid, Vec::new());
+    assert!(map_fresh.build(&sites_fresh, split1));
+    assert_eq!(map_reused.tree, map_fresh.tree);
+
+    // 4. ShapeMap default & missing-key lookup must return None cleanly (no panic or infinite loop).
+    let empty_map = lattice::ShapeMap::default();
+    assert_eq!(empty_map.rank_of(0), None);
+    assert_eq!(empty_map.rank_of(0x1234_5678), None);
+    let mut book = lattice::ShapeBook::default();
+    assert!(book.build(&sites0, grid));
+    let present_k = lattice::kind(&sites0[0], grid) as usize;
+    let present_sh = lattice::shape(&sites0[0]);
+    assert!(book.rank[present_k].rank_of(present_sh).is_some());
+    assert_eq!(book.rank[present_k].rank_of(u32::MAX), None);
+
+    // 5. read_planes invalidates stale cached_tree on new keyframe and bounds lanes/rgb views on shrink.
+    let mut z = ZstdCodec::new().unwrap();
+    let mut layout_big = lattice::Layout::new(grid, sites0.len());
+    assert!(layout_big.prepare(&sites0));
+    let small_sites = &sites0[..sites0.len().min(32)];
+    let mut layout_small = lattice::Layout::new(grid, small_sites.len());
+    assert!(layout_small.prepare(small_sites));
+    let pkt_big = lattice::packet(&layout_big, &layout_big.raw, &[], &[], &mut z, 3).unwrap();
+    let pkt_small = lattice::packet(&layout_small, &layout_small.raw, &[], &[], &mut z, 3).unwrap();
+    let raw_big_len = z.frame_content_size(&pkt_big).unwrap() as usize;
+    let raw_small_len = z.frame_content_size(&pkt_small).unwrap() as usize;
+    let mut raw_big = vec![0u8; raw_big_len];
+    let mut raw_small = vec![0u8; raw_small_len];
+    z.decompress_exact(&pkt_big, &mut raw_big).unwrap();
+    z.decompress_exact(&pkt_small, &mut raw_small).unwrap();
+
+    let mut work = lattice::Workspace::default();
+    let mut cached_tree = Some(Box::new(map_fresh));
+    let res_big = lattice::read_planes(
+        &raw_big,
+        sites0.len(),
+        grid,
+        None,
+        true,
+        0,
+        &mut cached_tree,
+        &mut work,
+        false,
+        None,
+    )
+    .unwrap();
+    // Keyframe decode with keep_tree=false must invalidate any prior cached_tree.
+    assert!(cached_tree.is_none());
+    assert_eq!(res_big.rgb(&raw_big, &work).len(), 3 * sites0.len());
+    assert_eq!(res_big.lanes(&raw_big, &work).len(), 10 * sites0.len());
+
+    // Shrinking into the same Workspace must still return exact bounded slice lengths.
+    work.residual.resize(lattice::PLANES * sites0.len() + 512, 0xCC);
+    let res_small = lattice::read_planes(
+        &raw_small,
+        small_sites.len(),
+        grid,
+        None,
+        true,
+        0,
+        &mut cached_tree,
+        &mut work,
+        false,
+        None,
+    )
+    .unwrap();
+    assert_eq!(res_small.rgb(&raw_small, &work).len(), 3 * small_sites.len());
+    assert_eq!(
+        res_small.lanes(&raw_small, &work).len(),
+        10 * small_sites.len()
+    );
+}
+
+#[cfg(feature = "ruzstd")]
+#[test]
+fn ruzstd_and_zstd_parity_on_max_wsp2_size_frame() {
+    // Max legal WSP2 ordered raw payload is 1,048,576 * 32 + 8 = 33,554,440 B (> 32 MiB).
+    let raw_len = 33_554_440usize;
+    let mut src = vec![0u8; raw_len];
+    for (i, b) in src.iter_mut().step_by(4093).enumerate() {
+        *b = (i as u8).wrapping_mul(37);
+    }
+    let mut z = ZstdCodec::new().unwrap();
+    let compressed = z.compress(&src, 1).unwrap();
+
+    let mut out_z = vec![0u8; raw_len];
+    z.decompress_exact(&compressed, &mut out_z).unwrap();
+    assert_eq!(checksum(&out_z), checksum(&src));
+
+    let mut ru = RuzstdDecoder::new();
+    let mut out_r = vec![0u8; raw_len];
+    ru.decompress_exact(&compressed, &mut out_r).unwrap();
+    assert_eq!(checksum(&out_r), checksum(&src));
+}
+
+#[cfg(feature = "rayon")]
+#[test]
+fn gop_windowed_parallel_bit_exact_parity_across_multiple_windows() {
+    // 20 drawings with group=2 yields 10 GOPs (> MAX_WINDOW_GOPS=8), exercising multi-window
+    // streaming, cross-window tracking continuity, cuts, and early keyframe fallback.
+    let frames: Vec<Drawing> = (0..20u32)
+        .map(|f| {
+            let cut = f == 9;
+            // Pairwise-matching `frame_idx = f / 2` produces real compensated deltas inside each
+            // 2-frame GOP, while frame 5 jumps sharply + changes structure to trigger early keyframe switch.
+            let (dx, dy, seed) = if f == 5 {
+                (20, 20, 3)
+            } else {
+                ((f % 2) as i32 * 2, (f % 2) as i32, f / 2)
+            };
+            Drawing {
+                timing: Timing {
+                    frame: f * 2,
+                    hold: 2,
+                    lens: [24.0, 0.0, 0.0, 1.0],
+                },
+                records: make_registered_frame(128, 128, dx, dy, seed, false),
+                cut,
+            }
+        })
+        .collect();
+
+    let mut z = ZstdCodec::new().unwrap();
+
+    // Test both plan=false (speculative deltas + early keyframe switch) and plan=true (DP planner).
+    for plan in [false, true] {
+        let opts = Options {
+            stride: 16,
+            width: 128,
+            height: 128,
+            group: 2,
+            level: 3,
+            motion: true,
+            lattice: true,
+            plan,
+            ..Options::default()
+        };
+
+        let mut wsp3_1t = Vec::new();
+        encode_with(
+            &mut wsp3_1t,
+            &opts,
+            frames.len() as u32,
+            |i| Ok(frames[i as usize].clone()),
+            &mut z,
+        )
+        .unwrap();
+
+        let mut wsp3_par = Vec::new();
+        parallel::encode_parallel(&mut wsp3_par, &opts, frames.len() as u32, |i| {
+            Ok(frames[i as usize].clone())
+        })
+        .unwrap();
+        assert_eq!(wsp3_1t, wsp3_par, "WSP3 1T vs parallel mismatch (plan={plan})");
+
+        if !plan {
+            let track_opt = TrackOptions {
+                level: 3,
+                tight: false,
+                cuts: vec![frames[9].timing.frame],
+            };
+            let mut obs_1t = Vec::new();
+            let mut wsp4_1t = Vec::new();
+            track_with(
+                &mut wsp4_1t,
+                wsp3_1t.as_slice(),
+                ZstdCodec::new().unwrap(),
+                &mut z,
+                &track_opt,
+                Some(|tick: u32, pts: &[sub_windsplat_core::TrackPoint]| {
+                    obs_1t.push((tick, pts.len()));
+                }),
+            )
+            .unwrap();
+
+            let mut obs_par = Vec::new();
+            let mut wsp4_par = Vec::new();
+            parallel::track_parallel(
+                &mut wsp4_par,
+                wsp3_1t.as_slice(),
+                ZstdCodec::new().unwrap(),
+                &track_opt,
+                Some(|tick: u32, pts: &[sub_windsplat_core::TrackPoint]| {
+                    obs_par.push((tick, pts.len()));
+                }),
+            )
+            .unwrap();
+            assert_eq!(obs_1t, obs_par, "WSP4 observer mismatch");
+            assert_eq!(wsp4_1t, wsp4_par, "WSP4 1T vs parallel mismatch");
+
+            let tree_opt = TreeOptions {
+                level: 3,
+                tight: false,
+            };
+            let mut wsp5_1t = Vec::new();
+            tree_with(
+                &mut wsp5_1t,
+                wsp4_1t.as_slice(),
+                ZstdCodec::new().unwrap(),
+                &mut z,
+                &tree_opt,
+            )
+            .unwrap();
+            let mut wsp5_par = Vec::new();
+            parallel::tree_parallel(
+                &mut wsp5_par,
+                wsp4_1t.as_slice(),
+                ZstdCodec::new().unwrap(),
+                &tree_opt,
+            )
+            .unwrap();
+            assert_eq!(wsp5_1t, wsp5_par, "WSP5 1T vs parallel mismatch");
+
+            let mut wsp6_1t = Vec::new();
+            accelerate_with(
+                &mut wsp6_1t,
+                wsp5_1t.as_slice(),
+                ZstdCodec::new().unwrap(),
+                &mut z,
+                &tree_opt,
+            )
+            .unwrap();
+            let mut wsp6_par = Vec::new();
+            parallel::accelerate_parallel(
+                &mut wsp6_par,
+                wsp5_1t.as_slice(),
+                ZstdCodec::new().unwrap(),
+                &tree_opt,
+            )
+            .unwrap();
+            assert_eq!(wsp6_1t, wsp6_par, "WSP6 1T vs parallel mismatch");
+
+            // Verify final WSP6 decodes every single drawing bit-exact.
+            let mut dec = Decoder::from_slice_zstd(&wsp6_par).unwrap();
+            for (i, fr) in frames.iter().enumerate() {
+                assert_eq!(dec.decode(i).unwrap(), fr.records.as_slice());
+            }
+        }
+    }
 }

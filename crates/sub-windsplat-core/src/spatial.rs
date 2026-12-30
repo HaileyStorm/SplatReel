@@ -350,6 +350,18 @@ pub fn undo_spatial(
     previous: &Frame,
     pose: &mut Pose,
 ) -> Result<()> {
+    undo_spatial_with_scratch(data, n, g, previous, pose, None)
+}
+
+/// WSP2 Transform 1 decoder (`spatial`) reusing caller-provided scatter scratch.
+pub fn undo_spatial_with_scratch(
+    data: &[u8],
+    n: usize,
+    g: Grid,
+    previous: &Frame,
+    pose: &mut Pose,
+    scratch: Option<&mut Vec<u32>>,
+) -> Result<()> {
     let min_len = n
         .checked_mul(16)
         .and_then(|v| v.checked_add(4))
@@ -434,5 +446,5 @@ pub fn undo_spatial(
         last = p;
     }
 
-    scatter(pose, data, 4 + 16 * n, end, None)
+    scatter(pose, data, 4 + 16 * n, end, scratch)
 }

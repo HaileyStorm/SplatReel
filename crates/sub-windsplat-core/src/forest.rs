@@ -32,6 +32,27 @@ impl Count {
     }
 }
 
+/// Precomputed exact 64-bit reciprocals `ceil(2^64 / d)` for `d in 2..=4095`.
+///
+/// For `num = (hi - lo) * one < 2^44` and `d = total in [2, 4095]`:
+/// `((u128::from(num) * u128::from(RANGE_RECIP[d])) >> 64) == num / d`
+/// with zero rounding error (`num * (d - 1) < 2^56 << 2^64`).
+static RANGE_RECIP: [u64; 4096] = {
+    let mut lut = [0u64; 4096];
+    let mut d = 2usize;
+    while d < 4096 {
+        lut[d] = (1u128 << 64).div_ceil(d as u128) as u64;
+        d += 1;
+    }
+    lut
+};
+
+#[inline(always)]
+fn range_div(num: u64, total: u16) -> u32 {
+    let recip = RANGE_RECIP[total as usize];
+    ((u128::from(num) * u128::from(recip)) >> 64) as u32
+}
+
 /// Trait abstracting adaptive binary range coding (WSP5) and batched static binary rANS (WSP6).
 pub trait TreeCoder {
     const READ: bool;
@@ -75,9 +96,11 @@ impl TreeCoder for RangeEncoder {
 
     #[inline(always)]
     fn bit(&mut self, index: usize, v: bool) -> Result<bool> {
-        let m = &mut self.models[index];
-        let mid = self.lo
-            + ((u64::from(self.hi - self.lo) * u64::from(m.one)) / u64::from(m.total)) as u32;
+        let m = self
+            .models
+            .get_mut(index)
+            .ok_or(crate::Error::Invalid("Bad tree model"))?;
+        let mid = self.lo + range_div(u64::from(self.hi - self.lo) * u64::from(m.one), m.total);
         if v {
             self.hi = mid;
         } else {
@@ -130,9 +153,11 @@ impl TreeCoder for RangeDecoder<'_> {
 
     #[inline(always)]
     fn bit(&mut self, index: usize, _v: bool) -> Result<bool> {
-        let m = &mut self.models[index];
-        let mid = self.lo
-            + ((u64::from(self.hi - self.lo) * u64::from(m.one)) / u64::from(m.total)) as u32;
+        let m = self
+            .models
+            .get_mut(index)
+            .ok_or(crate::Error::Invalid("Bad tree model"))?;
+        let mid = self.lo + range_div(u64::from(self.hi - self.lo) * u64::from(m.one), m.total);
         let v = self.code <= mid;
         if v {
             self.hi = mid;
@@ -256,6 +281,10 @@ impl Map {
     }
 
     pub fn build(&mut self, f: &[Site], split: usize) -> bool {
+        self.tree.fill(0);
+        if split > f.len() {
+            return false;
+        }
         let mut end = 0u32;
         for i in 0..split {
             let s = &f[i];
@@ -294,6 +323,8 @@ pub struct Walker<'a> {
     pub input: Option<&'a [Site]>,
     pub raw: Option<&'a mut [u8]>,
     pub direct: Option<&'a mut [u32]>,
+    /// When `true` during decode, populates `self.map.ink` in-place while decoding `contour_layer`.
+    pub mark_ink: bool,
     pub n: usize,
     pub split: usize,
     pub i: usize,
@@ -322,6 +353,7 @@ impl<'a> Walker<'a> {
             input,
             raw,
             direct: None,
+            mark_ink: false,
             n,
             split,
             i: 0,
@@ -331,10 +363,54 @@ impl<'a> Walker<'a> {
         }
     }
 
+    /// Reset walk cursors and motion/metrics state to reuse the already-built `self.map`
+    /// with a new `past` reference map.
+    pub fn reset_walk(&mut self, past: Option<&'a Map>) {
+        self.past = past;
+        self.i = 0;
+        self.cursor = 0;
+        self.tally = Metrics::default();
+        self.vec = Vec2::default();
+    }
+
+    fn validate_encode(&self) -> Result<&'a [Site]> {
+        let input = self
+            .input
+            .ok_or(crate::Error::Invalid("Missing input sites"))?;
+        check(
+            self.split <= self.n && self.n <= input.len(),
+            "Invalid tree input",
+        )?;
+        Ok(input)
+    }
+
+    fn validate_decode(&self) -> Result<()> {
+        check(self.split <= self.n, "Invalid refinement offset")?;
+        let raw = self
+            .raw
+            .as_deref()
+            .ok_or(crate::Error::Invalid("Missing raw buffer"))?;
+        if let Some(ref direct) = self.direct {
+            check(
+                raw.len() >= self.n && direct.len() >= self.n,
+                "Short decode buffer",
+            )?;
+        } else {
+            check(
+                self.n.checked_mul(3).is_some_and(|need| raw.len() >= need),
+                "Short decode buffer",
+            )?;
+        }
+        Ok(())
+    }
+
     #[inline(always)]
     fn address(&mut self, val: u32, x: u32, y: u32, extent: u32) -> Result<()> {
         check(self.i < self.n, "Too many tree sites")?;
-        let raw = self.raw.as_deref_mut().expect("raw slice required for decode");
+        let raw = self
+            .raw
+            .as_deref_mut()
+            .ok_or(crate::Error::Invalid("Missing raw buffer"))?;
         raw[self.i] = val as u8;
         if let Some(ref mut direct) = self.direct {
             direct[self.i] = (x * 16 + extent * 8) | ((y * 16 + extent * 8) << 16);
@@ -482,7 +558,9 @@ impl<'a> Walker<'a> {
                 let val = start.wrapping_sub(self.cursor).wrapping_mul(4).wrapping_add(K);
                 self.address(val, x, y, 1u32 << K)?;
             } else {
-                let input = self.input.expect("input required for encode");
+                let input = self
+                    .input
+                    .ok_or(crate::Error::Invalid("Missing input sites"))?;
                 check(
                     input[self.i].id == 4 * (start + shift(K)) + K,
                     "Unexpected tree site",
@@ -494,7 +572,9 @@ impl<'a> Walker<'a> {
                 self.tally.duplicates += u64::from(duplicate);
             }
             let more = if !C::READ {
-                let input = self.input.expect("input required for encode");
+                let input = self
+                    .input
+                    .ok_or(crate::Error::Invalid("Missing input sites"))?;
                 self.i < self.split && input[self.i].id == input[self.i - 1].id
             } else {
                 false
@@ -533,9 +613,15 @@ impl<'a> Walker<'a> {
 
     fn contour_layer<C: TreeCoder>(&mut self, coder: &mut C) -> Result<bool> {
         let w = (self.g.width / 8) as usize;
-        let mut bits = vec![0u64; (self.g.grid / 64) as usize];
+        let mut prev_row = vec![0u64; w];
+        let mut cur_row = vec![0u64; w];
+        let mut monotone_y = true;
+
         if !C::READ {
-            let input = self.input.expect("input required for encode");
+            let input = self
+                .input
+                .ok_or(crate::Error::Invalid("Missing input sites"))?;
+            let mut prev_y = 0u32;
             for j in self.split..self.n {
                 let p = input[j].p;
                 let x = u32::from(p.x / 16);
@@ -543,23 +629,60 @@ impl<'a> Walker<'a> {
                 if j > self.split && input[j].id == input[j - 1].id {
                     return Ok(false);
                 }
+                if x >= self.g.width || y >= self.g.height {
+                    return Ok(false);
+                }
                 if self.map.tree[self.map.index(x, y, 3)] == 0 {
                     return Ok(false);
                 }
-                let tile = (y as usize >> 3) * w + (x as usize >> 3);
-                bits[tile] |= 1u64 << (8 * (y & 7) + (x & 7));
+                if j > self.split && y < prev_y {
+                    monotone_y = false;
+                }
+                prev_y = y;
             }
+        } else if self.mark_ink {
+            self.map.ink.clear();
+            self.map.ink.resize((self.g.grid / 8) as usize, 0);
         }
 
+        let mut ink_cursor = self.split;
         self.cursor = 0;
         let mut y = 0u32;
+        let row_width1 = self.g.width >> 1;
+        let row_width2 = self.g.width >> 2;
         while y < self.g.height {
-            let mut x = 0u32;
-            while x < self.g.width {
-                let tile = (y as usize / 8) * w + (x as usize / 8);
-                let root = self.map.tree[self.map.base[3] + tile];
+            cur_row.fill(0);
+            if !C::READ {
+                let input = self
+                    .input
+                    .ok_or(crate::Error::Invalid("Missing input sites"))?;
+                if monotone_y {
+                    while ink_cursor < self.n {
+                        let p = input[ink_cursor].p;
+                        let py = u32::from(p.y / 16);
+                        if py >= y + 8 {
+                            break;
+                        }
+                        let px = u32::from(p.x / 16);
+                        cur_row[(px >> 3) as usize] |= 1u64 << (8 * (py & 7) + (px & 7));
+                        ink_cursor += 1;
+                    }
+                } else {
+                    for site in &input[self.split..self.n] {
+                        let py = u32::from(site.p.y / 16);
+                        if py >= y && py < y + 8 {
+                            let px = u32::from(site.p.x / 16);
+                            cur_row[(px >> 3) as usize] |= 1u64 << (8 * (py & 7) + (px & 7));
+                        }
+                    }
+                }
+            }
+
+            let tile_row_base = (y as usize / 8) * w;
+            for tx in 0..w {
+                let x = (tx as u32) * 8;
+                let root = self.map.tree[self.map.base[3] + tile_row_base + tx];
                 if root == 0 {
-                    x += 8;
                     continue;
                 }
                 if self.past.is_some() {
@@ -571,17 +694,18 @@ impl<'a> Walker<'a> {
                         Vec2::default()
                     };
                 }
-                let top = if y != 0 { bits[tile - w] } else { 0 };
-                let left = if x != 0 { bits[tile - 1] } else { 0 };
+                let top = if y != 0 { prev_row[tx] } else { 0 };
+                let left = if tx != 0 { cur_row[tx - 1] } else { 0 };
                 let root_state = Map::state(root, 3);
                 let model = usize::from(top != 0) * 2 + usize::from(left != 0) + 4 * root_state;
-                let value = bits[tile];
+                let value = cur_row[tx];
                 if !coder.bit(784 + model, value != 0)? {
-                    x += 8;
                     continue;
                 }
+                let root_leaf = usize::from(root == LEAF);
                 let mut recovered = 0u64;
                 let mut up = (top >> 56) as u32;
+                let row_model_base = 800 + 4 * root_state;
                 for j in 0..8u32 {
                     let row = ((value >> (8 * j)) & 255) as u32;
                     let prev = match self.past {
@@ -590,19 +714,21 @@ impl<'a> Walker<'a> {
                     };
                     let mut l = ((left >> (8 * j + 7)) & 1) as usize;
                     let mut line = 0u32;
-                    if coder.bit(
-                        800 + if up != 0 { 2 } else { 0 } + l + 4 * root_state,
-                        row != 0,
-                    )? {
+                    if coder.bit(row_model_base + if up != 0 { 2 } else { 0 } + l, row != 0)? {
+                        let py = y + j;
+                        let row0 = self.map.base[0] + (py * self.g.width + x) as usize;
+                        let row1 = self.map.base[1] + ((py >> 1) * row_width1 + (x >> 1)) as usize;
+                        let row2 = self.map.base[2] + ((py >> 2) * row_width2 + (x >> 2)) as usize;
+                        let tree = &self.map.tree;
+                        let up_shifted = up << 1;
                         for col in 0..8u32 {
-                            let px = x + col;
-                            let py = y + j;
+                            let c = col as usize;
                             let k = 4usize
-                                - 4 * usize::from(self.map.tree[self.map.index(px, py, 0)] >> 7)
-                                - 3 * usize::from(self.map.tree[self.map.index(px, py, 1)] >> 7)
-                                - 2 * usize::from(self.map.tree[self.map.index(px, py, 2)] >> 7)
-                                - usize::from(root == LEAF);
-                            let neighborhood = (((up << 1) >> col) & 7) as usize;
+                                - 4 * usize::from(tree[row0 + c] >> 7)
+                                - 3 * usize::from(tree[row1 + (c >> 1)] >> 7)
+                                - 2 * usize::from(tree[row2 + (c >> 2)] >> 7)
+                                - root_leaf;
+                            let neighborhood = ((up_shifted >> col) & 7) as usize;
                             let index = 816
                                 + 32 * k
                                 + 4 * neighborhood
@@ -618,23 +744,25 @@ impl<'a> Walker<'a> {
                     up = line;
                 }
                 check(recovered != 0, "Empty ink tile")?;
-                bits[tile] = recovered;
-                x += 8;
+                cur_row[tx] = recovered;
+                if C::READ && self.mark_ink {
+                    for j in 0..8usize {
+                        self.map.ink[(y as usize + j) * w + tx] = (recovered >> (8 * j)) as u8;
+                    }
+                }
             }
 
             if C::READ {
                 for j in 0..8u32 {
-                    for col in 0..w {
-                        let mut row = ((bits[(y as usize / 8) * w + col] >> (j * 8)) & 255) as u32;
+                    let py = y + j;
+                    let shift_j = j * 8;
+                    for (col, &tile_bits) in cur_row.iter().enumerate() {
+                        let mut row = ((tile_bits >> shift_j) & 255) as u32;
                         while row != 0 {
                             let bit_idx = row.trailing_zeros();
-                            let pixel = (y + j) * self.g.width + (8 * col as u32) + bit_idx;
-                            self.address(
-                                pixel.wrapping_sub(self.cursor),
-                                8 * col as u32 + bit_idx,
-                                y + j,
-                                1,
-                            )?;
+                            let px = 8 * col as u32 + bit_idx;
+                            let pixel = py * self.g.width + px;
+                            self.address(pixel.wrapping_sub(self.cursor), px, py, 1)?;
                             self.cursor = pixel + 1;
                             self.i += 1;
                             row &= row - 1;
@@ -642,6 +770,7 @@ impl<'a> Walker<'a> {
                     }
                 }
             }
+            core::mem::swap(&mut prev_row, &mut cur_row);
             y += 8;
         }
         if C::READ {
@@ -651,12 +780,9 @@ impl<'a> Walker<'a> {
         Ok(true)
     }
 
-    /// Encode with WSP5 adaptive binary range coder.
-    pub fn encode_range(&mut self) -> Result<Vec<u8>> {
-        let input = self.input.expect("input required for encode");
-        if !self.map.build(input, self.split) {
-            return Ok(Vec::new());
-        }
+    /// Encode with WSP5 adaptive binary range coder assuming `self.map` is already built.
+    pub fn encode_range_prebuilt(&mut self) -> Result<Vec<u8>> {
+        self.validate_encode()?;
         let mut writer = RangeEncoder::new();
         self.base_layer(&mut writer)?;
         if !self.contour_layer(&mut writer)? {
@@ -665,12 +791,9 @@ impl<'a> Walker<'a> {
         Ok(writer.finish())
     }
 
-    /// Encode with WSP6 batched 8-state static binary rANS coder.
-    pub fn encode_batch(&mut self) -> Result<Vec<u8>> {
-        let input = self.input.expect("input required for encode");
-        if !self.map.build(input, self.split) {
-            return Ok(Vec::new());
-        }
+    /// Encode with WSP6 batched 8-state static binary rANS coder assuming `self.map` is already built.
+    pub fn encode_batch_prebuilt(&mut self) -> Result<Vec<u8>> {
+        self.validate_encode()?;
         let mut writer = BatchEncoder::new();
         self.base_layer(&mut writer)?;
         if !self.contour_layer(&mut writer)? {
@@ -679,8 +802,27 @@ impl<'a> Walker<'a> {
         Ok(writer.finish())
     }
 
+    /// Encode with WSP5 adaptive binary range coder.
+    pub fn encode_range(&mut self) -> Result<Vec<u8>> {
+        let input = self.validate_encode()?;
+        if !self.map.build(input, self.split) {
+            return Ok(Vec::new());
+        }
+        self.encode_range_prebuilt()
+    }
+
+    /// Encode with WSP6 batched 8-state static binary rANS coder.
+    pub fn encode_batch(&mut self) -> Result<Vec<u8>> {
+        let input = self.validate_encode()?;
+        if !self.map.build(input, self.split) {
+            return Ok(Vec::new());
+        }
+        self.encode_batch_prebuilt()
+    }
+
     /// Decode with WSP5 adaptive binary range coder.
     pub fn decode_range(&mut self, src: &[u8]) -> Result<()> {
+        self.validate_decode()?;
         let mut reader = RangeDecoder::new(src)?;
         self.base_layer(&mut reader)?;
         self.contour_layer(&mut reader)?;
@@ -689,6 +831,7 @@ impl<'a> Walker<'a> {
 
     /// Decode with WSP6 batched 8-state static binary rANS coder.
     pub fn decode_batch(&mut self, src: &[u8]) -> Result<()> {
+        self.validate_decode()?;
         let mut reader = BatchDecoder::new(src)?;
         self.base_layer(&mut reader)?;
         self.contour_layer(&mut reader)?;

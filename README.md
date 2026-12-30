@@ -23,31 +23,31 @@ We tested SubWindSplat against upstream C++17 WindSplat `v0.6.0` on all three up
 
 ## Benchmarks (Rust vs C++17)
 
-Measurements ran on an AMD Ryzen 9 7950X3D (Linux `x86_64`). SubWindSplat used Rust Release (`lto = "thin"`, `codegen-units = 1`). Upstream C++17 `v0.6.0` used GCC 14.2.0 (`-DCMAKE_BUILD_TYPE=Release`) with `libzstd` 1.5.7.
+Measurements ran on an AMD Ryzen 9 7950X3D (Linux `x86_64`, median of 3 runs). SubWindSplat used Rust Release (`lto = "thin"`, `codegen-units = 1`, bundled `zstd-sys` 1.6.0). Upstream C++17 `v0.6.0` used GCC 14.2.0 (`-DCMAKE_BUILD_TYPE=Release`) with system `libzstd` 1.5.7. The CLI `--decoder ruzstd` path exercises the pure-Rust `#![no_std]` core decoder.
 
 ### Decode Performance
 
 | Stream | Implementation | `verify` (time / RSS) | Seq med / p95 / max | Seq pass (RT / vs C++) | Shuffled med |
 |---|---|---:|---:|---:|---:|
-| **`showa.wsp`**<br>WSP6, 48 drw<br>39.04 MB -> 7.81 MB (5.00×) | C++17 (`libzstd`) | `0.33s / 17.6 MB` | `6.87 / 8.88 / 11.01 ms` | `334.4 ms` (`17.94× RT`) | `12.41 ms` |
-| | **SubWindSplat (`zstd`)** | **`0.23s / 16.0 MB`** | **`4.82 / 6.66 / 8.06 ms`** | **`240.7 ms` (`24.93× RT`, `1.39×` faster)** | **`8.65 ms`** |
-| | **SubWindSplat (`ruzstd`, `#![no_std]`)** | **`0.24s / 16.5 MB`** | **`5.04 / 6.58 / 7.22 ms`** | **`243.4 ms` (`24.65× RT`, `1.37×` faster)** | **`9.13 ms`** |
-| **`koi.wsp`**<br>WSP2, 96 drw<br>77.56 MB -> 9.70 MB (7.99×) | C++17 (`libzstd`) | `0.21s / 5.7 MB` | `2.23 / 2.68 / 3.08 ms` | `219.4 ms` (`18.23× RT`) | `4.35 ms` |
-| | **SubWindSplat (`zstd`)** | **`0.07s / 4.6 MB`** | **`0.61 / 0.84 / 0.99 ms`** | **`61.2 ms` (`65.40× RT`, `3.58×` faster)** | **`1.30 ms`** |
-| | **SubWindSplat (`ruzstd`, `#![no_std]`)** | **`0.15s / 6.2 MB`** | **`1.49 / 2.44 / 2.62 ms`** | **`156.0 ms` (`25.64× RT`, `1.41×` faster)** | **`3.34 ms`** |
-| **`registered.wsp`**<br>WSP6, 48 drw<br>30.22 MB -> 6.12 MB (4.94×) | C++17 (`libzstd`) | `0.27s / 11.6 MB` | `5.37 / 6.72 / 7.27 ms` | `264.1 ms` (`15.15× RT`) | `9.60 ms` |
-| | **SubWindSplat (`zstd`)** | **`0.17s / 11.0 MB`** | **`3.41 / 4.73 / 5.76 ms`** | **`169.3 ms` (`23.62× RT`, `1.56×` faster)** | **`6.25 ms`** |
-| | **SubWindSplat (`ruzstd`, `#![no_std]`)** | **`0.19s / 11.8 MB`** | **`3.67 / 4.37 / 5.33 ms`** | **`178.0 ms` (`22.48× RT`, `1.48×` faster)** | **`7.02 ms`** |
+| **`showa.wsp`**<br>WSP6, 48 drw<br>39.04 MB -> 7.81 MB (5.00×) | C++17 (`libzstd`) | `0.31s / 16.8 MB` | `6.30 / 7.16 / 8.21 ms` | `298.2 ms` (`20.12× RT`) | `11.40 ms` |
+| | **SubWindSplat (`zstd`)** | **`0.17s / 14.5 MB`** | **`3.41 / 3.88 / 4.81 ms`** | **`162.6 ms` (`36.90× RT`, `1.83×` faster)** | **`6.26 ms`** |
+| | **SubWindSplat (`ruzstd`, `#![no_std]`)** | **`0.19s / 15.5 MB`** | **`3.95 / 4.60 / 7.02 ms`** | **`190.1 ms` (`31.57× RT`, `1.57×` faster)** | **`7.25 ms`** |
+| **`koi.wsp`**<br>WSP2, 96 drw<br>77.56 MB -> 9.70 MB (7.99×) | C++17 (`libzstd`) | `0.21s / 5.5 MB` | `2.20 / 2.26 / 2.88 ms` | `210.8 ms` (`18.98× RT`) | `4.26 ms` |
+| | **SubWindSplat (`zstd`)** | **`0.035s / 5.0 MB`** | **`0.33 / 0.51 / 0.80 ms`** | **`33.9 ms` (`118.00× RT`, `6.22×` faster)** | **`0.85 ms`** |
+| | **SubWindSplat (`ruzstd`, `#![no_std]`)** | **`0.11s / 6.3 MB`** | **`1.11 / 1.39 / 2.76 ms`** | **`109.5 ms` (`36.52× RT`, `1.92×` faster)** | **`2.46 ms`** |
+| **`registered.wsp`**<br>WSP6, 48 drw<br>30.22 MB -> 6.12 MB (4.94×) | C++17 (`libzstd`) | `0.22s / 11.8 MB` | `4.59 / 4.97 / 5.85 ms` | `221.7 ms` (`18.04× RT`) | `8.93 ms` |
+| | **SubWindSplat (`zstd`)** | **`0.13s / 9.8 MB`** | **`2.65 / 2.83 / 4.10 ms`** | **`127.3 ms` (`31.43× RT`, `1.74×` faster)** | **`5.10 ms`** |
+| | **SubWindSplat (`ruzstd`, `#![no_std]`)** | **`0.15s / 10.5 MB`** | **`2.97 / 3.17 / 4.14 ms`** | **`142.1 ms` (`28.15× RT`, `1.56×` faster)** | **`5.69 ms`** |
 
 ### 4-Stage `showa` Encode (`--level 9`)
 
-Every run below emits the exact same `7,809,602`-byte `showa.wsp` stream (`e5ffecdf...b41f8d`).
+Every run below emits the exact same `7,809,602`-byte `showa.wsp` stream (`e5ffecdf...b41f8d`). Parallel encoding (`parallel::*`, enabled via the `rayon` feature) streams in bounded GOP windows to keep memory proportional to one GOP window rather than full clip length.
 
-| Implementation | `pack` | `track` | `tree` | `accelerate` | Total | Speedup vs C++17 `1T` |
-|---|---:|---:|---:|---:|---:|---:|
-| C++17 `1T` | `1.11 s` | `2.52 s` | `0.63 s` | `0.75 s` | `5.01 s` | `1.00×` |
-| **SubWindSplat `1T`** | **`1.04 s`** | **`2.50 s`** | **`0.57 s`** | **`0.71 s`** | **`4.82 s`** | **`1.04×`** |
-| **SubWindSplat `rayon --parallel`** | **`0.33 s`** | **`0.91 s`** | **`0.22 s`** | **`0.31 s`** | **`1.77 s`** | **`2.83×`** |
+| Implementation | `pack` | `track` | `tree` | `accelerate` | Total | Peak RSS | Speedup vs C++17 `1T` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| C++17 `1T` | `1.12 s` | `2.51 s` | `0.64 s` | `0.76 s` | `5.05 s` | `33.9 MB` | `1.00×` |
+| **SubWindSplat `1T`** | **`0.96 s`** | **`2.06 s`** | **`0.42 s`** | **`0.43 s`** | **`3.86 s`** | **`35.4 MB`** | **`1.31×`** |
+| **SubWindSplat `rayon --parallel`** | **`0.32 s`** | **`0.59 s`** | **`0.20 s`** | **`0.25 s`** | **`1.37 s`** | **`516.9 MB`** | **`3.68×`** |
 
 ## `#![no_std]` + `alloc` and Feature Matrix
 
@@ -60,7 +60,7 @@ Every run below emits the exact same `7,809,602`-byte `showa.wsp` stream (`e5ffe
 | `std` | yes | Adds `std::fs::File` / `Write + Seek` adapters and `crc32fast/std` |
 | `zstd` | yes | Native `libzstd` backend (`ZstdCodec`) via `zstd-safe` for encode and decode |
 | `ruzstd` | no | Pure-Rust `#![no_std]` Zstandard decoder (`RuzstdDecoder`, zero C code) |
-| `rayon` | no | Deterministic data-parallel encoding (`parallel::*`), bit-exact with `1T` |
+| `rayon` | no | Deterministic GOP-windowed data-parallel encoding (`parallel::*`, requires `zstd` + `rayon`), bit-exact with `1T` |
 
 ### Target and Build Matrix
 

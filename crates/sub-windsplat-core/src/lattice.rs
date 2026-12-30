@@ -1,5 +1,4 @@
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -74,11 +73,100 @@ pub const fn nudge(a: u8, b: u8) -> u8 {
     (a as i32 + d / 3) as u8
 }
 
+const SPREAD: [u8; 8] = [0, 1, 4, 5, 16, 17, 20, 21];
+
+/// Compact 512-slot flat open-addressing map for up to 256 unique shapes per scale.
+#[derive(Clone, Debug, Default)]
+pub struct ShapeMap {
+    slots: Vec<(u32, u32)>,
+    len: usize,
+}
+
+impl ShapeMap {
+    #[inline(always)]
+    const fn hash(key: u32) -> usize {
+        (key.wrapping_mul(0x9E37_79B1) >> 23) as usize
+    }
+
+    fn clear(&mut self) {
+        if self.slots.len() != 512 {
+            self.slots.resize(512, (0, 0));
+        } else {
+            self.slots.fill((0, 0));
+        }
+        self.len = 0;
+    }
+
+    #[inline(always)]
+    fn insert_or_inc(&mut self, key: u32, table: &mut Vec<u32>) -> bool {
+        let mut pos = Self::hash(key);
+        loop {
+            let entry = &mut self.slots[pos];
+            if entry.1 == 0 {
+                if self.len >= 256 {
+                    return false;
+                }
+                *entry = (key, 1);
+                self.len += 1;
+                table.push(key);
+                return true;
+            }
+            if entry.0 == key {
+                entry.1 += 1;
+                return true;
+            }
+            pos = (pos + 1) & 511;
+        }
+    }
+
+    #[inline(always)]
+    fn get_val(&self, key: u32) -> Option<u32> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mut pos = Self::hash(key);
+        loop {
+            let entry = self.slots[pos];
+            if entry.1 == 0 {
+                return None;
+            }
+            if entry.0 == key {
+                return Some(entry.1);
+            }
+            pos = (pos + 1) & 511;
+        }
+    }
+
+    #[inline(always)]
+    fn set_val(&mut self, key: u32, val: u32) {
+        if self.slots.is_empty() {
+            return;
+        }
+        let mut pos = Self::hash(key);
+        loop {
+            let entry = &mut self.slots[pos];
+            if entry.1 == 0 {
+                return;
+            }
+            if entry.0 == key {
+                entry.1 = val;
+                return;
+            }
+            pos = (pos + 1) & 511;
+        }
+    }
+
+    #[inline(always)]
+    pub fn rank_of(&self, key: u32) -> Option<u32> {
+        self.get_val(key).map(|v| v - 1)
+    }
+}
+
 /// Per-drawing, per-scale shape dictionary (max 256 unique shapes per scale).
 #[derive(Clone, Debug, Default)]
 pub struct ShapeBook {
     pub table: [Vec<u32>; 5],
-    pub rank: [BTreeMap<u32, u32>; 5],
+    pub rank: [ShapeMap; 5],
 }
 
 impl ShapeBook {
@@ -88,26 +176,22 @@ impl ShapeBook {
             self.rank[k].clear();
         }
         for s in f {
-            let h = &mut self.rank[kind(s, grid) as usize];
-            *h.entry(shape(s)).or_insert(0) += 1;
-            if h.len() > 256 {
+            let k = kind(s, grid) as usize;
+            if !self.rank[k].insert_or_inc(shape(s), &mut self.table[k]) {
                 return false;
             }
         }
         for k in 0..5 {
             let m = &mut self.rank[k];
             let a = &mut self.table[k];
-            a.reserve(m.len());
-            for &sh in m.keys() {
-                a.push(sh);
-            }
-            a.sort_by(|l, r| {
-                let fl = m[l];
-                let fr = m[r];
-                fr.cmp(&fl).then_with(|| l.cmp(r))
+            a.sort_unstable_by(|&l, &r| {
+                m.get_val(r)
+                    .unwrap_or(0)
+                    .cmp(&m.get_val(l).unwrap_or(0))
+                    .then_with(|| l.cmp(&r))
             });
             for (i, &sh) in a.iter().enumerate() {
-                m.insert(sh, i as u32);
+                m.set_val(sh, i as u32 + 1);
             }
         }
         true
@@ -371,7 +455,9 @@ impl Layout {
             self.raw[i] = code as u8;
             self.raw[n + i] = (code >> 8) as u8;
             self.raw[2 * n + i] = (code >> 16) as u8;
-            self.raw[3 * n + i] = self.book.rank[k as usize][&shape(s)] as u8;
+            self.raw[3 * n + i] = self.book.rank[k as usize]
+                .rank_of(shape(s))
+                .expect("shape present in book") as u8;
             self.raw[4 * n + i] = p.a;
 
             let pred = spatial_tap::<-1>(f, &last, &mut lookup, i);
@@ -464,6 +550,8 @@ struct VoteBucket {
 pub struct Votes {
     bins: Vec<VoteBucket>,
     counts: Vec<u32>,
+    used: Vec<u16>,
+    active: Vec<u32>,
 }
 
 impl Votes {
@@ -475,19 +563,48 @@ impl Votes {
             | (((p.angle as usize) >> 5) << 13)
     }
 
-    pub fn new(anchor: &[Site]) -> Self {
-        let mut bins = vec![VoteBucket::default(); 65536];
+    pub fn empty() -> Self {
+        Self {
+            bins: vec![VoteBucket::default(); 65536],
+            counts: vec![0u32; 65536],
+            used: Vec::new(),
+            active: Vec::new(),
+        }
+    }
+
+    pub fn reset(&mut self, anchor: &[Site]) {
+        if self.bins.len() != 65536 {
+            self.bins.resize(65536, VoteBucket::default());
+        } else if self.used.len() <= 16384 {
+            for &sig in &self.used {
+                self.bins[sig as usize].size = 0;
+            }
+        } else {
+            for b in &mut self.bins {
+                b.size = 0;
+            }
+        }
+        self.used.clear();
+        if self.counts.len() != 65536 {
+            self.counts.resize(65536, 0);
+        }
         for (i, s) in anchor.iter().enumerate() {
-            let b = &mut bins[Self::signature(&s.p)];
+            let sig = Self::signature(&s.p);
+            let b = &mut self.bins[sig];
+            if b.size == 0 {
+                self.used.push(sig as u16);
+            }
             if b.size < 6 {
                 b.id[b.size as usize] = i as u32;
             }
             b.size += 1;
         }
-        Self {
-            bins,
-            counts: vec![0u32; 65536],
-        }
+    }
+
+    pub fn new(anchor: &[Site]) -> Self {
+        let mut v = Self::empty();
+        v.reset(anchor);
+        v
     }
 
     pub fn propose<F: FnMut(i32, i32)>(
@@ -497,7 +614,7 @@ impl Votes {
         ids: &[usize],
         mut test: F,
     ) {
-        let mut active = Vec::new();
+        self.active.clear();
         for &i in ids {
             let p = &current[i].p;
             let a = &self.bins[Self::signature(p)];
@@ -514,37 +631,84 @@ impl Votes {
                 let code = ((128 + dx) + (128 + dy) * 256) as u32;
                 let c = &mut self.counts[code as usize];
                 if *c == 0 {
-                    active.push(code);
+                    self.active.push(code);
                 }
                 *c += 1;
             }
         }
-        let n = active.len().min(6);
+        let n = self.active.len().min(6);
         if n > 0 {
             let counts = &self.counts;
-            active.sort_unstable_by(|&a, &b| {
+            self.active.sort_unstable_by(|&a, &b| {
                 counts[b as usize]
                     .cmp(&counts[a as usize])
                     .then_with(|| a.cmp(&b))
             });
-            for &c in &active[..n] {
+            for &c in &self.active[..n] {
                 test((c % 256) as i32 - 128, (c / 256) as i32 - 128);
             }
         }
-        for c in active {
+        for &c in &self.active {
+            self.counts[c as usize] = 0;
+        }
+    }
+
+    pub(crate) fn propose_u32<F: FnMut(i32, i32)>(
+        &mut self,
+        anchor: &[Site],
+        current: &[Site],
+        ids: &[u32],
+        mut test: F,
+    ) {
+        self.active.clear();
+        for &i_u32 in ids {
+            let p = &current[i_u32 as usize].p;
+            let a = &self.bins[Self::signature(p)];
+            if a.size > 6 {
+                continue;
+            }
+            for j in 0..a.size as usize {
+                let q = &anchor[a.id[j] as usize].p;
+                let dx = i32::from(q.x / 16) - i32::from(p.x / 16);
+                let dy = i32::from(q.y / 16) - i32::from(p.y / 16);
+                if dx.abs() > 127 || dy.abs() > 127 || (dx == 0 && dy == 0) {
+                    continue;
+                }
+                let code = ((128 + dx) + (128 + dy) * 256) as u32;
+                let c = &mut self.counts[code as usize];
+                if *c == 0 {
+                    self.active.push(code);
+                }
+                *c += 1;
+            }
+        }
+        let n = self.active.len().min(6);
+        if n > 0 {
+            let counts = &self.counts;
+            self.active.sort_unstable_by(|&a, &b| {
+                counts[b as usize]
+                    .cmp(&counts[a as usize])
+                    .then_with(|| a.cmp(&b))
+            });
+            for &c in &self.active[..n] {
+                test((c % 256) as i32 - 128, (c / 256) as i32 - 128);
+            }
+        }
+        for &c in &self.active {
             self.counts[c as usize] = 0;
         }
     }
 }
 
-/// Block motion search and quarter-bit residual gain scorer.
+/// Block motion search and quarter-bit residual gain scorer using flat CSR tile bins.
 pub struct Search<'a> {
     pub f: &'a [Site],
     pub ref_frame: &'a [Site],
     pub ref_lookup: &'a Lookup,
     pub l: &'a Layout,
     pub field: Field,
-    pub bins: Vec<Vec<usize>>,
+    pub offsets: Vec<u32>,
+    pub indices: Vec<u32>,
 }
 
 impl<'a> Search<'a> {
@@ -556,9 +720,20 @@ impl<'a> Search<'a> {
         span: u32,
     ) -> Self {
         let field = Field::new(layout.grid, span);
-        let mut bins = vec![Vec::new(); field.count];
+        let mut offsets = vec![0u32; field.count + 1];
+        for s in current {
+            offsets[field.tile(&s.p) + 1] += 1;
+        }
+        for t in 0..field.count {
+            offsets[t + 1] += offsets[t];
+        }
+        let mut indices = vec![0u32; current.len()];
+        let mut write = offsets[..field.count].to_vec();
         for (i, s) in current.iter().enumerate() {
-            bins[field.tile(&s.p)].push(i);
+            let t = field.tile(&s.p);
+            let pos = write[t] as usize;
+            indices[pos] = i as u32;
+            write[t] += 1;
         }
         Self {
             f: current,
@@ -566,8 +741,14 @@ impl<'a> Search<'a> {
             ref_lookup: past_lookup,
             l: layout,
             field,
-            bins,
+            offsets,
+            indices,
         }
+    }
+
+    #[inline(always)]
+    pub fn tile_points(&self, t: usize) -> &[u32] {
+        &self.indices[self.offsets[t] as usize..self.offsets[t + 1] as usize]
     }
 
     #[inline(always)]
@@ -578,7 +759,7 @@ impl<'a> Search<'a> {
     pub fn motion(&self, t: usize, votes: &mut Votes) -> Vec2 {
         let mut best = u32::MAX;
         let mut v = Vec2::default();
-        let points = &self.bins[t];
+        let points = self.tile_points(t);
         let step_p = points.len().div_ceil(32);
 
         let test = |dx: i32, dy: i32, best: &mut u32, v: &mut Vec2| {
@@ -588,7 +769,7 @@ impl<'a> Search<'a> {
             let mut score = ((dx.abs() + dy.abs()) / 4) as u32;
             let mut j = 0usize;
             while j < points.len() {
-                let s = &self.f[points[j]];
+                let s = &self.f[points[j] as usize];
                 let p = &s.p;
                 match match_site(self.ref_lookup, self.ref_frame, s, Vec2 { x: dx, y: dy }) {
                     None => score += 120,
@@ -634,7 +815,7 @@ impl<'a> Search<'a> {
         if best == 0 {
             return v;
         }
-        votes.propose(self.ref_frame, self.f, points, |dx, dy| {
+        votes.propose_u32(self.ref_frame, self.f, points, |dx, dy| {
             test(dx, dy, &mut best, &mut v)
         });
         let mut step = 64i32;
@@ -661,8 +842,10 @@ impl<'a> Search<'a> {
         let mut blend = 0i32;
         let mut angle = 0i32;
         let mut normals = 0i32;
+        let points = self.tile_points(t);
 
-        for &i in &self.bins[t] {
+        for &i_u32 in points {
+            let i = i_u32 as usize;
             let s = &self.f[i];
             let p = &s.p;
             let pred = &self.l.guesses[i];
@@ -695,7 +878,7 @@ impl<'a> Search<'a> {
 
         let mut gain = 0i32;
         let mut flags = 0u32;
-        let n = self.bins[t].len() as i32;
+        let n = points.len() as i32;
         let best_color = direct.max(blend);
         if best_color > 40 + n * 2 {
             gain += best_color - n * 2;
@@ -713,21 +896,32 @@ impl<'a> Search<'a> {
     }
 
     pub fn solve(&mut self, search: bool) {
-        let mut votes = if search {
+        self.solve_with_votes(search, None);
+    }
+
+    pub(crate) fn solve_with_votes(&mut self, search: bool, reusable_votes: Option<&mut Votes>) {
+        let mut local_votes = if search && reusable_votes.is_none() {
             Some(Votes::new(self.ref_frame))
         } else {
             None
         };
+        let mut votes = match reusable_votes {
+            Some(v) if search => {
+                v.reset(self.ref_frame);
+                Some(v)
+            }
+            _ => local_votes.as_mut(),
+        };
         let cols = self.field.cols as usize;
-        for t in 0..self.bins.len() {
-            if self.bins[t].len() < 8 {
+        for t in 0..self.field.count {
+            if self.tile_points(t).len() < 8 {
                 self.field.put_vector(t, Vec2::default(), 0);
                 continue;
             }
             let mut v = Vec2::default();
             let mut best = self.gains(t, v);
             if search {
-                let center = self.motion(t, votes.as_mut().unwrap());
+                let center = self.motion(t, votes.as_deref_mut().unwrap());
                 let try_offset = |offset: Vec2, best: &mut (i32, u32), v: &mut Vec2| {
                     if offset.x.abs() > 127 || offset.y.abs() > 127 || (offset.x == 0 && offset.y == 0)
                     {
@@ -856,6 +1050,33 @@ pub fn packet<E: FrameEncoder>(
     z.compress(&buf, level)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn delta_with_lookup<E: FrameEncoder>(
+    o: &Options,
+    l: &Layout,
+    f: &[Site],
+    previous: &[Site],
+    lookup: &Lookup,
+    patches: &[u8],
+    z: &mut E,
+    votes: Option<&mut Votes>,
+) -> Result<Vec<u8>> {
+    let mut search = Search::new(f, previous, lookup, l, SIDE);
+    let mut trial = |move_search: bool, votes: Option<&mut Votes>| -> Result<Vec<u8>> {
+        search.solve_with_votes(move_search, votes);
+        let data = residuals(f, l, previous, lookup, &search.field);
+        packet(l, &data, &search.field.data, patches, z, o.level)
+    };
+    let mut best = trial(o.motion, votes)?;
+    if o.plan && o.motion {
+        let stationary = trial(false, None)?;
+        if stationary.len() < best.len() {
+            best = stationary;
+        }
+    }
+    Ok(best)
+}
+
 pub fn delta<E: FrameEncoder>(
     o: &Options,
     l: &Layout,
@@ -868,20 +1089,7 @@ pub fn delta<E: FrameEncoder>(
     for i in 0..previous.len() {
         lookup.add(previous, i);
     }
-    let mut search = Search::new(f, previous, &lookup, l, SIDE);
-    let mut trial = |move_search: bool| -> Result<Vec<u8>> {
-        search.solve(move_search);
-        let data = residuals(f, l, previous, &lookup, &search.field);
-        packet(l, &data, &search.field.data, patches, z, o.level)
-    };
-    let mut best = trial(o.motion)?;
-    if o.plan && o.motion {
-        let stationary = trial(false)?;
-        if stationary.len() < best.len() {
-            best = stationary;
-        }
-    }
-    Ok(best)
+    delta_with_lookup(o, l, f, previous, &lookup, patches, z, None)
 }
 
 /// DP keyframe group planner (16-frame / 48 MiB bounded window).
@@ -891,10 +1099,12 @@ pub struct Planner {
     first: u32,
     best: usize,
     bytes: usize,
+    votes: Option<Votes>,
 }
 
 struct PlanGroup {
     anchor: Frame,
+    lookup: Option<Lookup>,
     packets: Vec<Vec<u8>>,
     cost: u64,
     parent: usize,
@@ -919,6 +1129,7 @@ impl Planner {
         let here = self.groups.len();
         let mut current = PlanGroup {
             anchor: Frame::new(),
+            lookup: None,
             packets: Vec::new(),
             cost: 0,
             parent: 0,
@@ -936,12 +1147,26 @@ impl Planner {
         let mut price = current.cost;
 
         if here >= o.group as usize {
-            self.groups[here - o.group as usize].anchor = Frame::new();
+            let retired = &mut self.groups[here - o.group as usize];
+            retired.anchor = Frame::new();
+            retired.lookup = None;
+        }
+        if o.motion && here > 0 && self.votes.is_none() {
+            self.votes = Some(Votes::empty());
         }
         let max_back = (o.group as usize).min(here + 1);
         for back in 1..max_back {
             let g = &mut self.groups[here - back];
-            let d = delta(o, l, &f, &g.anchor, patches, z)?;
+            let d = delta_with_lookup(
+                o,
+                l,
+                &f,
+                &g.anchor,
+                g.lookup.as_ref().unwrap(),
+                patches,
+                z,
+                self.votes.as_mut(),
+            )?;
             self.bytes += d.len();
             g.cost += d.len() as u64;
             g.packets.push(d);
@@ -950,7 +1175,104 @@ impl Planner {
                 price = g.cost;
             }
         }
+        let mut lookup = Lookup::new(l.grid, &f);
+        for i in 0..f.len() {
+            lookup.add(&f, i);
+        }
         current.anchor = f;
+        current.lookup = Some(lookup);
+        self.groups.push(current);
+        Ok(())
+    }
+
+    #[cfg(all(feature = "rayon", feature = "zstd"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn append_parallel(
+        &mut self,
+        o: &Options,
+        index: u32,
+        key: Vec<u8>,
+        f: Frame,
+        l: &Layout,
+        patches: &[u8],
+    ) -> Result<()> {
+        use crate::codec::ZstdCodec;
+        use rayon::prelude::*;
+
+        let here = self.groups.len();
+        let mut current = PlanGroup {
+            anchor: Frame::new(),
+            lookup: None,
+            packets: Vec::new(),
+            cost: 0,
+            parent: 0,
+        };
+        if here == 0 {
+            self.first = index;
+        } else {
+            current.parent = self.best;
+            current.cost = self.groups[self.best].cost;
+        }
+        self.bytes += key.len();
+        current.cost += key.len() as u64;
+        current.packets.push(key);
+        self.best = here;
+        let mut price = current.cost;
+
+        if here >= o.group as usize {
+            let retired = &mut self.groups[here - o.group as usize];
+            retired.anchor = Frame::new();
+            retired.lookup = None;
+        }
+        let max_back = (o.group as usize).min(here + 1);
+        if max_back > 1 {
+            let groups = &self.groups;
+            let deltas: Vec<Vec<u8>> = (1..max_back)
+                .into_par_iter()
+                .map_init(
+                    || {
+                        let z = ZstdCodec::new();
+                        let v = if o.motion { Some(Votes::empty()) } else { None };
+                        (z, v)
+                    },
+                    |(z_res, votes_opt), back| -> Result<Vec<u8>> {
+                        let z = match z_res {
+                            Ok(z) => z,
+                            Err(e) => return Err(e.clone()),
+                        };
+                        let g = &groups[here - back];
+                        delta_with_lookup(
+                            o,
+                            l,
+                            &f,
+                            &g.anchor,
+                            g.lookup.as_ref().unwrap(),
+                            patches,
+                            z,
+                            votes_opt.as_mut(),
+                        )
+                    },
+                )
+                .collect::<Result<Vec<_>>>()?;
+
+            for (offset, d) in deltas.into_iter().enumerate() {
+                let back = offset + 1;
+                let g = &mut self.groups[here - back];
+                self.bytes += d.len();
+                g.cost += d.len() as u64;
+                g.packets.push(d);
+                if g.cost < price {
+                    self.best = here - back;
+                    price = g.cost;
+                }
+            }
+        }
+        let mut lookup = Lookup::new(l.grid, &f);
+        for i in 0..f.len() {
+            lookup.add(&f, i);
+        }
+        current.anchor = f;
+        current.lookup = Some(lookup);
         self.groups.push(current);
         Ok(())
     }
@@ -992,6 +1314,9 @@ pub struct Workspace {
     pub models: Vec<u32>,
     pub depth: Vec<u32>,
     pub working: Option<Box<Lookup>>,
+    pub centers: Vec<u32>,
+    pub row_ref: Vec<u32>,
+    pub row_y: Vec<u32>,
 }
 
 /// Decoded plane views returned by [`read_planes`].
@@ -1001,8 +1326,10 @@ pub struct Residuals {
     pub has_direct: bool,
     pub lanes_in_work: bool,
     pub lanes_offset: usize,
+    pub lanes_len: usize,
     pub rgb_in_work: bool,
     pub rgb_offset: usize,
+    pub rgb_len: usize,
     pub split: usize,
     pub end: usize,
 }
@@ -1011,18 +1338,18 @@ impl Residuals {
     #[inline(always)]
     pub fn lanes<'a>(&self, data: &'a [u8], work: &'a Workspace) -> &'a [u8] {
         if self.lanes_in_work {
-            &work.residual[self.lanes_offset..]
+            &work.residual[self.lanes_offset..self.lanes_offset + self.lanes_len]
         } else {
-            &data[self.lanes_offset..]
+            &data[self.lanes_offset..self.lanes_offset + self.lanes_len]
         }
     }
 
     #[inline(always)]
     pub fn rgb<'a>(&self, data: &'a [u8], work: &'a Workspace) -> &'a [u8] {
         if self.rgb_in_work {
-            &work.residual[self.rgb_offset..]
+            &work.residual[self.rgb_offset..self.rgb_offset + self.rgb_len]
         } else {
-            &data[self.rgb_offset..]
+            &data[self.rgb_offset..self.rgb_offset + self.rgb_len]
         }
     }
 }
@@ -1040,6 +1367,12 @@ pub fn read_planes(
     keep_tree: bool,
     mut dest: Option<&mut [u32]>,
 ) -> Result<Residuals> {
+    if key {
+        if let Some(t) = cached_tree.take() {
+            work.key_nodes = t.tree;
+        }
+    }
+
     let mut pos = 0usize;
     let take = |pos: &mut usize| -> Result<u32> {
         check(*pos + 4 <= data.len(), "Truncated lattice header")?;
@@ -1143,11 +1476,15 @@ pub fn read_planes(
     )?;
 
     let planes_start = pos;
-    let (lanes_in_work, lanes_offset, rgb_in_work, rgb_offset);
+    let (lanes_in_work, lanes_offset, lanes_len, rgb_in_work, rgb_offset, rgb_len);
 
     if packed {
         check(color_bytes > 0, "Missing model data")?;
-        work.residual.resize(PLANES * n, 0);
+        let need_res = PLANES * n;
+        if work.residual.len() < need_res {
+            work.residual.resize(need_res, 0);
+        }
+        let res_buf = &mut work.residual[..need_res];
         if is_tree {
             if (flags & 8) != 0 && cached_tree.is_none() {
                 let pf = past_frame.ok_or(crate::Error::Invalid("Missing key tree"))?;
@@ -1161,7 +1498,11 @@ pub fn read_planes(
                 m.mark(pf, boundary);
                 *cached_tree = Some(m);
             }
-            let storage = core::mem::take(&mut work.nodes);
+            let storage = if keep_tree && key {
+                core::mem::take(&mut work.key_nodes)
+            } else {
+                core::mem::take(&mut work.nodes)
+            };
             let past_map = if (flags & 8) != 0 {
                 cached_tree.as_deref()
             } else {
@@ -1172,12 +1513,13 @@ pub fn read_planes(
                 &field,
                 past_map,
                 None,
-                Some(&mut work.residual),
+                Some(res_buf),
                 n,
                 split,
                 storage,
             );
             walker.direct = dest.take();
+            walker.mark_ink = keep_tree && key;
             let branch = &data[branch_start..branch_start + tree_size];
             if (flags & 32) != 0 {
                 walker.decode_batch(branch)?;
@@ -1190,38 +1532,53 @@ pub fn read_planes(
                 work.nodes = walker.map.tree;
             }
         }
+        let res_buf = &mut work.residual[..need_res];
         let mut raw_idx = 0usize;
         for &k in &rans::context::RAW_LANES {
             if is_tree && k < 3 {
                 continue;
             }
             let src_off = planes_start + raw_idx * n;
-            work.residual[k * n..(k + 1) * n].copy_from_slice(&data[src_off..src_off + n]);
+            res_buf[k * n..(k + 1) * n].copy_from_slice(&data[src_off..src_off + n]);
             raw_idx += 1;
         }
         let ctx_src = &data[planes_start + raw_idx * n..planes_start + raw_idx * n + color_bytes];
         if (flags & 16) != 0 {
-            rans::context::decode::<true>(ctx_src, &mut work.residual, n, split, Some(&mut work.models))?;
+            rans::context::decode::<true>(ctx_src, res_buf, n, split, Some(&mut work.models))?;
         } else {
-            rans::context::decode::<false>(ctx_src, &mut work.residual, n, split, Some(&mut work.models))?;
+            rans::context::decode::<false>(ctx_src, res_buf, n, split, Some(&mut work.models))?;
         }
         lanes_in_work = true;
         lanes_offset = 0;
+        lanes_len = PLANES * n;
         rgb_in_work = true;
         rgb_offset = 10 * n;
+        rgb_len = 3 * n;
     } else if color_bytes != 0 {
         let paint_src = &data[planes_start + 10 * n..planes_start + 10 * n + color_bytes];
-        work.residual.resize(3 * n, 0);
-        rans::paint::decode(paint_src, &mut work.residual, n)?;
+        let need_rgb = 3 * n;
+        if work.residual.len() < need_rgb {
+            work.residual.resize(need_rgb, 0);
+        }
+        rans::paint::decode_with_scratch(
+            paint_src,
+            &mut work.residual[..need_rgb],
+            n,
+            Some(&mut work.models),
+        )?;
         lanes_in_work = false;
         lanes_offset = planes_start;
+        lanes_len = 10 * n;
         rgb_in_work = true;
         rgb_offset = 0;
+        rgb_len = 3 * n;
     } else {
         lanes_in_work = false;
         lanes_offset = planes_start;
+        lanes_len = 10 * n;
         rgb_in_work = false;
         rgb_offset = planes_start + 10 * n;
+        rgb_len = 3 * n;
     }
 
     Ok(Residuals {
@@ -1230,8 +1587,10 @@ pub fn read_planes(
         has_direct: is_tree,
         lanes_in_work,
         lanes_offset,
+        lanes_len,
         rgb_in_work,
         rgb_offset,
+        rgb_len,
         split,
         end,
     })
@@ -1251,9 +1610,49 @@ pub fn unpack(
     work: &mut Workspace,
     capture_inspect: bool,
 ) -> Result<()> {
+    unpack_with_keep_tree(
+        data,
+        n,
+        g,
+        anchor_sites,
+        previous,
+        key,
+        pose,
+        flags,
+        cached_tree,
+        work,
+        capture_inspect,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn unpack_with_keep_tree(
+    data: &[u8],
+    n: usize,
+    g: Grid,
+    anchor_sites: &[Site],
+    previous: &mut Option<Box<Lookup>>,
+    key: bool,
+    pose: &mut Pose,
+    flags: u32,
+    cached_tree: &mut Option<Box<forest::Map>>,
+    work: &mut Workspace,
+    capture_inspect: bool,
+    keep_tree: bool,
+) -> Result<()> {
     check(key || previous.is_some(), "Missing reference")?;
     let past_frame = if key { None } else { Some(anchor_sites) };
-    let inputs = read_planes(
+    let mut centers = core::mem::take(&mut work.centers);
+    let direct_arg = if (flags & 4) != 0 {
+        if centers.len() < n {
+            centers.resize(n, 0);
+        }
+        Some(&mut centers[..n])
+    } else {
+        None
+    };
+    let inputs_res = read_planes(
         data,
         n,
         g,
@@ -1262,9 +1661,11 @@ pub fn unpack(
         flags,
         cached_tree,
         work,
-        false,
-        None,
-    )?;
+        keep_tree,
+        direct_arg,
+    );
+    work.centers = centers;
+    let inputs = inputs_res?;
 
     let planes_start = if inputs.lanes_in_work {
         &work.residual[inputs.lanes_offset..]
@@ -1275,44 +1676,102 @@ pub fn unpack(
     let end = inputs.end;
 
     pose.sites.resize(n, Site::default());
-    let mut next = 0u32;
-    for i in 0..n {
-        let code = u32::from(planes_start[i])
-            | (u32::from(planes_start[n + i]) << 8)
-            | (u32::from(planes_start[2 * n + i]) << 16);
-        let k: u32;
-        let id: u32;
-        if i < split {
-            k = code & 3;
-            let start = next.wrapping_add(code >> 2) & 0x3fffff;
-            check(start < g.grid && (start & (area(k) - 1)) == 0, "Invalid leaf")?;
-            id = 4 * (start + shift(k)) + k;
-            next = start + area(k);
-        } else {
-            if i == split {
-                next = 0;
-            }
-            k = 4;
-            let pix = next.wrapping_add(code) & 0xffffff;
-            check(pix < g.grid, "Invalid refinement")?;
-            id = 4 * g.grid + pix;
-            next = pix + 1;
+    if inputs.has_direct {
+        let centers = &work.centers[..n];
+        let tile_cols = g.width >> 3;
+        for i in 0..split {
+            let xy = centers[i];
+            let k = u32::from(planes_start[i] & 3);
+            let px = xy as u16;
+            let py = (xy >> 16) as u16;
+            let cx = u32::from(px >> 4);
+            let cy = u32::from(py >> 4);
+            let m = u32::from(SPREAD[(cx & 7) as usize] | (SPREAD[(cy & 7) as usize] << 1));
+            let id = (((cy >> 3) * tile_cols + (cx >> 3)) << 8) + (m << 2) + k;
+            let index = planes_start[3 * n + i] as usize;
+            check(index < inputs.shapes[k as usize].len(), "Invalid shape index")?;
+            let sh = inputs.shapes[k as usize][index];
+            let p = Point {
+                x: px,
+                y: py,
+                major: (sh >> 8) as u8,
+                minor: (sh >> 16) as u8,
+                thickness: (sh >> 24) as u8,
+                a: planes_start[4 * n + i],
+                ..Point::default()
+            };
+            pose.sites[i] = Site {
+                id,
+                p,
+                group: sh as u8,
+            };
         }
-        check(i == 0 || id >= pose.sites[i - 1].id, "Unsorted lattice")?;
-        let mut p = Point::default();
-        g.center(id, &mut p);
-        let index = planes_start[3 * n + i] as usize;
-        check(index < inputs.shapes[k as usize].len(), "Invalid shape index")?;
-        let sh = inputs.shapes[k as usize][index];
-        p.major = (sh >> 8) as u8;
-        p.minor = (sh >> 16) as u8;
-        p.thickness = (sh >> 24) as u8;
-        p.a = planes_start[4 * n + i];
-        pose.sites[i] = Site {
-            id,
-            p,
-            group: sh as u8,
-        };
+        let ink_shapes = &inputs.shapes[4];
+        for i in split..n {
+            let xy = centers[i];
+            let px = xy as u16;
+            let py = (xy >> 16) as u16;
+            let cx = u32::from(px >> 4);
+            let cy = u32::from(py >> 4);
+            let id = 4 * g.grid + cy * g.width + cx;
+            let index = planes_start[3 * n + i] as usize;
+            check(index < ink_shapes.len(), "Invalid shape index")?;
+            let sh = ink_shapes[index];
+            let p = Point {
+                x: px,
+                y: py,
+                major: (sh >> 8) as u8,
+                minor: (sh >> 16) as u8,
+                thickness: (sh >> 24) as u8,
+                a: planes_start[4 * n + i],
+                ..Point::default()
+            };
+            pose.sites[i] = Site {
+                id,
+                p,
+                group: sh as u8,
+            };
+        }
+    } else {
+        let mut next = 0u32;
+        for i in 0..n {
+            let code = u32::from(planes_start[i])
+                | (u32::from(planes_start[n + i]) << 8)
+                | (u32::from(planes_start[2 * n + i]) << 16);
+            let k: u32;
+            let id: u32;
+            if i < split {
+                k = code & 3;
+                let start = next.wrapping_add(code >> 2) & 0x3fffff;
+                check(start < g.grid && (start & (area(k) - 1)) == 0, "Invalid leaf")?;
+                id = 4 * (start + shift(k)) + k;
+                next = start + area(k);
+            } else {
+                if i == split {
+                    next = 0;
+                }
+                k = 4;
+                let pix = next.wrapping_add(code) & 0xffffff;
+                check(pix < g.grid, "Invalid refinement")?;
+                id = 4 * g.grid + pix;
+                next = pix + 1;
+            }
+            check(i == 0 || id >= pose.sites[i - 1].id, "Unsorted lattice")?;
+            let mut p = Point::default();
+            g.center(id, &mut p);
+            let index = planes_start[3 * n + i] as usize;
+            check(index < inputs.shapes[k as usize].len(), "Invalid shape index")?;
+            let sh = inputs.shapes[k as usize][index];
+            p.major = (sh >> 8) as u8;
+            p.minor = (sh >> 16) as u8;
+            p.thickness = (sh >> 24) as u8;
+            p.a = planes_start[4 * n + i];
+            pose.sites[i] = Site {
+                id,
+                p,
+                group: sh as u8,
+            };
+        }
     }
 
     if capture_inspect {
@@ -1324,7 +1783,7 @@ pub fn unpack(
     let mut last = Point::default();
 
     #[allow(clippy::too_many_arguments)]
-    fn recover<const LAYER: i32, const DELTA: bool>(
+    fn recover_base<const DELTA: bool>(
         g: Grid,
         sites: &mut [Site],
         lookup: &mut Lookup,
@@ -1334,17 +1793,113 @@ pub fn unpack(
         planes_start: &[u8],
         rgb: &[u8],
         n: usize,
-        start: usize,
-        stop: usize,
+        split: usize,
         last: &mut Point,
         guide: &mut [u8],
     ) {
         let capture = !guide.is_empty();
-        for i in start..stop {
-            let mut pred = spatial_tap::<LAYER>(sites, last, lookup, i);
+        let tile_cols = (g.width >> 3) as usize;
+        let mut cur_tile = usize::MAX;
+        let mut cur_base = 0usize;
+
+        for i in 0..split {
+            let s = sites[i];
+            let p = s.p;
+            let x = (p.x >> 4) as usize;
+            let y = (p.y >> 4) as usize;
+            let k = s.id & 3;
+            let stride = 1usize << k;
+
+            let tile_idx = (y >> 3) * tile_cols + (x >> 3);
+            if tile_idx != cur_tile {
+                cur_tile = tile_idx;
+                cur_base = lookup.tiles[tile_idx] as usize;
+            }
+            let lx = x & 7;
+            let ly = y & 7;
+
+            let left_idx = if lx >= stride {
+                lookup.raster[cur_base + (ly << 3) + (lx - stride)].leaf
+            } else if x >= stride {
+                let lt = lookup.tiles[tile_idx - 1] as usize;
+                if lt != 0 {
+                    lookup.raster[lt + (ly << 3) + ((x - stride) & 7)].leaf
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+
+            let top_idx = if ly >= stride {
+                lookup.raster[cur_base + ((ly - stride) << 3) + lx].leaf
+            } else if y >= stride {
+                let tt = lookup.tiles[tile_idx - tile_cols] as usize;
+                if tt != 0 {
+                    lookup.raster[tt + (((y - stride) & 7) << 3) + lx].leaf
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+
+            let mut pred = Prediction {
+                z: plane(&p, last),
+                dx: last.dx,
+                dy: last.dy,
+                angle: 0,
+                r: last.r,
+                g: last.g,
+                b: last.b,
+            };
+
+            if left_idx != 0 && top_idx != 0 {
+                let lp = &sites[(left_idx - 1) as usize].p;
+                let tp = &sites[(top_idx - 1) as usize].p;
+                pred.r = halfway(lp.r, tp.r);
+                pred.b = halfway(lp.b, tp.b);
+                pred.g = ((i32::from(lp.g) + i32::from(tp.g)) / 2) as u8;
+                pred.angle = if distance8(i32::from(lp.angle) - i32::from(tp.angle)) < 50 {
+                    halfway(lp.angle, tp.angle)
+                } else {
+                    lp.angle
+                };
+            } else if left_idx != 0 {
+                let qp = &sites[(left_idx - 1) as usize].p;
+                pred.r = qp.r;
+                pred.b = qp.b;
+                pred.g = qp.g;
+                pred.angle = qp.angle;
+            } else if top_idx != 0 {
+                let qp = &sites[(top_idx - 1) as usize].p;
+                pred.r = qp.r;
+                pred.b = qp.b;
+                pred.g = qp.g;
+                pred.angle = qp.angle;
+            }
+
+            // Write leaf occupancy directly into the cached active tile.
+            let val = (i + 1) as u32;
+            let at = cur_base + ((ly & !(stride - 1)) << 3) + (lx & !(stride - 1));
+            if stride == 1 {
+                lookup.raster[at].leaf = val;
+            } else if stride == 2 {
+                lookup.raster[at].leaf = val;
+                lookup.raster[at + 1].leaf = val;
+                lookup.raster[at + 8].leaf = val;
+                lookup.raster[at + 9].leaf = val;
+            } else {
+                for y0 in 0..stride {
+                    for x0 in 0..stride {
+                        lookup.raster[at + y0 * 8 + x0].leaf = val;
+                    }
+                }
+            }
+
             if DELTA {
                 let pl = past_lookup.unwrap();
-                pred = compensate(g, &sites[i], pred, past_frame, pl, field);
+                pred = compensate(g, &s, pred, past_frame, pl, field);
             }
             if capture {
                 let gslot = &mut guide[4 * i..4 * i + 4];
@@ -1354,23 +1909,151 @@ pub fn unpack(
                 gslot[3] = 0;
                 if DELTA {
                     let pl = past_lookup.unwrap();
-                    let t = field.tile(&sites[i].p);
+                    let t = field.tile(&p);
                     let mode = field.data[t + 2 * field.count] & 3;
-                    if mode != 0 && match_site(pl, past_frame, &sites[i], field.get(t)).is_some() {
+                    if mode != 0 && match_site(pl, past_frame, &s, field.get(t)).is_some() {
                         gslot[3] = mode;
                     }
                 }
             }
-            let p = &mut sites[i].p;
+            let out_p = &mut sites[i].p;
             let dz = u16::from(planes_start[5 * n + i]) | (u16::from(planes_start[6 * n + i]) << 8);
-            p.z = pred.z.wrapping_add(unzig(dz));
-            p.dx = pred.dx.wrapping_add(planes_start[7 * n + i]);
-            p.dy = pred.dy.wrapping_add(planes_start[8 * n + i]);
-            p.angle = pred.angle.wrapping_add(planes_start[9 * n + i]);
-            p.r = pred.r.wrapping_add(rgb[i]);
-            p.g = pred.g.wrapping_add(rgb[n + i]);
-            p.b = pred.b.wrapping_add(rgb[2 * n + i]);
-            *last = *p;
+            out_p.z = pred.z.wrapping_add(unzig(dz));
+            out_p.dx = pred.dx.wrapping_add(planes_start[7 * n + i]);
+            out_p.dy = pred.dy.wrapping_add(planes_start[8 * n + i]);
+            out_p.angle = pred.angle.wrapping_add(planes_start[9 * n + i]);
+            out_p.r = pred.r.wrapping_add(rgb[i]);
+            out_p.g = pred.g.wrapping_add(rgb[n + i]);
+            out_p.b = pred.b.wrapping_add(rgb[2 * n + i]);
+            *last = *out_p;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn recover_ink<const DELTA: bool>(
+        g: Grid,
+        sites: &mut [Site],
+        lookup: &mut Lookup,
+        past_frame: &[Site],
+        past_lookup: Option<&Lookup>,
+        field: &Field,
+        planes_start: &[u8],
+        rgb: &[u8],
+        n: usize,
+        split: usize,
+        last: &mut Point,
+        guide: &mut [u8],
+        row_ref: &mut Vec<u32>,
+        row_y: &mut Vec<u32>,
+    ) {
+        if split >= n {
+            return;
+        }
+        let capture = !guide.is_empty();
+        let tile_cols = (g.width >> 3) as usize;
+        row_ref.clear();
+        row_ref.resize(g.width as usize, 0);
+        row_y.clear();
+        row_y.resize(g.width as usize, 0);
+
+        let mut prevxy = u32::MAX;
+        let mut left_idx = 0u32;
+        let mut top_idx = 0u32;
+        let mut cur_tile = usize::MAX;
+        let mut cur_base = 0usize;
+
+        for i in split..n {
+            let s = sites[i];
+            let p = s.p;
+            let x = (p.x >> 4) as usize;
+            let y = (p.y >> 4) as usize;
+            let xy = u32::from(p.x) | (u32::from(p.y) << 16);
+
+            let tile_idx = (y >> 3) * tile_cols + (x >> 3);
+            if tile_idx != cur_tile {
+                cur_tile = tile_idx;
+                cur_base = lookup.tiles[tile_idx] as usize;
+            }
+            let at = cur_base + ((y & 7) << 3) + (x & 7);
+            let parent_idx = lookup.raster[at].leaf;
+            let parent = if parent_idx != 0 {
+                Some(&sites[(parent_idx - 1) as usize])
+            } else {
+                None
+            };
+
+            if prevxy != xy {
+                left_idx = if xy.wrapping_sub(16) == prevxy {
+                    i as u32
+                } else {
+                    0
+                };
+                top_idx = if row_y[x] == y as u32 {
+                    row_ref[x]
+                } else {
+                    0
+                };
+                prevxy = xy;
+            }
+            row_y[x] = (y + 1) as u32;
+            row_ref[x] = (i + 1) as u32;
+
+            let mut pred = local(&p, last, parent);
+            if left_idx != 0 && top_idx != 0 {
+                let lp = &sites[(left_idx - 1) as usize].p;
+                let tp = &sites[(top_idx - 1) as usize].p;
+                pred.r = halfway(lp.r, tp.r);
+                pred.b = halfway(lp.b, tp.b);
+                pred.g = ((i32::from(lp.g) + i32::from(tp.g)) / 2) as u8;
+            } else if left_idx != 0 {
+                let qp = &sites[(left_idx - 1) as usize].p;
+                pred.r = qp.r;
+                pred.b = qp.b;
+                pred.g = qp.g;
+            } else if top_idx != 0 {
+                let qp = &sites[(top_idx - 1) as usize].p;
+                pred.r = qp.r;
+                pred.b = qp.b;
+                pred.g = qp.g;
+            }
+            if let Some(par) = parent {
+                pred.r = nudge(pred.r, par.p.r);
+                pred.g = (i32::from(pred.g) + (i32::from(par.p.g) - i32::from(pred.g)) / 3) as u8;
+                pred.b = nudge(pred.b, par.p.b);
+            }
+
+            if !DELTA {
+                lookup.raster[at].ink = (i + 1) as u32;
+            } else {
+                let pl = past_lookup.unwrap();
+                pred = compensate(g, &s, pred, past_frame, pl, field);
+            }
+
+            if capture {
+                let gslot = &mut guide[4 * i..4 * i + 4];
+                gslot[0] = pred.r.wrapping_add(pred.g);
+                gslot[1] = pred.g;
+                gslot[2] = pred.b.wrapping_add(pred.g);
+                gslot[3] = 0;
+                if DELTA {
+                    let pl = past_lookup.unwrap();
+                    let t = field.tile(&p);
+                    let mode = field.data[t + 2 * field.count] & 3;
+                    if mode != 0 && match_site(pl, past_frame, &s, field.get(t)).is_some() {
+                        gslot[3] = mode;
+                    }
+                }
+            }
+            let out_p = &mut sites[i].p;
+            let dz = u16::from(planes_start[5 * n + i]) | (u16::from(planes_start[6 * n + i]) << 8);
+            out_p.z = pred.z.wrapping_add(unzig(dz));
+            out_p.dx = pred.dx.wrapping_add(planes_start[7 * n + i]);
+            out_p.dy = pred.dy.wrapping_add(planes_start[8 * n + i]);
+            out_p.angle = pred.angle.wrapping_add(planes_start[9 * n + i]);
+            out_p.r = pred.r.wrapping_add(rgb[i]);
+            out_p.g = pred.g.wrapping_add(rgb[n + i]);
+            out_p.b = pred.b.wrapping_add(rgb[2 * n + i]);
+            *last = *out_p;
         }
     }
 
@@ -1393,7 +2076,7 @@ pub fn unpack(
             &data[inputs.rgb_offset..]
         };
         let past_lookup_ref = previous.as_deref();
-        recover::<0, true>(
+        recover_base::<true>(
             g,
             &mut pose.sites,
             &mut working,
@@ -1403,12 +2086,11 @@ pub fn unpack(
             planes_start,
             rgb,
             n,
-            0,
             split,
             &mut last,
             &mut pose.unsorted_guide,
         );
-        recover::<1, true>(
+        recover_ink::<true>(
             g,
             &mut pose.sites,
             &mut working,
@@ -1419,9 +2101,10 @@ pub fn unpack(
             rgb,
             n,
             split,
-            n,
             &mut last,
             &mut pose.unsorted_guide,
+            &mut work.row_ref,
+            &mut work.row_y,
         );
         work.working = Some(working);
     } else {
@@ -1445,7 +2128,7 @@ pub fn unpack(
         } else {
             &data[inputs.rgb_offset..]
         };
-        recover::<0, false>(
+        recover_base::<false>(
             g,
             &mut pose.sites,
             lookup,
@@ -1455,12 +2138,11 @@ pub fn unpack(
             planes_start,
             rgb,
             n,
-            0,
             split,
             &mut last,
             &mut pose.unsorted_guide,
         );
-        recover::<1, false>(
+        recover_ink::<false>(
             g,
             &mut pose.sites,
             lookup,
@@ -1471,9 +2153,10 @@ pub fn unpack(
             rgb,
             n,
             split,
-            n,
             &mut last,
             &mut pose.unsorted_guide,
+            &mut work.row_ref,
+            &mut work.row_y,
         );
     }
 

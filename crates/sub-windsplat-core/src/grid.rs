@@ -60,10 +60,17 @@ impl Point {
         out[15] = self.a;
     }
 
-    /// Access attribute byte `l` (`6..16`, matching `((uint8_t*)&p)[l]` in C++).
+    /// Access record byte `l` (`0..16`, matching `((uint8_t*)&p)[l]` on little-endian;
+    /// returns `0` for `l >= 16`).
     #[inline]
     pub fn byte(&self, l: usize) -> u8 {
         match l {
+            0 => self.x as u8,
+            1 => (self.x >> 8) as u8,
+            2 => self.y as u8,
+            3 => (self.y >> 8) as u8,
+            4 => self.z as u8,
+            5 => (self.z >> 8) as u8,
             6 => self.dx,
             7 => self.dy,
             8 => self.major,
@@ -74,14 +81,20 @@ impl Point {
             13 => self.g,
             14 => self.b,
             15 => self.a,
-            _ => unreachable!(),
+            _ => 0,
         }
     }
 
-    /// Set attribute byte `l` (`6..16`).
+    /// Set record byte `l` (`0..16`; no-op for `l >= 16`).
     #[inline]
     pub fn set_byte(&mut self, l: usize, v: u8) {
         match l {
+            0 => self.x = (self.x & 0xFF00) | u16::from(v),
+            1 => self.x = (self.x & 0x00FF) | (u16::from(v) << 8),
+            2 => self.y = (self.y & 0xFF00) | u16::from(v),
+            3 => self.y = (self.y & 0x00FF) | (u16::from(v) << 8),
+            4 => self.z = (self.z & 0xFF00) | u16::from(v),
+            5 => self.z = (self.z & 0x00FF) | (u16::from(v) << 8),
             6 => self.dx = v,
             7 => self.dy = v,
             8 => self.major = v,
@@ -92,7 +105,7 @@ impl Point {
             13 => self.g = v,
             14 => self.b = v,
             15 => self.a = v,
-            _ => unreachable!(),
+            _ => {}
         }
     }
 }
@@ -227,33 +240,106 @@ pub const fn unzig(d: u16) -> u16 {
     (d >> 1) ^ 0u16.wrapping_sub(d & 1)
 }
 
-/// Stable counting sort into painter draw order.
+const NARROW_COUNTING_MAX: usize = 4096;
+const RADIX_LO_BITS: u32 = 10;
+const RADIX_LO_SIZE: usize = 1 << RADIX_LO_BITS;
+const RADIX_LO_MASK: u32 = (RADIX_LO_SIZE as u32) - 1;
+const RADIX_HI_SIZE: usize = 1 << (19 - RADIX_LO_BITS);
+const RADIX_HIST_TOTAL: usize = RADIX_LO_SIZE + RADIX_HI_SIZE;
+const PACKED_IDX_LIMIT: usize = 1 << 23;
+const PACKED_IDX_MASK: u32 = (PACKED_IDX_LIMIT as u32) - 1;
+
+/// Stable adaptive sort into painter draw order (narrow counting or 2-pass 10+9-bit LSD radix).
 pub fn draw_order(a: &[Site], dst: &mut Vec<u32>) -> Result<()> {
-    let mut m = 0u32;
+    let n = a.len();
+    dst.resize(n, 0);
+    if n == 0 {
+        return Ok(());
+    }
+    let mut min_b = u32::MAX;
+    let mut max_b = 0u32;
     for s in a {
-        m = m.max(bucket(s));
+        let b = bucket(s);
+        min_b = min_b.min(b);
+        max_b = max_b.max(b);
     }
-    check(m < 8 * 65536, "Depth groups")?;
-    let mut start = vec![0u32; m as usize + 1];
+    check(max_b < 8 * 65536, "Depth groups")?;
+    let span = (max_b - min_b) as usize + 1;
+    if span <= NARROW_COUNTING_MAX {
+        let mut start = vec![0u32; span];
+        for s in a {
+            start[(bucket(s) - min_b) as usize] += 1;
+        }
+        let mut at = 0u32;
+        for v in &mut start {
+            let c = *v;
+            *v = at;
+            at += c;
+        }
+        for (i, s) in a.iter().enumerate() {
+            let k = (bucket(s) - min_b) as usize;
+            dst[start[k] as usize] = i as u32;
+            start[k] += 1;
+        }
+        return Ok(());
+    }
+
+    let mut scratch = vec![0u32; RADIX_HIST_TOTAL + n];
+    let (hists, tmp) = scratch.split_at_mut(RADIX_HIST_TOTAL);
+    let (hist0, hist1) = hists.split_at_mut(RADIX_LO_SIZE);
     for s in a {
-        start[bucket(s) as usize] += 1;
+        let b = bucket(s);
+        hist0[(b & RADIX_LO_MASK) as usize] += 1;
+        hist1[(b >> RADIX_LO_BITS) as usize] += 1;
     }
-    let mut at = 0u32;
-    for v in &mut start {
-        let n = *v;
-        *v = at;
-        at += n;
+    let mut at0 = 0u32;
+    for v in hist0.iter_mut() {
+        let c = *v;
+        *v = at0;
+        at0 += c;
     }
-    dst.resize(a.len(), 0);
-    for (i, s) in a.iter().enumerate() {
-        let b = bucket(s) as usize;
-        dst[start[b] as usize] = i as u32;
-        start[b] += 1;
+    let mut at1 = 0u32;
+    for v in hist1.iter_mut() {
+        let c = *v;
+        *v = at1;
+        at1 += c;
+    }
+
+    if n <= PACKED_IDX_LIMIT {
+        for (i, s) in a.iter().enumerate() {
+            let b = bucket(s);
+            let lo = (b & RADIX_LO_MASK) as usize;
+            let pos = hist0[lo] as usize;
+            hist0[lo] += 1;
+            tmp[pos] = ((b >> RADIX_LO_BITS) << 23) | (i as u32);
+        }
+        for &packed in tmp.iter() {
+            let hi = (packed >> 23) as usize;
+            let pos = hist1[hi] as usize;
+            hist1[hi] += 1;
+            dst[pos] = packed & PACKED_IDX_MASK;
+        }
+    } else {
+        for (i, s) in a.iter().enumerate() {
+            let lo = (bucket(s) & RADIX_LO_MASK) as usize;
+            let pos = hist0[lo] as usize;
+            hist0[lo] += 1;
+            tmp[pos] = i as u32;
+        }
+        for &idx in tmp.iter() {
+            let hi = (bucket(&a[idx as usize]) >> RADIX_LO_BITS) as usize;
+            let pos = hist1[hi] as usize;
+            hist1[hi] += 1;
+            dst[pos] = idx;
+        }
     }
     Ok(())
 }
 
-/// Stable counting sort directly into `pose.bytes`, applying tie-break patches.
+/// Stable adaptive sort directly into `pose.bytes`, applying tie-break patches.
+///
+/// Uses an L1-resident narrow counting fast path when `(max_b - min_b) < 4096` and
+/// a stable 2-pass 10+9-bit LSD radix sort (4 KiB + 2 KiB L1 histograms) otherwise.
 pub fn scatter(
     pose: &mut Pose,
     data: &[u8],
@@ -262,48 +348,121 @@ pub fn scatter(
     scratch: Option<&mut Vec<u32>>,
 ) -> Result<()> {
     let n = pose.sites.len();
-    let mut m = 0u32;
-    for q in &pose.sites {
-        m = m.max(bucket(q));
-    }
-    check(m < 8 * 65536, "Depth groups")?;
-
-    let mut local = Vec::new();
-    let start = match scratch {
-        Some(buf) => {
-            buf.clear();
-            buf.resize(m as usize + 1, 0);
-            buf
-        }
-        None => {
-            local.resize(m as usize + 1, 0);
-            &mut local
-        }
-    };
-    for q in &pose.sites {
-        start[bucket(q) as usize] += 1;
-    }
-    let mut base = 0u32;
-    for v in start.iter_mut() {
-        let count = *v;
-        *v = base;
-        base += count;
-    }
-
     pose.bytes.resize(n * 16, 0);
     let inspect = pose.unsorted_guide.len() == n * 4;
     pose.guide.resize(if inspect { n * 4 } else { 0 }, 0);
 
-    for (idx, q) in pose.sites.iter().enumerate() {
-        let b = bucket(q) as usize;
-        let at = start[b] as usize;
-        start[b] += 1;
-        let mut p = q.p;
-        correlate(&mut p);
-        p.write_le_bytes((&mut pose.bytes[16 * at..16 * at + 16]).try_into().unwrap());
-        if inspect {
-            pose.guide[4 * at..4 * at + 4]
-                .copy_from_slice(&pose.unsorted_guide[4 * idx..4 * idx + 4]);
+    if n > 0 {
+        let mut min_b = u32::MAX;
+        let mut max_b = 0u32;
+        for q in &pose.sites {
+            let b = bucket(q);
+            min_b = min_b.min(b);
+            max_b = max_b.max(b);
+        }
+        check(max_b < 8 * 65536, "Depth groups")?;
+
+        let mut local = Vec::new();
+        let buf = match scratch {
+            Some(s) => s,
+            None => &mut local,
+        };
+
+        let span = (max_b - min_b) as usize + 1;
+        if span <= NARROW_COUNTING_MAX {
+            buf.clear();
+            buf.resize(span, 0);
+            for q in &pose.sites {
+                buf[(bucket(q) - min_b) as usize] += 1;
+            }
+            let mut base = 0u32;
+            for v in buf.iter_mut() {
+                let count = *v;
+                *v = base;
+                base += count;
+            }
+            for (idx, q) in pose.sites.iter().enumerate() {
+                let k = (bucket(q) - min_b) as usize;
+                let at = buf[k] as usize;
+                buf[k] += 1;
+                let mut p = q.p;
+                correlate(&mut p);
+                p.write_le_bytes((&mut pose.bytes[16 * at..16 * at + 16]).try_into().unwrap());
+                if inspect {
+                    pose.guide[4 * at..4 * at + 4]
+                        .copy_from_slice(&pose.unsorted_guide[4 * idx..4 * idx + 4]);
+                }
+            }
+        } else {
+            let need = RADIX_HIST_TOTAL + n;
+            if buf.len() < need {
+                buf.resize(need, 0);
+            }
+            buf[..RADIX_HIST_TOTAL].fill(0);
+            let (hists, rest) = buf.split_at_mut(RADIX_HIST_TOTAL);
+            let (hist0, hist1) = hists.split_at_mut(RADIX_LO_SIZE);
+            let tmp = &mut rest[..n];
+
+            for q in &pose.sites {
+                let b = bucket(q);
+                hist0[(b & RADIX_LO_MASK) as usize] += 1;
+                hist1[(b >> RADIX_LO_BITS) as usize] += 1;
+            }
+            let mut base0 = 0u32;
+            for v in hist0.iter_mut() {
+                let count = *v;
+                *v = base0;
+                base0 += count;
+            }
+            let mut base1 = 0u32;
+            for v in hist1.iter_mut() {
+                let count = *v;
+                *v = base1;
+                base1 += count;
+            }
+
+            if n <= PACKED_IDX_LIMIT {
+                for (idx, q) in pose.sites.iter().enumerate() {
+                    let b = bucket(q);
+                    let lo = (b & RADIX_LO_MASK) as usize;
+                    let pos = hist0[lo] as usize;
+                    hist0[lo] += 1;
+                    tmp[pos] = ((b >> RADIX_LO_BITS) << 23) | (idx as u32);
+                }
+                for &packed in tmp.iter() {
+                    let hi = (packed >> 23) as usize;
+                    let idx = (packed & PACKED_IDX_MASK) as usize;
+                    let at = hist1[hi] as usize;
+                    hist1[hi] += 1;
+                    let mut p = pose.sites[idx].p;
+                    correlate(&mut p);
+                    p.write_le_bytes((&mut pose.bytes[16 * at..16 * at + 16]).try_into().unwrap());
+                    if inspect {
+                        pose.guide[4 * at..4 * at + 4]
+                            .copy_from_slice(&pose.unsorted_guide[4 * idx..4 * idx + 4]);
+                    }
+                }
+            } else {
+                for (idx, q) in pose.sites.iter().enumerate() {
+                    let lo = (bucket(q) & RADIX_LO_MASK) as usize;
+                    let pos = hist0[lo] as usize;
+                    hist0[lo] += 1;
+                    tmp[pos] = idx as u32;
+                }
+                for &idx_u32 in tmp.iter() {
+                    let idx = idx_u32 as usize;
+                    let hi = (bucket(&pose.sites[idx]) >> RADIX_LO_BITS) as usize;
+                    let at = hist1[hi] as usize;
+                    hist1[hi] += 1;
+                    let mut p = pose.sites[idx].p;
+                    correlate(&mut p);
+                    p.write_le_bytes((&mut pose.bytes[16 * at..16 * at + 16]).try_into().unwrap());
+                    if inspect {
+                        pose.guide[4 * at..4 * at + 4]
+                            .copy_from_slice(&pose.unsorted_guide[4 * idx..4 * idx + 4]);
+                    }
+                }
+            }
         }
     }
 
@@ -328,7 +487,8 @@ pub fn scatter(
 /// outside the grid, fails exact center recovery, exceeds 8 depth groups, or needs
 /// too many tie-break patches.
 pub fn register_pose(raw: &[u8], grid: Grid, f: &mut Frame, patches: &mut Vec<u8>) -> bool {
-    if u64::from(grid.grid) * 5 > (1u64 << 24) {
+    patches.clear();
+    if u64::from(grid.grid) * 5 > (1u64 << 24) || !raw.len().is_multiple_of(16) {
         return false;
     }
     let n = raw.len() / 16;

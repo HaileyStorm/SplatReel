@@ -310,6 +310,158 @@ impl Tracking {
         }
         Ok(())
     }
+
+    pub(crate) fn propose_u32<F: FnMut(Vec2)>(
+        &self,
+        f: &[Site],
+        points: &[u32],
+        anchor: &[Site],
+        count: &mut [u32],
+        active: &mut Vec<u32>,
+        mut test: F,
+    ) -> Result<()> {
+        active.clear();
+        for &i_u32 in points {
+            let i = i_u32 as usize;
+            let tr = self.tracks[i];
+            if tr.anchor == NONE {
+                continue;
+            }
+            let aidx = tr.anchor as usize;
+            check(
+                aidx < anchor.len() && aidx < self.key_ids.len() && self.key_ids[aidx] == tr.id,
+                "Bad track origin",
+            )?;
+            let v = Self::diff(Self::xy(&anchor[aidx].p), Self::xy(&f[i].p));
+            if v.x.abs() > 127 || v.y.abs() > 127 || (v.x == 0 && v.y == 0) {
+                continue;
+            }
+            let id = ((128 + v.x) + 256 * (128 + v.y)) as u32;
+            if count[id as usize] == 0 {
+                active.push(id);
+            }
+            count[id as usize] += tr.life.min(6);
+        }
+        let n = active.len().min(5);
+        if n > 0 {
+            active.sort_unstable_by(|&a, &b| {
+                count[b as usize]
+                    .cmp(&count[a as usize])
+                    .then_with(|| a.cmp(&b))
+            });
+            for &x in &active[..n] {
+                test(Vec2 {
+                    x: (x & 255) as i32 - 128,
+                    y: (x >> 8) as i32 - 128,
+                });
+            }
+        }
+        for &id in active.iter() {
+            count[id as usize] = 0;
+        }
+        Ok(())
+    }
+}
+
+/// Cached per-span CSR tile bins and stage-0 (`gains(t, 0)` + `prior`) baseline across guided stages.
+pub(crate) struct GuidedSearch<'a> {
+    search: Search<'a>,
+    base_best: Vec<(i32, u32)>,
+    base_vec: Vec<Vec2>,
+    stage0_field: Field,
+    penalty: i32,
+}
+
+impl<'a> GuidedSearch<'a> {
+    pub(crate) fn new(
+        layout: &'a Layout,
+        f: &'a [Site],
+        key_frame: &'a [Site],
+        key_lookup: &'a Lookup,
+        prior: &Field,
+        span: u32,
+    ) -> Self {
+        let search = Search::new(f, key_frame, key_lookup, layout, span);
+        let count = search.field.count;
+        let penalty = if span == 16 { 72 } else { 64 };
+        let mut base_best = vec![(0i32, 0u32); count];
+        let mut base_vec = vec![Vec2::default(); count];
+        let mut stage0_field = Field::new(layout.grid, span);
+
+        for t in 0..count {
+            let pts = search.tile_points(t);
+            let mut vector = Vec2::default();
+            let mut best = (0i32, 0u32);
+            if pts.len() >= 4 {
+                best = search.gains(t, Vec2::default());
+                let first_p = &f[pts[0] as usize].p;
+                let pv = prior.get(prior.tile(first_p));
+                if pv.x != 0 || pv.y != 0 {
+                    let mut score = search.gains(t, pv);
+                    score.0 -= penalty;
+                    if score.0 > best.0 {
+                        best = score;
+                        vector = pv;
+                    }
+                }
+            }
+            base_best[t] = best;
+            base_vec[t] = vector;
+            stage0_field.put_vector(t, vector, best.1);
+        }
+
+        Self {
+            search,
+            base_best,
+            base_vec,
+            stage0_field,
+            penalty,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn stage0(&self) -> &Field {
+        &self.stage0_field
+    }
+
+    pub(crate) fn run(
+        &self,
+        track: &Tracking,
+        votes: &mut [u32],
+        active: &mut Vec<u32>,
+    ) -> Result<Field> {
+        let count = self.search.field.count;
+        let mut field = Field::new(self.search.l.grid, self.search.field.span);
+        let penalty = self.penalty;
+        for t in 0..count {
+            let pts = self.search.tile_points(t);
+            let mut vector = self.base_vec[t];
+            let mut best = self.base_best[t];
+            if pts.len() >= 4 {
+                let consider = |v: Vec2| {
+                    if v.x == 0 && v.y == 0 {
+                        return;
+                    }
+                    let mut score = self.search.gains(t, v);
+                    score.0 -= penalty;
+                    if score.0 > best.0 {
+                        best = score;
+                        vector = v;
+                    }
+                };
+                track.propose_u32(
+                    self.search.f,
+                    pts,
+                    self.search.ref_frame,
+                    votes,
+                    active,
+                    consider,
+                )?;
+            }
+            field.put_vector(t, vector, best.1);
+        }
+        Ok(field)
+    }
 }
 
 /// Project trajectory correspondences onto a rate-scored 16px or 32px motion field.
@@ -322,36 +474,15 @@ pub fn guided(
     prior: &Field,
     span: u32,
 ) -> Result<Field> {
-    let mut search = Search::new(f, key_frame, key_lookup, layout, span);
-    let mut votes = vec![0u32; 65536];
-    let count = search.field.count;
-    for t in 0..count {
-        let mut vector = Vec2::default();
-        let mut flags = 0u32;
-        if search.bins[t].len() >= 4 {
-            let mut best = search.gains(t, Vec2::default());
-            let penalty = if span == 16 { 72 } else { 64 };
-            let mut consider = |v: Vec2| {
-                if v.x == 0 && v.y == 0 {
-                    return;
-                }
-                let mut score = search.gains(t, v);
-                score.0 -= penalty;
-                if score.0 > best.0 {
-                    best = score;
-                    vector = v;
-                }
-            };
-            let first_p = &f[search.bins[t][0]].p;
-            consider(prior.get(prior.tile(first_p)));
-            if let Some(tr) = track {
-                tr.propose(f, &search.bins[t], key_frame, &mut votes, consider)?;
-            }
-            flags = best.1;
+    let gs = GuidedSearch::new(layout, f, key_frame, key_lookup, prior, span);
+    match track {
+        None => Ok(gs.stage0_field),
+        Some(tr) => {
+            let mut votes = vec![0u32; 65536];
+            let mut active = Vec::new();
+            gs.run(tr, &mut votes, &mut active)
         }
-        search.field.put_vector(t, vector, flags);
     }
-    Ok(search.field)
 }
 
 /// Encode a WSP4 context-coded lattice packet.
@@ -386,10 +517,7 @@ pub fn recode<E: FrameEncoder>(
             if level == opt.level || level > max_level {
                 continue;
             }
-            let option = z.compress(&b, level)?;
-            if option.len() < packet.len() {
-                packet = option;
-            }
+            z.compress_into_if_smaller(&b, level, &mut packet)?;
         }
     }
     Ok(packet)

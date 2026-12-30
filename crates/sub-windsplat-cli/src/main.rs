@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use sub_windsplat_core::{
     accelerate, encode, parallel, track, tree, Decoder, Drawing, Error, FastStats, FileSource,
-    FrameDecoder, Options, Result, RuzstdDecoder, Stats, Timing, TrackOptions, TrackStats,
-    TreeOptions, TreeStats, WriteSeekSink, ZstdCodec, MAX_RECORDS,
+    FrameDecoder, Options, Result, Stats, Timing, TrackOptions, TrackStats, TreeOptions,
+    TreeStats, WriteSeekSink, ZstdCodec, MAX_RECORDS,
 };
 
 const HELP: &str = "\
@@ -16,7 +16,7 @@ wsp pack OUT.wsp [options] --timeline SHOT.tsv
 wsp track IN.wsp OUT.wsp [--cut TICK ...] [--level N] [--tight] [--parallel]
 wsp tree IN.wsp OUT.wsp [--level N] [--tight] [--parallel]
 wsp accelerate IN.wsp OUT.wsp [--level N] [--tight] [--no-growth] [--parallel]
-wsp info IN.wsp
+wsp info [--decoder zstd|ruzstd] IN.wsp
 wsp verify [--decoder zstd|ruzstd] IN.wsp
 wsp bench [--decoder zstd|ruzstd] IN.wsp
 wsp extract [--decoder zstd|ruzstd] IN.wsp TICK OUT
@@ -30,12 +30,13 @@ Options before the first frame (pack):
   --group N        max drawings per keyframe, 1 to 64
   --level N        Zstd effort, 1 to 19
   --tight          retry chosen packets at Zstd levels 19 and 22
-  --no-growth      reject an accelerated stream larger than its WSP5 input
   --plan           optimize reference groups (--lattice, --group 1..4)
   --lattice        WSP3, two-layer prediction (requires --stride 16)
   --motion         test 32 pixel motion blocks on registered input
   --parallel       use rayon multi-threaded encoding (bit-exact with 1T)
   --               end of options
+Options for accelerate:
+  --no-growth      reject an accelerated stream larger than its WSP5 input
 Timeline rows: tick hold cut lens0 lens1 lens2 lens3 path (relative to timeline).
 ";
 
@@ -442,7 +443,7 @@ fn run_bench<D: FrameDecoder>(d: &mut Decoder<FileSource, D>) -> Result<()> {
         for _ in 0..3 {
             if pass == 1 {
                 for i in (1..ids.len()).rev() {
-                    let j = (next_u64() as usize) % (i + 1);
+                    let j = (next_u64() % (i + 1) as u64) as usize;
                     ids.swap(i, j);
                 }
             }
@@ -471,6 +472,47 @@ fn run_bench<D: FrameDecoder>(d: &mut Decoder<FileSource, D>) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+fn run_info<D: FrameDecoder>(d: &Decoder<FileSource, D>, path: &str) -> Result<()> {
+    let ix = d.index();
+    let o = d.options();
+    let mut bytes = 0u64;
+    let mut keys = 0u32;
+    let mut spatial = 0u32;
+    let mut fast = 0u32;
+    let mut largest = 0u32;
+    for (i, e) in ix.iter().enumerate() {
+        bytes += u64::from(o.stride) * u64::from(e.count);
+        keys += u32::from(e.key as usize == i);
+        spatial += u32::from(e.spatial);
+        fast += u32::from((e.coding & 32) != 0);
+        largest = largest.max(e.count);
+    }
+    let file_size = fs::metadata(path)?.len();
+    let dur = duration_seconds(d);
+    println!(
+        "WSP{} | {} drawings, {} keys, {} registered | ticks [{}, {}) at {}/{} fps\nstride {}, grid {} x {}, group {}, raw {} bytes, stream {} bytes\n{:.3} seconds, {:.2} MB/min at this mix, largest page {} bytes, {} interleaved tree packets",
+        d.version(),
+        ix.len(),
+        keys,
+        spatial,
+        ix.first().unwrap().timing.frame,
+        ix.last().unwrap().timing.frame + ix.last().unwrap().timing.hold,
+        o.fps_num,
+        o.fps_den,
+        o.stride,
+        o.width,
+        o.height,
+        o.group,
+        bytes,
+        file_size,
+        dur,
+        (file_size as f64) * 60.0 / (1e6 * dur),
+        u64::from(largest) * u64::from(o.stride),
+        fast
+    );
     Ok(())
 }
 
@@ -800,45 +842,13 @@ fn run() -> Result<()> {
 
     match cmd {
         "info" => {
-            let d = Decoder::new(FileSource::open(&args[2])?, RuzstdDecoder::new())?;
-            let ix = d.index();
-            let o = d.options();
-            let mut bytes = 0u64;
-            let mut keys = 0u32;
-            let mut spatial = 0u32;
-            let mut fast = 0u32;
-            let mut largest = 0u32;
-            for (i, e) in ix.iter().enumerate() {
-                bytes += u64::from(o.stride) * u64::from(e.count);
-                keys += u32::from(e.key as usize == i);
-                spatial += u32::from(e.spatial);
-                fast += u32::from((e.coding & 32) != 0);
-                largest = largest.max(e.count);
+            if use_ruzstd {
+                let d = Decoder::open_ruzstd(&args[2])?;
+                run_info(&d, &args[2])
+            } else {
+                let d = Decoder::open(&args[2])?;
+                run_info(&d, &args[2])
             }
-            let file_size = fs::metadata(&args[2])?.len();
-            let dur = duration_seconds(&d);
-            println!(
-                "WSP{} | {} drawings, {} keys, {} registered | ticks [{}, {}) at {}/{} fps\nstride {}, grid {} x {}, group {}, raw {} bytes, stream {} bytes\n{:.3} seconds, {:.2} MB/min at this mix, largest page {} bytes, {} interleaved tree packets",
-                d.version(),
-                ix.len(),
-                keys,
-                spatial,
-                ix.first().unwrap().timing.frame,
-                ix.last().unwrap().timing.frame + ix.last().unwrap().timing.hold,
-                o.fps_num,
-                o.fps_den,
-                o.stride,
-                o.width,
-                o.height,
-                o.group,
-                bytes,
-                file_size,
-                dur,
-                (file_size as f64) * 60.0 / (1e6 * dur),
-                u64::from(largest) * u64::from(o.stride),
-                fast
-            );
-            Ok(())
         }
         "verify" => {
             if use_ruzstd {

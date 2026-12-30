@@ -1,4 +1,3 @@
-use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::codec::FrameEncoder;
@@ -31,6 +30,9 @@ pub(crate) fn optimize_tree_packet<E: FrameEncoder>(
     packet: &[u8],
     sites: &[Site],
     anchor: Option<&forest::Map>,
+    predecoded_residual: Option<&[u8]>,
+    map_storage: &mut Vec<u8>,
+    models_scratch: &mut Vec<u32>,
     opt: &TreeOptions,
     z: &mut E,
 ) -> Result<TreePacketResult> {
@@ -56,30 +58,27 @@ pub(crate) fn optimize_tree_packet<E: FrameEncoder>(
             at += flen;
         }
 
+        let storage = core::mem::take(map_storage);
         let mut current =
-            forest::Walker::new(grid, &field, None, Some(sites), None, n, split, Vec::new());
-        let self_tree = current.encode_range()?;
+            forest::Walker::new(grid, &field, None, Some(sites), None, n, split, storage);
+        let self_tree = if current.map.build(sites, split) {
+            current.encode_range_prebuilt()?
+        } else {
+            Vec::new()
+        };
         if !self_tree.is_empty() {
             tested = 1;
             duplicates = current.tally.duplicates;
             let mut guided_tree = Vec::new();
             if !key {
                 if let Some(anc) = anchor {
-                    let mut other = forest::Walker::new(
-                        grid,
-                        &field,
-                        Some(anc),
-                        Some(sites),
-                        None,
-                        n,
-                        split,
-                        Vec::new(),
-                    );
-                    guided_tree = other.encode_range()?;
-                    splits = other.tally.splits;
-                    merges = other.tally.merges;
+                    current.reset_walk(Some(anc));
+                    guided_tree = current.encode_range_prebuilt()?;
+                    splits = current.tally.splits;
+                    merges = current.tally.merges;
                 }
             }
+            *map_storage = current.map.tree;
 
             let color = at + 5 * n;
             let c = read_u32(raw, 4) as usize;
@@ -108,9 +107,7 @@ pub(crate) fn optimize_tree_packet<E: FrameEncoder>(
                     b.extend_from_slice(&raw[color..]);
                 }
                 let mut compete = |level: i32| -> Result<()> {
-                    let packed = z.compress(&b, level)?;
-                    if packed.len() < best.len() {
-                        *best = packed;
+                    if z.compress_into_if_smaller(&b, level, best)? {
                         *coding = original_coding | 4 | mode;
                     }
                     Ok(())
@@ -131,15 +128,29 @@ pub(crate) fn optimize_tree_packet<E: FrameEncoder>(
             attempt(&guided_tree, 8, None, z, &mut best, &mut coding)?;
             temporal = best.len() as u64;
 
-            let mut residual = vec![0u8; PLANES * n];
-            for (zlane, &k) in rans::context::RAW_LANES.iter().enumerate() {
-                residual[k * n..(k + 1) * n]
-                    .copy_from_slice(&raw[at + zlane * n..at + (zlane + 1) * n]);
-            }
-            rans::context::decode::<false>(&raw[color..color + c], &mut residual, n, split, None)?;
-            let detail = rans::context::encode::<true>(&residual, n, split, false);
+            let mut local_residual = Vec::new();
+            let residual_slice: &[u8] = if let Some(res) = predecoded_residual {
+                res
+            } else {
+                local_residual.resize(PLANES * n, 0);
+                for (zlane, &k) in rans::context::RAW_LANES.iter().enumerate() {
+                    local_residual[k * n..(k + 1) * n]
+                        .copy_from_slice(&raw[at + zlane * n..at + (zlane + 1) * n]);
+                }
+                rans::context::decode::<false>(
+                    &raw[color..color + c],
+                    &mut local_residual,
+                    n,
+                    split,
+                    Some(models_scratch),
+                )?;
+                &local_residual
+            };
+            let detail = rans::context::encode::<true>(residual_slice, n, split, false);
             attempt(&self_tree, 16, Some(&detail), z, &mut best, &mut coding)?;
             attempt(&guided_tree, 24, Some(&detail), z, &mut best, &mut coding)?;
+        } else {
+            *map_storage = current.map.tree;
         }
     }
 
