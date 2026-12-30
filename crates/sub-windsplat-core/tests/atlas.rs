@@ -1,12 +1,13 @@
 use sub_windsplat_core::atlas::{
     crc32c, decode_atlas, decode_atlas_no_zstd, decode_atlas_planes, decode_atlas_planes_no_zstd,
     encode_atlas, encode_atlas_no_zstd, evaluate_boundary_retention,
-    generate_synthetic_canopy_asset, inspect_atlas, pack_ordered_atlas,
-    pack_ordered_atlas_no_zstd, prune_global_top_k_opacity, prune_local_competition,
-    quaternion_dot_abs, quaternion_to_rotation_matrix, read_atlas_header, rotation_matrix_det,
-    spherical_sort_2d, AtlasOptions, AtlasPredictor, Gaussian3D, PlaneCodec, ATLAS_HEADER_SIZE,
-    FLAG_COMPACT_ROT_8BIT, FLAG_HAS_SH1, FLAG_RANS_PLANES, FLAG_ZSTD_PLANES, MAX_ATLAS_DIM,
-    RAW_3DGS_PLY_BYTES_PER_SPLAT,
+    generate_synthetic_canopy_asset, inspect_atlas, pack_indexed_atlas,
+    pack_indexed_atlas_no_zstd, pack_ordered_atlas, pack_ordered_atlas_no_zstd,
+    prune_global_top_k_opacity, prune_local_competition, quaternion_dot_abs,
+    quaternion_to_rotation_matrix, read_atlas_header, rotation_matrix_det, spherical_sort_2d,
+    spherical_sort_2d_indexed, AtlasOptions, AtlasPredictor, Gaussian3D, PlaneCodec,
+    ATLAS_HEADER_SIZE, FLAG_COMPACT_ROT_8BIT, FLAG_HAS_SH1, FLAG_RANS_PLANES, FLAG_ZSTD_PLANES,
+    MAX_ATLAS_DIM, RAW_3DGS_PLY_BYTES_PER_SPLAT,
 };
 use sub_windsplat_core::MAX_RECORDS;
 
@@ -359,13 +360,34 @@ fn compression_ratio_meets_target_on_synthetic_canopy() {
     );
     assert_eq!(zstd_info.kept_splat_count, 10_000);
 
-    // Verify standalone Stage 3 pack_ordered_atlas matches encode_atlas bit-for-bit.
+    // Verify zero-copy indexed Stage 2+3 matches encode_atlas bit-for-bit.
     let pruned = prune_local_competition(&cloud, &zstd_opts);
-    let kept: Vec<Gaussian3D> = pruned.kept_indices.iter().map(|&i| cloud[i]).collect();
-    let layout = spherical_sort_2d(&kept);
-    let ordered: Vec<Gaussian3D> = layout.order.iter().map(|&i| kept[i]).collect();
-    let (stage3_blob, _) =
-        pack_ordered_atlas(&ordered, layout.width, layout.height, &zstd_opts).unwrap();
+    let indexed_layout = spherical_sort_2d_indexed(&cloud, &pruned.kept_indices);
+    assert_eq!(indexed_layout.order.len(), pruned.kept_indices.len());
+    let mut sorted_in = pruned.kept_indices.clone();
+    sorted_in.sort_unstable();
+    let mut sorted_out = indexed_layout.order.clone();
+    sorted_out.sort_unstable();
+    assert_eq!(sorted_in, sorted_out, "indexed sort must be exact 1-to-1 bijection");
+
+    let (indexed_blob, _) = pack_indexed_atlas(
+        &cloud,
+        &indexed_layout.order,
+        indexed_layout.width,
+        indexed_layout.height,
+        &zstd_opts,
+    )
+    .unwrap();
+    assert_eq!(indexed_blob, zstd_blob);
+
+    let ordered: Vec<Gaussian3D> = indexed_layout.order.iter().map(|&i| cloud[i]).collect();
+    let (stage3_blob, _) = pack_ordered_atlas(
+        &ordered,
+        indexed_layout.width,
+        indexed_layout.height,
+        &zstd_opts,
+    )
+    .unwrap();
     assert_eq!(stage3_blob, zstd_blob);
 
     let rans_opts = AtlasOptions {
@@ -373,8 +395,22 @@ fn compression_ratio_meets_target_on_synthetic_canopy() {
         ..zstd_opts
     };
     let (rans_blob, _) = encode_atlas_no_zstd(&cloud, &rans_opts).unwrap();
-    let (stage3_rans, _) =
-        pack_ordered_atlas_no_zstd(&ordered, layout.width, layout.height, &rans_opts).unwrap();
+    let (indexed_rans, _) = pack_indexed_atlas_no_zstd(
+        &cloud,
+        &indexed_layout.order,
+        indexed_layout.width,
+        indexed_layout.height,
+        &rans_opts,
+    )
+    .unwrap();
+    assert_eq!(indexed_rans, rans_blob);
+    let (stage3_rans, _) = pack_ordered_atlas_no_zstd(
+        &ordered,
+        indexed_layout.width,
+        indexed_layout.height,
+        &rans_opts,
+    )
+    .unwrap();
     assert_eq!(stage3_rans, rans_blob);
     let rans_ratio = (raw_ply_bytes as f64) / (rans_blob.len() as f64);
     assert!(

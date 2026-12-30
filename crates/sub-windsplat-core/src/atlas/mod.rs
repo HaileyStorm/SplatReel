@@ -39,7 +39,7 @@ pub use pack::{
 pub use prune::{
     evaluate_boundary_retention, prune_global_top_k_opacity, prune_local_competition, PruneResult,
 };
-pub use sort::{choose_atlas_dimensions, spherical_sort_2d, AtlasLayout};
+pub use sort::{choose_atlas_dimensions, spherical_sort_2d, spherical_sort_2d_indexed, AtlasLayout};
 pub use wire::{
     crc32c, read_atlas_header, AtlasHeader, AtlasPredictor, PlaneCodec, PlaneId, PlaneTableEntry,
     ATLAS_HEADER_SIZE, ATLAS_MAGIC, ATLAS_VERSION, FLAG_COMPACT_ROT_8BIT, FLAG_HAS_SH1,
@@ -244,6 +244,7 @@ pub fn pack_ordered_atlas_with<E: FrameEncoder>(
 ) -> Result<(Vec<u8>, AtlasInfo)> {
     pack::pack_ordered_atlas(
         ordered,
+        None,
         width,
         height,
         opts,
@@ -278,6 +279,7 @@ pub fn pack_ordered_atlas(
     {
         pack::pack_ordered_atlas_parallel_zstd(
             ordered,
+            None,
             width,
             height,
             opts,
@@ -294,7 +296,74 @@ pub fn pack_ordered_atlas(
     }
 }
 
+/// Stage 3 zero-copy indexed entry point using a caller-supplied [`FrameEncoder`], reading
+/// `splats[order[slot]]` directly without copying `Vec<Gaussian3D>`.
+pub fn pack_indexed_atlas_with<E: FrameEncoder>(
+    splats: &[Gaussian3D],
+    order: &[usize],
+    width: u32,
+    height: u32,
+    opts: &AtlasOptions,
+    encoder: &mut E,
+) -> Result<(Vec<u8>, AtlasInfo)> {
+    pack::pack_ordered_atlas(
+        splats,
+        Some(order),
+        width,
+        height,
+        opts,
+        splats.len() as u32,
+        0,
+        0,
+        0,
+        Some(encoder),
+    )
+}
+
+/// Stage 3 zero-copy indexed entry point for `PlaneCodec::Rans` / `PlaneCodec::Raw`.
+pub fn pack_indexed_atlas_no_zstd(
+    splats: &[Gaussian3D],
+    order: &[usize],
+    width: u32,
+    height: u32,
+    opts: &AtlasOptions,
+) -> Result<(Vec<u8>, AtlasInfo)> {
+    let mut codec = NoZstdCodec;
+    pack_indexed_atlas_with(splats, order, width, height, opts, &mut codec)
+}
+
+/// Stage 3 zero-copy indexed entry point using native `libzstd` (parallelized under `rayon`).
+#[cfg(feature = "zstd")]
+pub fn pack_indexed_atlas(
+    splats: &[Gaussian3D],
+    order: &[usize],
+    width: u32,
+    height: u32,
+    opts: &AtlasOptions,
+) -> Result<(Vec<u8>, AtlasInfo)> {
+    #[cfg(feature = "rayon")]
+    {
+        pack::pack_ordered_atlas_parallel_zstd(
+            splats,
+            Some(order),
+            width,
+            height,
+            opts,
+            splats.len() as u32,
+            0,
+            0,
+            0,
+        )
+    }
+    #[cfg(not(feature = "rayon"))]
+    {
+        let mut codec = ZstdCodec::new()?;
+        pack_indexed_atlas_with(splats, order, width, height, opts, &mut codec)
+    }
+}
+
 /// Execute Stages 1 + 2 + 3 of the AtlasLC pipeline using a caller-supplied [`FrameEncoder`].
+/// Zero-copy across stages (never gathers intermediate `Vec<Gaussian3D>`).
 pub fn encode_atlas_with<E: FrameEncoder>(
     splats: &[Gaussian3D],
     opts: &AtlasOptions,
@@ -312,15 +381,14 @@ pub fn encode_atlas_with<E: FrameEncoder>(
 
     // Stage 1: coarse-cell local-competition pruning.
     let pruned = prune::prune_local_competition(splats, opts);
-    let kept: Vec<Gaussian3D> = pruned.kept_indices.iter().map(|&i| splats[i]).collect();
 
-    // Stage 2: deterministic spherical conditional 2D rank ordering.
-    let layout = sort::spherical_sort_2d(&kept);
-    let ordered: Vec<Gaussian3D> = layout.order.iter().map(|&i| kept[i]).collect();
+    // Stage 2: zero-copy indexed deterministic spherical conditional 2D rank ordering.
+    let layout = sort::spherical_sort_2d_indexed(splats, &pruned.kept_indices);
 
-    // Stage 3: collision-free 2D attribute atlas packing + compression.
+    // Stage 3: zero-copy indexed collision-free 2D attribute atlas packing + compression.
     pack::pack_ordered_atlas(
-        &ordered,
+        splats,
+        Some(&layout.order),
         layout.width,
         layout.height,
         opts,
@@ -354,7 +422,8 @@ pub fn decode_atlas_planes_no_zstd(data: &[u8]) -> Result<DecodedAtlasPlanes> {
 }
 
 /// Encode `splats` into a `WSA1` container using the native `libzstd` backend (or rANS/Raw when
-/// configured in `opts.plane_codec`). Parallelized across independent planes under `rayon`.
+/// configured in `opts.plane_codec`). Zero-copy across Stages 1–3 and parallelized across
+/// independent planes under `rayon`.
 #[cfg(feature = "zstd")]
 pub fn encode_atlas(splats: &[Gaussian3D], opts: &AtlasOptions) -> Result<(Vec<u8>, AtlasInfo)> {
     #[cfg(feature = "rayon")]
@@ -371,11 +440,10 @@ pub fn encode_atlas(splats: &[Gaussian3D], opts: &AtlasOptions) -> Result<(Vec<u
             "Invalid retention_ratio (expected in (0.0, 1.0])",
         )?;
         let pruned = prune::prune_local_competition(splats, opts);
-        let kept: Vec<Gaussian3D> = pruned.kept_indices.iter().map(|&i| splats[i]).collect();
-        let layout = sort::spherical_sort_2d(&kept);
-        let ordered: Vec<Gaussian3D> = layout.order.iter().map(|&i| kept[i]).collect();
+        let layout = sort::spherical_sort_2d_indexed(splats, &pruned.kept_indices);
         pack::pack_ordered_atlas_parallel_zstd(
-            &ordered,
+            splats,
+            Some(&layout.order),
             layout.width,
             layout.height,
             opts,

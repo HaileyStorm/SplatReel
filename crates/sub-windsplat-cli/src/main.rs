@@ -925,10 +925,10 @@ mod atlas_cli {
     use sub_windsplat_core::atlas::{
         decode_atlas, decode_atlas_no_zstd, decode_atlas_planes, decode_atlas_planes_ruzstd,
         decode_atlas_ruzstd, encode_atlas, encode_atlas_no_zstd, evaluate_boundary_retention,
-        generate_synthetic_canopy_asset, inspect_atlas, pack_ordered_atlas,
+        generate_synthetic_canopy_asset, inspect_atlas, pack_indexed_atlas,
         prune_global_top_k_opacity, prune_local_competition, quaternion_dot_abs,
-        quaternion_to_rotation_matrix, rotation_matrix_det, spherical_sort_2d, AtlasOptions,
-        AtlasPredictor, Gaussian3D, PlaneCodec, RAW_3DGS_PLY_BYTES_PER_SPLAT,
+        quaternion_to_rotation_matrix, rotation_matrix_det, spherical_sort_2d_indexed,
+        AtlasOptions, AtlasPredictor, Gaussian3D, PlaneCodec, RAW_3DGS_PLY_BYTES_PER_SPLAT,
         RAW_SH0_BYTES_PER_SPLAT, RAW_SH1_BYTES_PER_SPLAT,
     };
     use sub_windsplat_core::{Result, MAX_RECORDS};
@@ -1985,8 +1985,22 @@ mod atlas_cli {
                 RAW_SH0_BYTES_PER_SPLAT
             };
 
-        // Granular Stage 1 (prune), Stage 2 (spherical sort), and Stage 3 (pack/predict/compress)
-        // timing + collision-free 1-to-1 bijection verification.
+        // Untimed warmup pass so cold allocator, Rayon pool, and thread-local Zstd contexts do not
+        // skew median timings on the first measured iteration.
+        let rans_opts = AtlasOptions {
+            plane_codec: PlaneCodec::Rans,
+            ..opts
+        };
+        {
+            let (warm_wsa, _) = encode_atlas(&cloud, &opts)?;
+            let _ = decode_atlas(&warm_wsa)?;
+            let _ = decode_atlas_ruzstd(&warm_wsa)?;
+            let (warm_rans, _) = encode_atlas_no_zstd(&cloud, &rans_opts)?;
+            let _ = decode_atlas_no_zstd(&warm_rans)?;
+        }
+
+        // Granular zero-copy indexed Stage 1 (prune), Stage 2 (spherical sort), and Stage 3
+        // (pack/predict/compress) timing + collision-free 1-to-1 bijection verification.
         let mut prune_samples = Vec::with_capacity(iters);
         let mut sort_samples = Vec::with_capacity(iters);
         let mut map_prep_samples = Vec::with_capacity(iters);
@@ -1994,40 +2008,45 @@ mod atlas_cli {
         let mut kept_len = 0usize;
         let mut boundary_retained = 0u32;
         let mut boundary_total = 0u32;
-        let mut ordered_ref: Vec<Gaussian3D> = Vec::new();
+        let mut order_ref: Vec<usize> = Vec::new();
         let mut atlas_w = 0u32;
         let mut atlas_h = 0u32;
         for run in 0..iters {
             let t_prep = Instant::now();
             let t_prune = Instant::now();
             let pruned = prune_local_competition(&cloud, &opts);
-            let kept: Vec<Gaussian3D> = pruned.kept_indices.iter().map(|&idx| cloud[idx]).collect();
             prune_samples.push(t_prune.elapsed().as_secs_f64() * 1000.0);
 
             let t_sort = Instant::now();
-            let layout = spherical_sort_2d(&kept);
-            let ordered: Vec<Gaussian3D> = layout.order.iter().map(|&idx| kept[idx]).collect();
+            let layout = spherical_sort_2d_indexed(&cloud, &pruned.kept_indices);
             sort_samples.push(t_sort.elapsed().as_secs_f64() * 1000.0);
             map_prep_samples.push(t_prep.elapsed().as_secs_f64() * 1000.0);
 
             if run == 0 {
-                kept_len = kept.len();
+                kept_len = pruned.kept_indices.len();
                 boundary_retained = pruned.boundary_cells_retained;
                 boundary_total = pruned.boundary_cells_total;
                 atlas_w = layout.width;
                 atlas_h = layout.height;
 
-                let mut seen = vec![false; kept.len()];
+                if layout.order.len() != kept_len {
+                    return Err(err("Spherical sort output length mismatch"));
+                }
+                let mut expected_mask = vec![false; cloud.len()];
+                for &idx in &pruned.kept_indices {
+                    if idx >= cloud.len() || expected_mask[idx] {
+                        return Err(err("Stage 1 prune produced invalid or duplicate index"));
+                    }
+                    expected_mask[idx] = true;
+                }
+                let mut seen = vec![false; cloud.len()];
                 for &idx in &layout.order {
-                    if idx >= kept.len() || seen[idx] {
-                        return Err(err("Spherical sort bijection collision detected"));
+                    if idx >= cloud.len() || !expected_mask[idx] || seen[idx] {
+                        return Err(err("Spherical sort bijection collision or out-of-set index"));
                     }
                     seen[idx] = true;
                 }
-                if !seen.into_iter().all(|v| v) {
-                    return Err(err("Spherical sort bijection missing index"));
-                }
-                ordered_ref = ordered;
+                order_ref = layout.order;
             }
         }
         let prune_ms = median_ms(&mut prune_samples);
@@ -2036,7 +2055,7 @@ mod atlas_cli {
 
         for _ in 0..iters {
             let t = Instant::now();
-            let _ = pack_ordered_atlas(&ordered_ref, atlas_w, atlas_h, &opts)?;
+            let _ = pack_indexed_atlas(&cloud, &order_ref, atlas_w, atlas_h, &opts)?;
             stage3_samples.push(t.elapsed().as_secs_f64() * 1000.0);
         }
         let pack_predict_compress_ms = median_ms(&mut stage3_samples);
@@ -2115,10 +2134,6 @@ mod atlas_cli {
         let gpu_pack_ms = median_ms(&mut gpu_pack_samples);
 
         // Measure pure-Rust `#![no_std]` rANS plane-codec comparison on identical asset/options.
-        let rans_opts = AtlasOptions {
-            plane_codec: PlaneCodec::Rans,
-            ..opts
-        };
         let mut rans_enc_samples = Vec::with_capacity(iters);
         let mut rans_encoded = Vec::new();
         for run in 0..iters {
@@ -2150,7 +2165,8 @@ mod atlas_cli {
         let mut asset_max_pos_err = 0.0f32;
         let mut asset_min_qdot = 1.0f32;
         let mut asset_max_det_err = 0.0f32;
-        for (orig, dec) in ordered_ref.iter().zip(decoded_native.splats.iter()) {
+        for (&orig_idx, dec) in order_ref.iter().zip(decoded_native.splats.iter()) {
+            let orig = &cloud[orig_idx];
             for a in 0..3 {
                 asset_max_pos_err = asset_max_pos_err.max((orig.pos[a] - dec.pos[a]).abs());
             }
