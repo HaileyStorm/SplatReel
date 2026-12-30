@@ -11,17 +11,17 @@ use sub_windsplat_core::{
 
 const HELP: &str = "\
 SubWindSplat 0.6.0  |  lossless animated splat streams (WSP2-WSP6)
-wsp pack OUT.wsp [options] FRAME...
-wsp pack OUT.wsp [options] --timeline SHOT.tsv
-wsp track IN.wsp OUT.wsp [--cut TICK ...] [--level N] [--tight] [--parallel]
-wsp tree IN.wsp OUT.wsp [--level N] [--tight] [--parallel]
-wsp accelerate IN.wsp OUT.wsp [--level N] [--tight] [--no-growth] [--parallel]
-wsp info [--decoder zstd|ruzstd] IN.wsp
-wsp verify [--decoder zstd|ruzstd] IN.wsp
-wsp bench [--decoder zstd|ruzstd] IN.wsp
-wsp extract [--decoder zstd|ruzstd] IN.wsp TICK OUT
-wsp unpack [--decoder zstd|ruzstd] IN.wsp NEW_DIR
-wsp compare IN.wsp LEVEL [--whole] [--temporal]
+sub-windsplat pack OUT.wsp [options] FRAME...
+sub-windsplat pack OUT.wsp [options] --timeline SHOT.tsv
+sub-windsplat track IN.wsp OUT.wsp [--cut TICK ...] [--level N] [--tight] [--parallel]
+sub-windsplat tree IN.wsp OUT.wsp [--level N] [--tight] [--parallel]
+sub-windsplat accelerate IN.wsp OUT.wsp [--level N] [--tight] [--no-growth] [--parallel]
+sub-windsplat info [--decoder zstd|ruzstd] IN.wsp
+sub-windsplat verify [--decoder zstd|ruzstd] IN.wsp
+sub-windsplat bench [--decoder zstd|ruzstd] IN.wsp
+sub-windsplat extract [--decoder zstd|ruzstd] IN.wsp TICK OUT
+sub-windsplat unpack [--decoder zstd|ruzstd] IN.wsp NEW_DIR
+sub-windsplat compare IN.wsp LEVEL [--whole] [--temporal]
 
 Options before the first frame (pack):
   --stride 32|16   bytes per record, default 32
@@ -124,7 +124,7 @@ fn duration_seconds<D: FrameDecoder>(d: &Decoder<FileSource, D>) -> f64 {
 
 fn cmd_pack(args: &[String]) -> Result<()> {
     if args.len() < 4 {
-        return Err(err("Use wsp --help"));
+        return Err(err("Use sub-windsplat --help"));
     }
     let out_path = PathBuf::from(&args[2]);
     let mut o = Options::default();
@@ -557,7 +557,7 @@ fn run_unpack<D: FrameDecoder>(d: &mut Decoder<FileSource, D>, dir: &Path) -> Re
 
 fn cmd_compare(args: &[String]) -> Result<()> {
     if args.len() < 4 || args.len() > 6 {
-        return Err(err("Usage: wsp compare FILE.wsp LEVEL [--whole] [--temporal]"));
+        return Err(err("Usage: sub-windsplat compare FILE.wsp LEVEL [--whole] [--temporal]"));
     }
     let path = PathBuf::from(&args[2]);
     let level: i32 = args[3]
@@ -572,7 +572,7 @@ fn cmd_compare(args: &[String]) -> Result<()> {
         match flag.as_str() {
             "--whole" if !whole => whole = true,
             "--temporal" if !temporal => temporal = true,
-            _ => return Err(err("Usage: wsp compare FILE.wsp LEVEL [--whole] [--temporal]")),
+            _ => return Err(err("Usage: sub-windsplat compare FILE.wsp LEVEL [--whole] [--temporal]")),
         }
     }
 
@@ -794,7 +794,7 @@ fn run() -> Result<()> {
         return Ok(());
     }
     if raw_args.len() < 3 {
-        return Err(err("Use wsp --help"));
+        return Err(err("Use sub-windsplat --help"));
     }
 
     match raw_args[1].as_str() {
@@ -807,6 +807,9 @@ fn run() -> Result<()> {
     }
 
     let (use_ruzstd, args) = strip_decoder_flag(&raw_args)?;
+    if args.len() < 2 {
+        return Err(err("Use sub-windsplat --help"));
+    }
     let cmd = args[1].as_str();
 
     if cmd == "extract" && args.len() == 5 {
@@ -837,7 +840,7 @@ fn run() -> Result<()> {
     }
 
     if args.len() != 3 {
-        return Err(err("Check arguments with wsp --help"));
+        return Err(err("Check arguments with sub-windsplat --help"));
     }
 
     match cmd {
@@ -868,13 +871,13 @@ fn run() -> Result<()> {
                 run_bench(&mut d)
             }
         }
-        _ => Err(err("Use wsp --help")),
+        _ => Err(err("Use sub-windsplat --help")),
     }
 }
 
 fn main() {
     if let Err(e) = run() {
-        eprintln!("wsp: {e}");
+        eprintln!("sub-windsplat: {e}");
         std::process::exit(1);
     }
 }

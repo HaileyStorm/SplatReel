@@ -13,7 +13,7 @@ concurrency:
 jobs:
   check:
     runs-on: linux-amd64
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Check core (no_std, no Zstd backend)
@@ -26,7 +26,7 @@ jobs:
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
           cargo check --locked --no-default-features --features ruzstd -p sub-windsplat-core
-      - name: Check bare-metal & wasm32 no_std targets (when available)
+      - name: Check bare-metal & wasm32 targets (when available)
         run: |
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
@@ -36,18 +36,26 @@ jobs:
           fi
           if printf '%s\n' "$targets" | grep -Fx 'wasm32-unknown-unknown' >/dev/null; then
             cargo check --locked --no-default-features --features ruzstd -p sub-windsplat-core --target wasm32-unknown-unknown
+            cargo check --locked -p sub-windsplat-wasm --target wasm32-unknown-unknown
+            cargo clippy --locked -p sub-windsplat-wasm --target wasm32-unknown-unknown -- -D warnings
           fi
       - name: Check core (all features)
         run: |
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
           cargo check --locked --all-features -p sub-windsplat-core
+      - name: Check FFI (no-default-features & ruzstd-only feature sets)
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          cargo check --locked --no-default-features -p sub-windsplat-ffi
+          cargo check --locked --no-default-features --features ruzstd -p sub-windsplat-ffi
       - name: Clippy
         run: |
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
           cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-      - name: Test (default features)
+      - name: Test (default features — core, cli, ffi, wgpu WGSL naga validation, wasm)
         run: |
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
@@ -57,3 +65,39 @@ jobs:
           set -euo pipefail
           export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
           cargo test --locked --workspace --all-features
+      - name: C99 FFI dynamic link smoke test
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          target_dir="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+          cargo build --locked -p sub-windsplat-cli --bin sub-windsplat
+          cargo build --locked -p sub-windsplat-ffi
+          bin_dir="${target_dir}/debug"
+          smoke_dir="${RUNNER_TEMP:-/tmp}/subwindsplat-ci-c-smoke"
+          rm -rf "${smoke_dir}"
+          mkdir -p "${smoke_dir}/lib"
+          ver="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
+          major="${ver%%.*}"
+          cp "${bin_dir}/libsub_windsplat.so" "${smoke_dir}/lib/libsub_windsplat.so.${ver}"
+          ln -s "libsub_windsplat.so.${ver}" "${smoke_dir}/lib/libsub_windsplat.so.${major}"
+          ln -s "libsub_windsplat.so.${major}" "${smoke_dir}/lib/libsub_windsplat.so"
+          python3 - "${smoke_dir}" <<'PY'
+          import os, sys
+          out = sys.argv[1]
+          for f in range(3):
+              data = bytes(((i * 31 + f * 17) & 0xff) for i in range(32 * 64))
+              with open(os.path.join(out, f"frame{f}.splat"), "wb") as fh:
+                  fh.write(data)
+          PY
+          "${bin_dir}/sub-windsplat" pack "${smoke_dir}/sample.wsp" \
+            --stride 32 --grid 128 128 --fps 24 --level 3 \
+            "${smoke_dir}/frame0.splat" "${smoke_dir}/frame1.splat" "${smoke_dir}/frame2.splat"
+          cc -std=c99 -Wall -Wextra -Werror -pedantic \
+            packaging/smoke_c_ffi.c \
+            -Icrates/sub-windsplat-ffi/include \
+            -L"${smoke_dir}/lib" \
+            -Wl,-rpath,"${smoke_dir}/lib" \
+            -lsub_windsplat \
+            -o "${smoke_dir}/smoke_c_ffi"
+          "${smoke_dir}/smoke_c_ffi" "${smoke_dir}/sample.wsp" "${smoke_dir}/frame0.splat"
+          rm -rf "${smoke_dir}"

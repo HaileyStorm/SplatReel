@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+readme = "../../README.md"
+keywords = ["windsplat", "splat", "codec", "no-std", "lossless"]
+categories = ["multimedia", "compression", "no-std"]
 
 [features]
 default = ["std", "zstd"]

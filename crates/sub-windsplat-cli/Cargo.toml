@@ -7,6 +7,14 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+readme = "../../README.md"
+keywords = ["windsplat", "splat", "codec", "cli"]
+categories = ["command-line-utilities", "multimedia", "compression"]
+default-run = "sub-windsplat"
+
+[[bin]]
+name = "sub-windsplat"
+path = "src/bin/sub-windsplat.rs"
 
 [[bin]]
 name = "wsp"

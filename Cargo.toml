@@ -3,6 +3,9 @@ resolver = "2"
 members = [
     "crates/sub-windsplat-core",
     "crates/sub-windsplat-cli",
+    "crates/sub-windsplat-ffi",
+    "crates/sub-windsplat-wgpu",
+    "crates/sub-windsplat-wasm",
 ]
 
 [workspace.package]

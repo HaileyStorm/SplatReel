@@ -1,0 +1,12 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: sub-windsplat
+Description: SubWindSplat C99 lossless animated splat codec (WSP2-WSP6)
+URL: https://git.exil.es/algo/SubWindSplat
+Version: @VERSION@
+Libs: -L${libdir} -lsub_windsplat
+Libs.private: -lpthread -ldl -lm
+Cflags: -I${includedir}

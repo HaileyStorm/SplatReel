@@ -1,0 +1,22 @@
+[package]
+name = "sub-windsplat-wgpu"
+description = "Portable wgpu WGSL GPU compute reconstructor for the WindSplat (WSP6) lossless animated splat codec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["windsplat", "splat", "codec", "wgpu", "wgsl"]
+categories = ["compression", "graphics", "rendering"]
+
+[dependencies]
+bytemuck = { version = "1.24", features = ["derive"] }
+sub-windsplat-core = { version = "0.6.0", path = "../sub-windsplat-core", default-features = false }
+wgpu = "24"
+
+[dev-dependencies]
+naga = { version = "24", features = ["wgsl-in"] }
+pollster = "0.4"
+sub-windsplat-core = { version = "0.6.0", path = "../sub-windsplat-core", features = ["std", "zstd", "ruzstd"] }

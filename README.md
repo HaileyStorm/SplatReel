@@ -9,7 +9,10 @@ SubWindSplat is a bit-exact, `#![no_std]` + `alloc` Rust port of the **WindSplat
 ## Crates
 
 - **`sub-windsplat-core`** (`sub_windsplat_core`): `#![no_std]` + `alloc` library for the full WindSplat codec stack. It supports `WSP2` ordered and spatial streams, `WSP3` two-layer lattice coding (9-model rANS and DP planner), and `WSP4` persistent trajectory tracking (41-model context rANS). It also supports `WSP5` footprint quadtrees (100-model detail rANS) and `WSP6` 8-state batched binary rANS with `ComputeSite` / `ComputePatch` GPU feeders.
-- **`sub-windsplat-cli`** (`wsp`): command-line tool (`pack`, `track`, `tree`, `accelerate`, `info`, `verify`, `bench`, `extract`, `unpack`, `compare`).
+- **`sub-windsplat-cli`** (`sub-windsplat` / `wsp`): command-line tool (`pack`, `track`, `tree`, `accelerate`, `info`, `verify`, `bench`, `extract`, `unpack`, `compare`).
+- **`sub-windsplat-ffi`** (`libsub_windsplat`): panic-safe C99 FFI shared and static libraries (`cdylib` + `staticlib` + `rlib`) with `include/sub_windsplat.h`, ELF `SONAME` (`libsub_windsplat.so.0`), and `pkg-config` metadata.
+- **`sub-windsplat-wgpu`** (`sub_windsplat_wgpu`): portable baseline WGSL GPU compute reconstructor (`wgpu`) implementing 3-level hierarchical segmented scans, 19-bit stable LSD radix sort, last-wins `ComputePatch` replay, and zero-copy GPU output packing.
+- **`sub-windsplat-wasm`** (`sub_windsplat_wasm`): pure-Rust `#![no_std]`-backed WebAssembly (`wasm-bindgen`) decoder with zero C dependencies.
 
 ## Bit-Exact Determinism and Interop
 
@@ -106,6 +109,20 @@ wsp pack out3.wsp --stride 16 --grid 1280 800 --lattice --group 4 --motion --lev
 wsp track out3.wsp out4.wsp --level 9 --parallel
 wsp tree out4.wsp out5.wsp --level 9 --parallel
 wsp accelerate out5.wsp out6.wsp --level 9 --parallel
+```
+
+## Debian Packages & C99 FFI
+
+Release tags publish three Debian packages:
+
+- **`sub-windsplat`**: `/usr/bin/sub-windsplat` CLI binary and documentation.
+- **`libsubwindsplat0`**: shared C99 FFI runtime library (`libsub_windsplat.so.0`, `Multi-Arch: same`).
+- **`libsubwindsplat-dev`**: `/usr/include/sub_windsplat.h`, static archive `libsub_windsplat.a`, development symlink, and `sub-windsplat.pc`.
+
+Compile and link a C99 program against the installed library with `pkg-config`:
+
+```bash
+cc -std=c99 -Wall -Wextra -Werror -pedantic my_app.c $(pkg-config --cflags --libs sub-windsplat) -o my_app
 ```
 
 ## Acknowledgements

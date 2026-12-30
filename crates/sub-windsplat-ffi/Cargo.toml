@@ -1,0 +1,24 @@
+[package]
+name = "sub-windsplat-ffi"
+description = "C99 FFI bindings (cdylib + staticlib) for SubWindSplat lossless animated splat streams"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["windsplat", "splat", "codec", "ffi", "c99"]
+categories = ["multimedia", "compression", "api-bindings"]
+
+[lib]
+name = "sub_windsplat"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = ["zstd", "ruzstd"]
+zstd = ["sub-windsplat-core/zstd"]
+ruzstd = ["sub-windsplat-core/ruzstd"]
+
+[dependencies]
+sub-windsplat-core = { version = "0.6.0", path = "../sub-windsplat-core", default-features = false, features = ["std"] }
