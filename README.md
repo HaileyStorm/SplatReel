@@ -22,9 +22,9 @@ Speeds are in-memory codec throughput on a Ryzen 9 7900X with 12 CPU threads. Th
 | [Moon tide](https://haileystorm.github.io/splatreel/#moon) | [Koi pond](https://haileystorm.github.io/splatreel/#koi) | [Portrait](https://haileystorm.github.io/splatreel/#portrait) |
 |:--:|:--:|:--:|
 | [![Glowing jellyfish](demo/assets/moon.webp)](https://haileystorm.github.io/splatreel/#moon) | [![Koi among water lilies](demo/assets/koi.webp)](https://haileystorm.github.io/splatreel/#koi) | [![Three views of one synthetic face](demo/assets/portrait.webp)](https://haileystorm.github.io/splatreel/#portrait) |
-| 3D light · 8.32× | Screen space · 14.86× | Video to 3D splats · 11.32× |
+| Procedural 3D splats · 8.32× | Procedural screen-space splats · 14.86× | One video + GNM Lite · 11.32× |
 
-Scrub to a drawing, switch to **Centers** or **Depth**, then choose **Inspect** and pick a splat to see its exact bytes. The portrait shows three views of one set of splats fitted from a [synthetic video](demo/assets/NOTICE.txt).
+Scrub to a drawing, switch to **Centers** or **Depth**, then choose **Inspect** and pick a splat to see its exact bytes. The three portrait views share one fit. The fitter used the first frame for head shape and inferred depth from tracked landmarks. No demo used a separate depth map, mask or reference file. [See all demo inputs](demo/README.md#demo-inputs).
 
 [Desktop and held-out results](bench/desktop.md) · [Fitting quality](bench/fitting.md) · [Codec comparisons](bench/README.md) · [Stills vs. sequences](bench/stills.csv) · [How it works](docs/design.md) · [Format and Rust API](docs/format.md) · [Browser API](docs/web.md)
 
