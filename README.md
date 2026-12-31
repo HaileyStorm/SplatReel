@@ -2,7 +2,7 @@
 
 **SplatReel turns images and video into Gaussian splats, then compresses the fitted splats losslessly for seekable playback.** Supply a reference drawing or keyframes to guide the fit, start from the pixels alone, or pack your own splats directly.
 
-On **400 frames fitted from video** with depth and a tracked subject, SplatReel packed **1.04 GB of 3D splats into 88.31 MB** (11.75×). On the bridge shot, tracking the person on the right raised [subject detail from 35.3 to 47.6 dB](bench/guides.md) in the screen-space fit. The file grew from 10.24 to 11.41 MB.
+On **400 frames fitted from video** with depth and a tracked subject, SplatReel packed **1.04 GB of 3D splats into 66.98 MB** (15.49×) with `--best`. The [faster adaptive encoder](bench/guides.md#full-scene-depth-and-compression) stored the same splats in 79.92 MB at 3,880 MB/s. On the bridge shot, tracking the person on the right raised [subject detail from 35.3 to 47.6 dB](bench/guides.md) in the screen-space fit. The file grew from 10.24 to 11.41 MB.
 
 On **21 game and film animations**, SplatReel stored **114.52 MB in 15.62 MB** with `--best`. Every one of the 887 drawings decoded byte-for-byte, in painter order, with its original timing and camera values.
 

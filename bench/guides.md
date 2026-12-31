@@ -77,13 +77,22 @@ compared byte for byte. These runs include all 400 frames, with
 
 | Profile | Complete bytes | Ratio | Encode MB/s | Decode MB/s |
 |---|---:|---:|---:|---:|
-| Best | 88,310,920 | 11.75× | 542 | 12,176 |
-| Human | 89,434,498 | 11.60× | 1,351 | 12,011 |
+| Best | 66,979,509 | 15.49× | 648 | 4,405 |
+| Human | 77,504,197 | 13.39× | 1,583 | 6,707 |
+| Adaptive | 79,916,012 | 12.99× | 3,880 | 6,142 |
 | Ordered | 196,075,750 | 5.29× | 3,551 | 9,871 |
 
 These profiles encode the same already-fitted geometry and color. The
 benchmark reads the human-profile files first and treats their keys as
 cuts. The [21-animation corpus](desktop.md) covers other kinds of splats.
+
+Use adaptive for fast encoding and best when size matters more than
+decode speed. Best stores depth separately when the original splats
+follow the tile order of the registered color fit. It saved 24.2% over
+the [earlier projected-cell encoding](https://github.com/HaileyStorm/SplatReel/blob/b6ca84e/bench/scene-codec.csv)
+on the same inputs (88,310,920 bytes), with a decode cost. That earlier
+best run decoded at 12,176 MB/s. The ordered transform is unchanged,
+so its row uses the original run. Throughput varies with system load.
 
 The depth model gives each frame a relative ordering. We mapped its 1st
 and 99th percentiles to a virtual range of 800–1,200 mm. To check temporal

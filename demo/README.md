@@ -57,6 +57,10 @@ python3 demo/source/pack.py portrait target/examples --video bench/data/set_02.m
 node demo/source/render.mjs target/examples
 ```
 
+The published portrait is the exact file used for the playback benchmarks.
+The current `--best` encoder can [pack those same records in 8.08 MB](../bench/desktop.md#stills-and-animation)
+using projected tiles. The rendered frames are unchanged.
+
 Pass scene names after the directory to [render](source/render.mjs) only those scenes. Rendering consumes the files in that directory and needs no generator, model or source video.
 
 ## Credits

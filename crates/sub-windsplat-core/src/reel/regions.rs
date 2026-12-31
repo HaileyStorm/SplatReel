@@ -85,7 +85,7 @@ pub(super) fn improve(
     lens: [f32; 4],
 ) -> Result<Packet> {
     let w = o.stride as usize;
-    if matches!(whole.0, REPEAT | super::PROJECTED)
+    if matches!(whole.0, REPEAT | super::PROJECTED | super::TILED)
         || src.len() < 2 * BLOCK * w
         || whole.1.len() <= 2 * (HEADER + 1)
     {
@@ -102,8 +102,8 @@ pub(super) fn improve(
         let end = pair[1] * w;
         let part = &src[start..end];
         let key = base.get(start..end.min(base.len())).unwrap_or_default();
-        let first = compress(part, key, o, z, prior)?;
-        let (kind, payload, delta) = trials::improve(part, key, w, z, first, true, lens)?;
+        let first = compress(part, key, o, z, prior, lens)?;
+        let (kind, payload, delta) = trials::improve(part, key, o, z, first, true)?;
         if packet.len() + HEADER + payload.len() >= whole.1.len() {
             return Ok(whole);
         }

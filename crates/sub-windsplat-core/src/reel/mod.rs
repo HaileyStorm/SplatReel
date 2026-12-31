@@ -49,6 +49,7 @@ const PATCH: u32 = 8;
 const VERTEX: u32 = 9;
 const REGIONS: u32 = 10;
 const PROJECTED: u32 = 11;
+const TILED: u32 = 12;
 
 /// Pack fitted drawings without changing the bytes or order. Every source cut
 /// begins an independent group; individual packets may also be independent.
@@ -252,12 +253,12 @@ fn encode_impl(
         let (coding, packet, depends) = if ordered {
             ordered_packet(src, base, width, z)?
         } else {
-            let pick = compress(src, base, o, z, &prior)?;
+            let pick = compress(src, base, o, z, &prior, e.timing.lens)?;
             if best {
-                let whole = trials::improve(src, base, width, z, pick, true, e.timing.lens)?;
+                let whole = trials::improve(src, base, o, z, pick, true)?;
                 regions::improve(src, base, o, z, &prior, whole, e.timing.lens)?
             } else if matches!(profile, Profile::Human(_)) {
-                trials::improve(src, base, width, z, pick, false, e.timing.lens)?
+                trials::improve(src, base, o, z, pick, false)?
             } else {
                 pick
             }
@@ -327,6 +328,7 @@ fn compress(
     o: &Options,
     z: &mut ZstdCodec,
     prior: &[[u8; 4]],
+    lens: [f32; 4],
 ) -> Result<(u32, Vec<u8>, bool)> {
     if src == base {
         return Ok((REPEAT, vec![0], true));
@@ -339,6 +341,15 @@ fn compress(
     };
     if !runs.is_empty() && runs.len() * 16 < src.len() {
         return Ok((RUNS, runs, true));
+    }
+    if w == 32 {
+        let cells = projected::encode(src, lens, z)?;
+        if !cells.is_empty() {
+            if !runs.is_empty() && runs.len() < cells.len() {
+                return Ok((RUNS, runs, true));
+            }
+            return Ok((PROJECTED, cells, false));
+        }
     }
     let (mut coding, mut packet) = if w == 16 {
         (RELIEF, relief::encode(src, o, z, prior)?)
@@ -612,7 +623,7 @@ fn valid_kind(code: u32, stride: u32, len: u32, raw: u32, base: u32) -> bool {
         RELIEF => stride == 16,
         WIDE | PATCH | VERTEX => stride == 32,
         MOTION => stride == 32 && base != 0,
-        SCAN | PROJECTED => stride == 32 && base == 0,
+        SCAN | PROJECTED | TILED => stride == 32 && base == 0,
         REPEAT => base == raw && len == 1,
         RUNS => base != 0,
         _ => false,
@@ -668,6 +679,7 @@ impl Inverse<'_> {
             MOTION => motion::decode(p, base, n, z, out)?,
             VERTEX => vertex::decode(p, base, n, z, out)?,
             PROJECTED => projected::decode(p, n, self.lens, z, out)?,
+            TILED => projected::decode_tiled(p, n, self.lens, self.options, z, self.surface, out)?,
             PATCH => patch::decode(p, base, n, z, out)?,
             _ => return Err(Error::Invalid("SplatReel coding")),
         }

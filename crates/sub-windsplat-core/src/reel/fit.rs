@@ -509,16 +509,25 @@ pub fn fit_scene(
     Ok(out)
 }
 
-fn project_cell(
-    out: &mut Vec<u8>,
-    p: Point,
-    z: f32,
-    [fx, fy, cx, cy]: [f32; 4],
-    alpha: u8,
-) -> Result<()> {
-    let x = f32::from(p.x) / 16.;
-    let y = f32::from(p.y) / 16.;
-    let radius = (f32::from(p.major) / 20.) * 0.55 * z / fx;
+fn project_cell(out: &mut Vec<u8>, p: Point, z: f32, lens: [f32; 4], alpha: u8) -> Result<()> {
+    let x = u32::from(p.x >> 3);
+    let y = u32::from(p.y >> 3);
+    let geometry = projection(x, y, z, lens)?;
+    for value in geometry {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out.extend_from_slice(&[p.r, p.g, p.b, alpha, 255, 128, 128, 128]);
+    Ok(())
+}
+
+// Shared by the fitter and the exact millimetre predictor. Keep the
+// floating-point operation order identical across native and Wasm.
+#[inline]
+pub(super) fn projection(x: u32, y: u32, z: f32, [fx, fy, cx, cy]: [f32; 4]) -> Result<[f32; 6]> {
+    let side = 1u32 << (x | 8).trailing_zeros();
+    let x = x as f32 * 0.5;
+    let y = y as f32 * 0.5;
+    let radius = side as f32 * 0.55 * z / fx;
     let xyz = [(x - cx) * z / fx, (y - cy) * z / fy, z];
     let scale = [radius, radius * (fx / fy), radius * 0.4];
     check(
@@ -540,11 +549,7 @@ fn project_cell(
             v
         }
     };
-    let pos = xyz.map(|x| snap(x, step));
-    let radii = scale.map(|s| snap(s, step / 32.).max(step / 32.));
-    for value in pos.into_iter().chain(radii) {
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-    out.extend_from_slice(&[p.r, p.g, p.b, alpha, 255, 128, 128, 128]);
-    Ok(())
+    let [x, y, z] = xyz.map(|x| snap(x, step));
+    let [a, b, c] = scale.map(|s| snap(s, step / 32.).max(step / 32.));
+    Ok([x, y, z, a, b, c])
 }

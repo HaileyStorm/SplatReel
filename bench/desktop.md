@@ -93,10 +93,12 @@ file was reopened and its records compared byte for byte.
 How much grouping helps depends on the drawing. For the 100-frame
 [synthetic portrait, set 02](https://github.com/google/GNM/blob/aa3c1150a8b0ab75304cd8784a840accb5a47f0c/gnm/prediction/fitter/sample_data/README.md),
 384 × 480 at 10 Hz with the frame-zero neutral shape held, the
-100,996,192 fitted bytes occupied 8,928,928 bytes as separate files
-and 8,924,968 bytes together. Each drawing used independent projected
-cells. The difference is exactly 99 file headers. This is a separate
-video-fitting example, outside the 21 clips.
+100,996,192 fitted bytes occupied 8,084,292 bytes as separate files
+and 8,080,332 bytes together with `--best`. Each drawing used independent
+projected tiles. The difference is exactly 99 file headers. This is a
+separate video-fitting example, outside the 21 clips. The [gallery](../demo/README.md)
+retains the 8,924,968-byte projected-cell file used for the rendering
+measurements below. Both files decode to the same records and cameras.
 
 ## New inputs
 

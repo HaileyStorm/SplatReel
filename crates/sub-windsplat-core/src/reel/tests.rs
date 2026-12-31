@@ -214,3 +214,54 @@ fn mixed_static_and_projected_regions_survive_seek_and_reject_nesting() -> Resul
     assert!(Decoder::new(&data)?.decode(1).is_err());
     Ok(())
 }
+
+#[test]
+fn projected_depth_tiles_preserve_words_and_reject_bad_lengths() -> Result<()> {
+    let o = Options {
+        width: 127,
+        height: 93,
+        ..Options::default()
+    };
+    let lens = [793.25, 843.75, 61.5, 48.25];
+    let mut rgba = Vec::new();
+    let mut z = Vec::new();
+    for y in 0..o.height {
+        for x in 0..o.width {
+            let v = (x * 37 + y * 11) as u8;
+            rgba.extend_from_slice(&[
+                v,
+                v.wrapping_add(60),
+                v / 2,
+                if x % 19 == 0 { 0 } else { 255 },
+            ]);
+            z.push((800 + x + y * 2) as u16);
+        }
+    }
+    let mut frame = Drawing {
+        timing: Timing {
+            lens,
+            ..Timing::default()
+        },
+        records: fit_scene(o.width, o.height, &rgba, &z, lens, FitGuides::default())?,
+        cut: true,
+    };
+    // Force both forms through their inverse, independent of the size vote.
+    let mut codec = ZstdCodec::new()?;
+    let n = frame.records.len() / 32;
+    let flat = projected::encode(&frame.records, lens, &mut codec)?;
+    let mut tile = projected::tile(&flat, n, &o, &mut codec)?;
+    let mut out = Vec::new();
+    let mut surface = relief::Scratch::default();
+    projected::decode_tiled(&tile, n, lens, &o, &mut codec, &mut surface, &mut out)?;
+    assert_eq!(out, frame.records);
+    tile[..4].fill(255);
+    assert!(
+        projected::decode_tiled(&tile, n, lens, &o, &mut codec, &mut surface, &mut out).is_err()
+    );
+    // A single, one-bit change in a late radius must survive any fallback.
+    let last = frame.records.len() - 32;
+    frame.records[last + 12] ^= 1;
+    let file = encode_best(&o, core::slice::from_ref(&frame))?;
+    assert_eq!(Decoder::new(&file)?.decode(0)?, frame.records);
+    Ok(())
+}

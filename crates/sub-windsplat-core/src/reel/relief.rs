@@ -1094,6 +1094,36 @@ impl Scratch {
         out: &mut Vec<u8>,
         prior: &[[u8; 4]],
     ) -> Result<()> {
+        let ink = self.restore(packet, count, o, z, prior)?;
+        scatter(&self.points, ink, count, out, &mut self.histogram)
+    }
+
+    // Projected tiles have no overlays or depth ordering. Hand their
+    // restored cells directly to the camera predictor, avoiding an extra
+    // 16-byte serialization, copy and unpack for every record.
+    pub(super) fn cells(
+        &mut self,
+        packet: &[u8],
+        count: usize,
+        o: &Options,
+        z: &mut ZstdCodec,
+    ) -> Result<&[Point]> {
+        let ink = self.restore(packet, count, o, z, &[])?;
+        check(
+            ink.is_empty() && self.points.len() == count,
+            "SplatReel projected layers",
+        )?;
+        Ok(&self.points)
+    }
+
+    fn restore(
+        &mut self,
+        packet: &[u8],
+        count: usize,
+        o: &Options,
+        z: &mut ZstdCodec,
+        prior: &[[u8; 4]],
+    ) -> Result<Vec<Point>> {
         check(packet.len() > 4, "SplatReel surface header")?;
         let (header, mut body) = packet[4..]
             .split_at_checked(read_u32(packet, 0) as usize)
@@ -1112,9 +1142,9 @@ impl Scratch {
             planes,
             top,
             colors,
-            histogram,
             tables,
             selectors,
+            ..
         } = self;
 
         raw.resize(len as usize, 0);
@@ -1241,11 +1271,10 @@ impl Scratch {
                 predict::<true, false>(points, planes, 0, flat, palette, top)
             }
         }
-        let ink = if edges {
-            get_ink(points, overlay, count - n)?
+        if edges {
+            get_ink(points, overlay, count - n)
         } else {
-            Vec::new()
-        };
-        scatter(points, ink, count, out, histogram)
+            Ok(Vec::new())
+        }
     }
 }

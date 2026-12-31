@@ -26,17 +26,20 @@ the fitter can reproject that shape onto the current landmarks and test
 the alignment. These fits do not jointly reconstruct all objects from
 every view of a scene.
 
-For a textured portrait, projecting a splat center into the camera often
-recovers a half-pixel cell. The cell predicts the center and scale from
-depth. The encoder computes the small corrections, reconstructs the
-candidate and compares all the float bits before using it. Other inputs
-retain their own geometry and order.
+For a textured portrait or a depth-guided scene, projecting a splat center
+into the camera often recovers a half-pixel cell. The encoder tries
+integer millimetres first, then a binary grid with small corrections.
+It reconstructs the center and scales and checks all six float bit
+patterns. When the cells follow tile order, `--best` can encode depth
+separately and use the registered drawing codec for layout and color.
+Other inputs retain their own geometry and order.
 
 ## Picking a predictor
 
 In the default profile the encoder checks layout and estimates costs on
-small samples. The ordered profile only compares byte predictors. The
-human profile adds a coherent pose fit and tests projected cells. With
+small samples. It recognizes projected cells automatically. The ordered
+profile only compares byte predictors. The human profile adds a coherent
+pose fit and tries stronger compression. With
 `--best`, the encoder measures the candidate payloads. Unchanged ends of
 a drawing and changes in which bytes vary between records or across time
 suggest up to four contiguous regions. The encoder can use a different

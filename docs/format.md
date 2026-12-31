@@ -69,6 +69,7 @@ checked during playback. Checksums detect damage, not deliberate forgery.
 | 9 | Vertex | [vertex.rs](../crates/sub-windsplat-core/src/reel/vertex.rs): literal mantissa bytes and a proportional scale model. 32-byte records only. |
 | 10 | Regions | [regions.rs](../crates/sub-windsplat-core/src/reel/regions.rs) splits one drawing into two to four runs in painter order. Each uses a non-regional packet kind. |
 | 11 | Projected cells | [projected.rs](../crates/sub-windsplat-core/src/reel/projected.rs) predicts 32-byte camera-space splats from pixel cells and depths. Independent only. |
+| 12 | Projected tiles | A Zstd depth stream plus a surface packet for the projected cells and colors. Independent 32-byte drawings only. |
 
 Kinds 3, 4, 6, 7 and 8 each use one Zstd frame. For details such as control
 codes and plane order see the linked encoder/decoder pairs. Angular steps
@@ -164,21 +165,35 @@ and the concatenated record bytes. A seek still needs at most one key.
 
 ### Projected cells
 
-A projected packet is one Zstd frame containing 12 byte planes of length
+Kind 11 is one Zstd frame containing 10 or 12 byte planes of length
 *n*. The first four planes contain little-endian differences of a u32
-cell index. The next two encode differences of a u16 depth in grid units.
-Accumulate each starting at zero with modular addition. Plane 6 gives
-the biased binary32 exponent of a power-of-two unit `u` (40 through 200).
-Plane 7 stores five base-three corrections. Planes 8–11 hold byte deltas
-of green, red minus green, blue minus green and opacity, all modulo 256.
+cell index. The next two contain little-endian differences of a u16
+depth, with zigzag coding in the 10-plane form. Accumulate each starting
+at zero with modular addition. The last four planes hold byte deltas of
+green, red minus green, blue minus green and opacity, all modulo 256.
 The stored quaternion is always the byte tuple `255 128 128 128`.
 
 The cell index uses 26 bits. Bits 17–25 are the tile row, 8–16 the column,
 and 0–7 the Morton position inside an 8 × 8 tile at half-pixel resolution,
 X in the even bits. Let the resulting global half-pixel coordinates be X
 and Y, and the decoded positive depth integer be D. Use the lens values
-as `fx fy cx cy`, with both focal lengths positive. For a cell of side
-`s = 1 << trailing_zeros(X | 8)`, compute `r = 17.6 * s * D`. Predict the
+as `fx fy cx cy`, with both focal lengths positive. The cell side is
+`s = 1 << trailing_zeros(X | 8)`.
+
+**Millimetres (10 planes).** Undo zigzag on the u16 depth difference
+with `(d >> 1) XOR -(d & 1)`. Set Z to `D / 1000` in binary32. Apply
+the same [projection and grid rounding](../crates/sub-windsplat-core/src/reel/fit.rs)
+as the scene fitter. Take X and Y in pixels by halving the cell coordinates,
+subtract the principal point, multiply by Z, then divide by the matching
+focal length. For the scales use `a = s * 0.55 * Z / fx`, `a * (fx / fy)`
+and `a * 0.4`. Round positions to the power of two at or below
+`0.125 * Z / max(fx, fy, 1)` and scales to 1/32 of that step, ties
+away from zero. Clamp scales to at least one scale step. Use the unsnapped
+component when the snapped result would be nonfinite.
+
+**Corrected grid (12 planes).** Plane 6 gives the biased binary32
+exponent of a power-of-two unit `u` (40 through 200). Plane 7 stores
+five base-three corrections. Compute `r = 17.6 * s * D`. Predict the
 following five values in binary32 and round to nearest integer, ties away
 from zero.
 
@@ -197,16 +212,28 @@ Write XYZ and the three scales as little-endian binary32 followed by RGBA
 and quaternion bytes. The encoder checks each bit pattern and falls back
 if the model cannot recover it exactly.
 
+**Projected tiles (kind 12).** A little-endian u32 gives the byte
+length of the following Zstd frame. That frame holds only the two
+millimetre planes or four corrected-grid depth planes from kind 11.
+The remaining bytes form one [surface packet](#surface-packet) with the
+same dimensions and count, no shared field or overlays, and registered
+depth 32768 throughout. Get X and Y by shifting the registered coordinates
+right three bits. Consume the restored cells in tile order. Reconstruct
+the six floats from the depth stream and use each cell's RGBA with the
+fixed quaternion. The encoder checks for disjoint cells already in that
+order and compares the total packet size before selecting this form.
+
 ### Encoder choices
 
-* **Adaptive** checks the record layout and tests a sample of byte lanes.
+* **Adaptive** checks the record layout, recognizes projected cells
+  and tests a sample of byte lanes.
   It avoids an affine motion fit on grid-aligned coordinate sequences.
 * **Ordered** uses inexpensive spatial and temporal masks and can run the
   byte-plane transform on CUDA or WebGPU. It costs more space on many clips.
-* **Human** compares the normal candidate with coherent motion and projected
-  cells when eligible. It also tries a stronger entropy setting.
+* **Human** compares the normal candidate with coherent motion when
+  eligible. It also tries a stronger entropy setting.
 * **Best** compares actual packet lengths, including the human and ordered
-  candidates. Changes in byte-lane activity and unchanged ends of a drawing
+  candidates and eligible projected tiles. Changes in byte-lane activity and unchanged ends of a drawing
   suggest contiguous regions. A split wins only after all region headers
   are charged. Whole-file comparisons account for the shared field and
   changes in the ordered writer's key schedule. This is a bounded search.
