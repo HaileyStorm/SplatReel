@@ -1,6 +1,6 @@
 [package]
 name = "sub-windsplat-core"
-description = "SubWindSplat: bit-exact no_std + alloc Rust implementation of the WindSplat (WSP2-WSP6) lossless animated splat codec"
+description = "Lossless SplatReel animation codec and bit-exact no_std + alloc WindSplat (WSP2-WSP6) implementation"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

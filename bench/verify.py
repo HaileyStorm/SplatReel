@@ -17,7 +17,7 @@ def digest(folder):
 
 
 def verify(exe, source, temp):
-    serial, threaded = temp / "serial.flux", temp / "parallel.flux"
+    serial, threaded = temp / "serial.sreel", temp / "parallel.sreel"
     call(exe, "encode", source, serial)
     call(exe, "--parallel", "encode", source, threaded)
     data = serial.read_bytes()
@@ -35,7 +35,7 @@ def verify(exe, source, temp):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("flux", type=Path)
+    ap.add_argument("splatreel", type=Path)
     ap.add_argument("inputs", type=Path)
     ap.add_argument("csv", type=Path)
     ap.add_argument("--only", nargs="+")
@@ -46,6 +46,6 @@ if __name__ == "__main__":
         for item, source in selected(args.inputs, args.only):
             name = item["id"]
             with TemporaryDirectory(dir=args.csv.parent) as temp:
-                row = verify(args.flux.resolve(), source, Path(temp).resolve())
+                row = verify(args.splatreel.resolve(), source, Path(temp).resolve())
             writer.writerow([name, *row])
             print(name, row[0], "drawings verified", flush=True)

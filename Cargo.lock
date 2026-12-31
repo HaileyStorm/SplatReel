@@ -190,6 +190,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
+name = "cudarc"
+version = "0.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4d5be1e9776a20360ca270df637b391c85d48ea57508140f30a4e8f6da91884a"
+dependencies = [
+ "libloading",
+]
+
+[[package]]
 name = "document-features"
 version = "0.2.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -810,6 +819,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "splatreel-cuda"
+version = "0.9.1"
+dependencies = [
+ "cudarc",
+ "rayon",
+ "sub-windsplat-core",
+]
+
+[[package]]
 name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -841,6 +859,8 @@ dependencies = [
 name = "sub-windsplat-cli"
 version = "0.9.1"
 dependencies = [
+ "splatreel-cuda",
+ "rayon",
  "sub-windsplat-core",
  "zstd-safe",
 ]

@@ -1,8 +1,14 @@
-//! Pure-Rust WebAssembly (`wasm-bindgen`) decoder for WindSplat (`WSP2`–`WSP6`) streams.
+//! WebAssembly (`wasm-bindgen`) bindings for WindSplat, Atlas and SplatReel.
 //!
-//! Uses `sub-windsplat-core` with the `#![no_std]` pure-Rust `ruzstd` backend (zero C code).
+//! The default WSP and Atlas decoders use pure Rust. Enable `reel` for
+//! FLX1/FLX2 playback and FLX2 encoding with libzstd compiled to WebAssembly.
 
 #![forbid(unsafe_code)]
+
+#[cfg(feature = "reel")]
+pub mod reel;
+#[cfg(feature = "reel")]
+pub mod gpu;
 
 use sub_windsplat_core::atlas::{
     decode_atlas_planes_ruzstd, decode_atlas_raw_planes_ruzstd, inspect_atlas, AtlasHeader,

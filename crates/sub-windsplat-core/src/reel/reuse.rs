@@ -6,7 +6,7 @@ use crate::error::{check, Error, Result};
 use crate::{FrameDecoder, FrameEncoder, ZstdCodec, MAX_RECORDS};
 use alloc::{vec, vec::Vec};
 
-const BAD: &str = "Invalid Flux reuse packet";
+const BAD: &str = "Invalid SplatReel reuse packet";
 const LITERAL: usize = 0;
 const COPY: usize = 1;
 const SPARSE: usize = 2;
@@ -228,8 +228,7 @@ pub(super) fn decode(
     // At most four tag bytes per literal. A matched record needs at most
     // four tag bytes, three offset bytes, sparse count/gap and four deltas.
     check((5..=(4 + n * (w + 4)) as u64).contains(&size), BAD)?;
-    let mut raw = vec![0; size as usize];
-    z.decompress_exact(packet, &mut raw)?;
+    let raw = z.inflate(packet, size as usize)?;
     let count = u32::from_le_bytes(raw[..4].try_into().unwrap()) as usize;
     check(count <= n && count * 4 <= raw.len() - 4, BAD)?;
     let (mut ops, lanes) = raw[4..].split_at(raw.len() - 4 - count * 4);

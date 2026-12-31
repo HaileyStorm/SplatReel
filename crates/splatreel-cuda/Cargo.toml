@@ -1,0 +1,16 @@
+[package]
+name = "splatreel-cuda"
+description = "NVIDIA CUDA byte-plane transforms for the SplatReel lossless animation codec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+
+[dependencies]
+rayon = "1.10"
+sub-windsplat-core = { version = "0.9.1", path = "../sub-windsplat-core", features = ["rayon"] }
+# Last 0.19 release using libloading 0.8 (workspace MSRV 1.87).
+cudarc = { version = "=0.19.0", default-features = false, features = ["std", "driver", "nvrtc", "dynamic-loading", "cuda-12080"] }

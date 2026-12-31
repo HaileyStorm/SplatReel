@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/sub-windsplat-core",
+    "crates/splatreel-cuda",
     "crates/sub-windsplat-cli",
     "crates/sub-windsplat-ffi",
     "crates/sub-windsplat-wgpu",
@@ -13,7 +14,7 @@ version = "0.9.1"
 edition = "2021"
 rust-version = "1.87"
 license-file = "LICENSE"
-repository = "https://github.com/HaileyStorm/FluxSplat"
+repository = "https://github.com/HaileyStorm/SplatReel"
 authors = ["Sub-Net e.U. <info@sub-net.at>", "SubWindSplat contributors"]
 
 [profile.release]

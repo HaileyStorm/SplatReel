@@ -1,6 +1,6 @@
 # Credits and licenses
 
-FluxSplat is derived from [SubWindSplat](https://github.com/sub-net/SubWindSplat)
+SplatReel is derived from [SubWindSplat](https://github.com/sub-net/SubWindSplat)
 at commit `117bc252fb487ea84fb2f31fd652204d93f771b4`. The original copyright
 notice, exclusions and terms are in [MITNC-1.1](LICENSE)
 (`SPDX-License-Identifier: LicenseRef-MITNC-1.1`). The native FLX1/FLX2
@@ -40,6 +40,20 @@ Depending on enabled Cargo features, builds may incorporate:
 | [ruzstd](https://github.com/KillingSpark/zstd-rs) | Optional pure-Rust `#![no_std]` Zstandard decoder (`ruzstd` feature) | MIT |
 | [crc32fast](https://github.com/srijs/rust-crc32fast) | SIMD-accelerated IEEE CRC-32 checksums | MIT OR Apache-2.0 |
 | [rayon](https://github.com/rayon-rs/rayon) | Optional data-parallel encoding (`rayon` feature) | MIT OR Apache-2.0 |
+| [cudarc](https://github.com/chelsea0x3b/cudarc) | Optional NVIDIA driver and NVRTC bindings | MIT OR Apache-2.0 |
+| [wasm-bindgen](https://github.com/wasm-bindgen/wasm-bindgen) | WebAssembly bindings | MIT OR Apache-2.0 |
+
+### Optional portrait fitting
+
+The fitting tools support the [GNM v4 Lite](https://huggingface.co/sayakaaiart/gnm-v4-lite/tree/5c626890145ff9773ec131a3516e336d206893e8)
+parameter estimator by GNM Tracker contributors. It includes derivatives of
+Google LLC's GNM Head v4 and GLR-Small models (Apache-2.0) and a YuNet face
+detector (copyright 2020 Shiqi Yu, MIT). Keep the bundle's LICENSE, NOTICE,
+`licenses/GNM.txt` and `licenses/YuNet.txt` with any local copy. The repository
+includes no model weights. [ONNX Runtime](https://github.com/microsoft/onnxruntime)
+(MIT), [NumPy](https://github.com/numpy/numpy) (BSD-3-Clause) and
+[OpenCV](https://github.com/opencv/opencv) (Apache-2.0) are optional runtime
+dependencies of the fitting tools.
 
 ### Zstandard BSD 3-Clause License
 

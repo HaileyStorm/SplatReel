@@ -1538,8 +1538,8 @@ mod atlas_cli {
                 if has_sh1 {
                     // Standard 3DGS PLY channel-major layout: R[0..3], G[0..3], B[0..3].
                     let sh = s.sh_rest.unwrap_or([[0.0; 3]; 3]);
-                    for ch in 0..3 {
-                        write!(w, " {} {} {}", sh[0][ch], sh[1][ch], sh[2][ch])?;
+                    for (ch, first) in sh[0].iter().enumerate() {
+                        write!(w, " {} {} {}", first, sh[1][ch], sh[2][ch])?;
                     }
                 }
                 writeln!(

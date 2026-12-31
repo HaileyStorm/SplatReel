@@ -1,6 +1,6 @@
 [package]
 name = "sub-windsplat-wasm"
-description = "Pure-Rust WebAssembly (wasm-bindgen) decoder for the WindSplat (WSP2-WSP6) lossless animated splat codec"
+description = "WebAssembly (wasm-bindgen) bindings for WindSplat, Atlas and the optional SplatReel animation codec"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,6 +13,9 @@ categories = ["compression", "wasm", "multimedia"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]
+
+[features]
+reel = ["sub-windsplat-core/zstd"]
 
 [dependencies]
 sub-windsplat-core = { version = "0.9.1", path = "../sub-windsplat-core", default-features = false, features = ["ruzstd"] }

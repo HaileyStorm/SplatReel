@@ -7,7 +7,7 @@ use crate::wire::{put_u32, read_u32};
 use crate::{FrameDecoder, FrameEncoder, Options, Point, ZstdCodec};
 use alloc::{vec, vec::Vec};
 
-const BAD: Error = Error::Invalid("Invalid Flux surface");
+const BAD: Error = Error::Invalid("Invalid SplatReel surface");
 const SHORT: usize = 8192;
 const EXTENDED: u8 = 0x80;
 const SIDE: [usize; 4] = [1, 2, 4, 8];
@@ -15,7 +15,9 @@ const SPREAD: [usize; 8] = [0, 1, 4, 5, 16, 17, 20, 21];
 
 #[inline]
 fn level(p: Point) -> usize {
-    p.x.trailing_zeros().saturating_sub(3).min(3) as usize
+    // Aligned centers have three zero low bits. A sentinel caps the
+    // trailing-zero count at the largest footprint level.
+    ((p.x >> 3) | 8).trailing_zeros() as usize
 }
 
 // Auxiliary samples use a learned occupancy map over parent opacities
@@ -85,7 +87,7 @@ fn put_ink(points: &[Point], layers: &[Option<Point>], meta: &mut Vec<u8>) {
 fn get_ink(points: &[Point], meta: &[u8], count: usize) -> Result<Vec<Point>> {
     let (&kind, rest) = meta.split_first().ok_or(BAD)?;
     let by_index = kind & 4 != 0;
-    check(kind < 7 && kind & 3 <= 2, "Flux layer prediction")?;
+    check(kind < 7 && kind & 3 <= 2, "SplatReel layer prediction")?;
     let (map, mut edits) = rest
         .split_at_checked(if by_index {
             points.len().div_ceil(8)
@@ -93,7 +95,7 @@ fn get_ink(points: &[Point], meta: &[u8], count: usize) -> Result<Vec<Point>> {
             32
         })
         .ok_or(BAD)?;
-    check(edits.len() == 12 * count, "Flux layer length")?;
+    check(edits.len() == 12 * count, "SplatReel layer length")?;
     let mut ink = Vec::with_capacity(count);
     for (i, &q) in points.iter().enumerate() {
         let idx = if by_index { i } else { q.a as usize };
@@ -110,7 +112,7 @@ fn get_ink(points: &[Point], meta: &[u8], count: usize) -> Result<Vec<Point>> {
         }
         ink.push(Point::from_le_bytes(&raw));
     }
-    check(edits.is_empty(), "Flux layer coverage")?;
+    check(edits.is_empty(), "SplatReel layer coverage")?;
     Ok(ink)
 }
 
@@ -322,10 +324,10 @@ fn expand(meta: &mut &[u8], o: &Options, n: usize, points: &mut Vec<Point>) -> R
                     }
                 }
             }
-            check(points.len() <= n, "Flux surface overrun")?;
+            check(points.len() <= n, "SplatReel surface overrun")?;
         }
     }
-    check(points.len() == n, "Flux surface count")?;
+    check(points.len() == n, "SplatReel surface count")?;
     *meta = rest;
     Ok(())
 }
@@ -334,6 +336,15 @@ fn expand(meta: &mut &[u8], o: &Options, n: usize, points: &mut Vec<Point>) -> R
 // a leaf's complete top and left borders have already been visited. Each
 // pixel column/row remembers the last leaf covering it, even across tiles.
 type Planes = [Vec<u8>; 9];
+
+fn prepare_planes(planes: &mut Planes, n: usize, dense: bool) {
+    // The extended paint layout only touches RGBA residuals.
+    let range = if dense { 3..7 } else { 0..planes.len() };
+    for plane in &mut planes[range] {
+        plane.resize(n, 0);
+    }
+}
+
 #[inline]
 fn step<const DEC: bool>(x: &mut u8, d: &mut u8, p: u8) {
     if DEC {
@@ -416,15 +427,20 @@ fn key(x: u16, y: u16, o: &Options) -> usize {
     (layer + usize::from(y >> 4)) * width + usize::from(x >> 4)
 }
 
-pub(super) fn read_prior(o: &Options, z: &mut ZstdCodec, bytes: &[u8]) -> Result<Vec<u32>> {
+pub(super) fn read_prior(o: &Options, z: &mut ZstdCodec, bytes: &[u8]) -> Result<Vec<[u8; 4]>> {
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
     let n = map_len(o);
-    check(o.stride == 16 && n <= 8 * 1024 * 1024, "Flux field size")?;
-    let mut raw = vec![0; 4 * n];
-    z.decompress_exact(bytes, &mut raw)?;
-    Ok(raw.chunks_exact(4).map(|b| read_u32(b, 0)).collect())
+    check(
+        o.stride == 16 && n <= 8 * 1024 * 1024,
+        "SplatReel field size",
+    )?;
+    // Keep the field in wire order. Both codecs can use the same storage
+    // without allocating and converting a second, up to 32 MiB, copy.
+    let mut map = vec![[0; 4]; n];
+    z.decompress_exact(bytes, map.as_flattened_mut())?;
+    Ok(map)
 }
 
 pub(super) fn learn(
@@ -432,15 +448,17 @@ pub(super) fn learn(
     drawings: &[crate::Drawing],
     z: &mut ZstdCodec,
     data: &mut Vec<u8>,
-) -> Result<Vec<u32>> {
+) -> Result<Vec<[u8; 4]>> {
     let n = map_len(o);
     if o.stride != 16 || drawings.len() < 3 || n > 8 * 1024 * 1024 {
         return Ok(Vec::new());
     }
-    let mut freq = 0i32;
+    let mut freq = 0i64;
+    let mut records = 0u64;
     let mut majority = 0;
     // Estimate a useful background value without a dense histogram.
     for d in drawings {
+        records += d.records.len() as u64 / 16;
         for r in d.records.chunks_exact(16).step_by(16) {
             let v = geometry(Point::from_le_bytes(r.try_into().unwrap()));
             if freq == 0 {
@@ -449,7 +467,7 @@ pub(super) fn learn(
             freq += if majority == v { 1 } else { -1 };
         }
     }
-    let mut map = vec![majority; n];
+    let mut map = vec![majority.to_le_bytes(); n];
     let mut total = 0u64;
     let mut same = 0u64;
     for d in drawings {
@@ -464,20 +482,21 @@ pub(super) fn learn(
                 return Ok(Vec::new());
             }
             let k = key(p.x, p.y, o);
-            let v = geometry(p);
+            let v = geometry(p).to_le_bytes();
             total += 1;
             same += u64::from(map[k] == v);
             map[k] = v;
+        }
+        // Even if every remaining record matched, this field could
+        // no longer reach the required 75% agreement.
+        if total - same > records / 4 {
+            return Ok(Vec::new());
         }
     }
     if same * 4 < total * 3 || total == 0 {
         return Ok(Vec::new());
     }
-    let mut raw = Vec::with_capacity(n * 4);
-    for &v in &map {
-        put_u32(&mut raw, v)
-    }
-    let table = z.compress(&raw, 3)?;
+    let table = z.compress(map.as_flattened(), 3)?;
     if (table.len() as u64) * 8 > same {
         return Ok(Vec::new());
     }
@@ -485,24 +504,30 @@ pub(super) fn learn(
     Ok(map)
 }
 
-fn shared(points: &[Point], o: &Options, prior: &[u32], meta: &mut Vec<u8>) -> bool {
+fn shared(points: &[Point], o: &Options, prior: &[[u8; 4]], meta: &mut Vec<u8>) -> bool {
     if prior.is_empty() {
         return false;
     }
+    // Exact fields need no exception plane. Leave the matching prefix
+    // implicit until we see the first nonzero correction.
+    let Some(first) = points
+        .iter()
+        .position(|&p| geometry(p) != u32::from_le_bytes(prior[key(p.x, p.y, o)]))
+    else {
+        meta[0] |= 32 | 64;
+        return true;
+    };
     let start = meta.len();
-    let mut hits = 0;
-    for &p in points {
-        let d = geometry(p) ^ prior[key(p.x, p.y, o)];
+    meta.resize(start + 4 * first, 0);
+    let mut hits = first;
+    for &p in &points[first..] {
+        let d = geometry(p) ^ u32::from_le_bytes(prior[key(p.x, p.y, o)]);
         hits += usize::from(d == 0);
         put_u32(meta, d);
     }
     if hits * 4 < points.len() * 3 {
         meta.truncate(start);
         return false;
-    }
-    if hits == points.len() {
-        meta.truncate(start);
-        meta[0] |= 64
     }
     meta[0] |= 32;
     true
@@ -563,22 +588,32 @@ fn recover_field(points: &mut [Point], o: &Options, meta: &mut &[u8]) -> Result<
 // Small sets of recurring colors are much cheaper as single symbols.
 // Abandon this path early for detailed textures.
 fn indexed(points: &[Point], meta: &mut Vec<u8>) -> bool {
-    let mut pal = std::collections::BTreeMap::new();
+    // At most 128 colors. Linear probing always has an empty slot.
+    // IDs follow first occurrence, regardless of collisions.
+    let mut keys = [0u32; 256];
+    let mut slots = [0u8; 256];
     let mut ids = Vec::with_capacity(points.len());
     let mut colors = Vec::new();
+    let limit = 128.min(points.len() / 8 + 1);
     for p in points {
         let color = [p.r, p.g, p.b, p.a];
-        let next = pal.len();
-        let id = *pal.entry(color).or_insert_with(|| {
-            colors.extend_from_slice(&color);
-            next
-        });
-        if id >= 128 || 8 * id > points.len() {
-            return false;
+        let key = u32::from_le_bytes(color);
+        let mut slot = (key.wrapping_mul(0x9e37_79b9) >> 24) as usize;
+        while slots[slot] != 0 && keys[slot] != key {
+            slot = (slot + 1) & 255;
         }
-        ids.push(id as u8)
+        if slots[slot] == 0 {
+            let next = colors.len() / 4;
+            if next >= limit {
+                return false;
+            }
+            slots[slot] = next as u8 + 1;
+            keys[slot] = key;
+            colors.extend_from_slice(&color);
+        }
+        ids.push(slots[slot] - 1)
     }
-    meta.push(pal.len() as u8);
+    meta.push((colors.len() / 4) as u8);
     meta.extend_from_slice(&colors);
     meta.extend_from_slice(&ids);
     true
@@ -814,6 +849,16 @@ fn band(x: u8) -> usize {
     (x > 1) as usize + (x > 5) as usize + (x > 18) as usize
 }
 
+// Load opacity with the other lane inputs, independent of chroma phase.
+#[inline]
+fn chroma_class(phase: bool, alpha: u8) -> usize {
+    if phase {
+        2
+    } else {
+        usize::from(alpha != 0)
+    }
+}
+
 // One schedule for both directions. Context selectors may see earlier
 // residual planes, but never require a loop-carried symbol dependency.
 macro_rules! lanes {
@@ -851,13 +896,7 @@ macro_rules! lanes {
             $meta,
             $body
         );
-        let class = |i: usize| {
-            if !$fwd && $points[i].x & 24 == 24 {
-                2
-            } else {
-                usize::from(a[i] != 0)
-            }
-        };
+        let class = |i: usize| chroma_class(!$fwd && $points[i].x & 24 == 24, a[i]);
         $op!(12, r, |i, _| 4 * class(i) + band(mag(g[i])), $meta, $body);
         $op!(
             12,
@@ -872,13 +911,7 @@ macro_rules! colors {
     ($op:ident,$planes:ident,$points:ident,$meta:ident,$body:ident) => {{
         let [_, _, _, g, r, b, a, _, _] = $planes;
         $op!(4, g, |i, _| level($points[i]), $meta, $body);
-        let class = |i: usize| {
-            if $points[i].x & 24 == 24 {
-                2
-            } else {
-                usize::from(a[i] != 0)
-            }
-        };
+        let class = |i: usize| chroma_class($points[i].x & 24 == 24, a[i]);
         $op!(12, r, |i, _| 4 * class(i) + band(mag(g[i])), $meta, $body);
         $op!(
             12,
@@ -889,13 +922,13 @@ macro_rules! colors {
         );
     }};
 }
-macro_rules! put {
-    ($n:literal,$v:ident,$ctx:expr,$meta:ident,$body:ident) => {
-        entropy::encode::<$n>($v, $ctx, &mut $meta, &mut $body)
-    };
-}
 
-pub(super) fn encode(src: &[u8], o: &Options, z: &mut ZstdCodec, prior: &[u32]) -> Result<Vec<u8>> {
+pub(super) fn encode(
+    src: &[u8],
+    o: &Options,
+    z: &mut ZstdCodec,
+    prior: &[[u8; 4]],
+) -> Result<Vec<u8>> {
     let mut meta = Vec::new();
     let Some((mut points, fwd)) = arrange(src, o, &mut meta) else {
         return Ok(Vec::new());
@@ -904,10 +937,11 @@ pub(super) fn encode(src: &[u8], o: &Options, z: &mut ZstdCodec, prior: &[u32]) 
     let flat = !fwd && (shared(&points, o, prior, &mut meta) || field(&points, o, &mut meta));
     let palette = indexed(&points, &mut meta);
     meta[0] |= u8::from(flat) << 3 | u8::from(palette) << 4;
-    let mut planes: Planes = core::array::from_fn(|_| vec![0; n]);
+    let mut planes = Planes::default();
     let width = o.width.next_multiple_of(8) as usize;
     let dense = flat && !palette && n >= SHORT;
     let separate = !flat && n < SHORT;
+    prepare_planes(&mut planes, n, dense);
     // With a complete geometry field the extension codes only paint.
     // Otherwise it keeps the two short slope planes separate.
     if dense || separate {
@@ -952,6 +986,12 @@ pub(super) fn encode(src: &[u8], o: &Options, z: &mut ZstdCodec, prior: &[u32]) 
         }
     }
     let mut body = Vec::with_capacity(n * 3);
+    let mut slots = Vec::new();
+    macro_rules! put {
+        ($n:literal,$v:ident,$ctx:expr,$meta:ident,$body:ident) => {
+            entropy::encode::<$n>($v, $ctx, &mut $meta, &mut $body, &mut slots)
+        };
+    }
     if dense {
         meta.extend_from_slice(&planes[6]);
         let slabs = &mut planes;
@@ -1000,19 +1040,27 @@ fn scatter(
         lo = lo.min(p.z);
         hi = hi.max(p.z)
     }
+    // Registered video fits usually lie on one plane. Stable sorting
+    // then leaves every surface sample in its original order.
+    ink.sort_unstable_by_key(|p| (u32::from(p.y) << 16) + u32::from(p.x));
+    out.resize(count * 16, 0);
+    if lo == hi {
+        for (p, slot) in points.iter().chain(&ink).zip(out.chunks_exact_mut(16)) {
+            p.write_le_bytes(slot.try_into().unwrap());
+        }
+        return Ok(());
+    }
     hist.clear();
     hist.resize(usize::from(hi - lo) + 1, 0);
     for p in points.iter().chain(&ink) {
         hist[usize::from(hi - p.z)] += 1;
     }
-    ink.sort_unstable_by_key(|p| (u32::from(p.y) << 16) + u32::from(p.x));
     let mut pos = 0;
     for h in hist.iter_mut() {
         let a = *h;
         *h = pos;
         pos += a
     }
-    out.resize(count * 16, 0);
     for &p in points.iter().chain(&ink) {
         let h = &mut hist[usize::from(hi - p.z)];
         let at = *h as usize * 16;
@@ -1044,9 +1092,9 @@ impl Scratch {
         o: &Options,
         z: &mut ZstdCodec,
         out: &mut Vec<u8>,
-        prior: &[u32],
+        prior: &[[u8; 4]],
     ) -> Result<()> {
-        check(packet.len() > 4, "Flux surface header")?;
+        check(packet.len() > 4, "SplatReel surface header")?;
         let (header, mut body) = packet[4..]
             .split_at_checked(read_u32(packet, 0) as usize)
             .ok_or(BAD)?;
@@ -1056,7 +1104,7 @@ impl Scratch {
         let tiles = u64::from(o.width.div_ceil(8)) * u64::from(o.height.div_ceil(8));
         check(
             len >= 21 && len <= tiles * 17 + 16 * count as u64 + 4 * axis_len(o) as u64 + 32768,
-            "Flux surface size",
+            "SplatReel surface size",
         )?;
         let Self {
             raw,
@@ -1074,7 +1122,7 @@ impl Scratch {
         let mut meta = &raw[..];
         let n = read_u32(meta, 1) as usize;
         let extended = meta[0] & EXTENDED != 0;
-        check(n > 0 && n <= count, "Flux surface type")?;
+        check(n > 0 && n <= count, "SplatReel surface type")?;
         let flat = meta[0] & 8 != 0;
         let dense = extended && flat;
         let separate = extended && !flat;
@@ -1082,14 +1130,14 @@ impl Scratch {
         let exact = meta[0] & 64 != 0;
         check(
             (!shared || (flat && !prior.is_empty())) && (!exact || shared),
-            "Flux shared field",
+            "SplatReel shared field",
         )?;
         let palette = meta[0] & 16 != 0;
         let compact = meta[0] & 4 != 0;
         let edges = meta[0] & 1 != 0;
         let fwd = meta[0] & 2 != 0;
         expand(&mut meta, o, n, points)?;
-        check(edges == (n < count), "Flux layer count")?;
+        check(edges == (n < count), "SplatReel layer count")?;
         let (overlay, rest) = if edges {
             let mask = if *meta.first().ok_or(BAD)? & 4 != 0 {
                 n.div_ceil(8)
@@ -1105,12 +1153,15 @@ impl Scratch {
         if shared {
             if exact {
                 for p in points.iter_mut() {
-                    assign(p, prior[key(p.x, p.y, o)])
+                    assign(p, u32::from_le_bytes(prior[key(p.x, p.y, o)]))
                 }
             } else {
                 let (fix, tail) = rest.split_at_checked(n * 4).ok_or(BAD)?;
                 for (p, d) in points.iter_mut().zip(fix.chunks_exact(4)) {
-                    assign(p, prior[key(p.x, p.y, o)] ^ read_u32(d, 0))
+                    assign(
+                        p,
+                        u32::from_le_bytes(prior[key(p.x, p.y, o)]) ^ read_u32(d, 0),
+                    )
                 }
                 rest = tail;
             }
@@ -1122,7 +1173,7 @@ impl Scratch {
         }
         let (gain, rest) = if fwd {
             let (&gain, r) = rest.split_first().ok_or(BAD)?;
-            check(gain <= 127, "Flux gradient gain")?;
+            check(gain <= 127, "SplatReel gradient gain")?;
             (i32::from(gain), r)
         } else {
             (0, rest)
@@ -1133,9 +1184,7 @@ impl Scratch {
             "Invalid paint mode",
         )?;
         meta = rest;
-        for plane in planes.iter_mut() {
-            plane.resize(n, 0)
-        }
+        prepare_planes(planes, n, dense);
         // The auxiliary plane is alpha for paint, depth high byte otherwise.
         planes[if dense { 6 } else { 8 }].copy_from_slice(aux);
         if separate {
@@ -1178,7 +1227,7 @@ impl Scratch {
         }
         check(
             meta.is_empty() && body.is_empty(),
-            "Trailing Flux surface data",
+            "Trailing SplatReel surface data",
         )?;
         let width = o.width.next_multiple_of(8) as usize;
         if dense {

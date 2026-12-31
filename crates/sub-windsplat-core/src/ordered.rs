@@ -529,8 +529,8 @@ mod simd_x86 {
     }
 
     #[cfg(target_feature = "sse2")]
-    #[inline]
-    unsafe fn transpose_half_16(
+    #[inline(always)]
+    pub(super) unsafe fn transpose_half_16(
         p_ptr: *const u8,
         n: usize,
         i: usize,
@@ -786,8 +786,8 @@ mod simd_neon {
         *b3 = vreinterpretq_u8_u32(r3);
     }
 
-    #[inline]
-    unsafe fn transpose_half_16(
+    #[inline(always)]
+    pub(super) unsafe fn transpose_half_16(
         p_ptr: *const u8,
         n: usize,
         i: usize,
@@ -1049,8 +1049,8 @@ mod simd_wasm {
         *carry = u32x4_extract_lane::<3>(*v3);
     }
 
-    #[inline]
-    unsafe fn transpose_half_16(
+    #[inline(always)]
+    pub(super) unsafe fn transpose_half_16(
         p_ptr: *const u8,
         n: usize,
         i: usize,
@@ -1243,6 +1243,78 @@ mod simd_wasm {
         }
         i
     }
+}
+
+/// LLVM does not reliably vectorize the masked byte subtractions on Wasm.
+#[cfg(all(feature = "zstd", target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+pub(crate) fn delta16(
+    a: &[u8;16], b: &[u8;16], spatial: &[u8;16], temporal: &[u8;16],
+    carry: &mut [u8;16], dst: &mut [u8;16],
+) {
+    use core::arch::wasm32::{u8x16_sub, v128_and, v128_load, v128_store};
+    // SAFETY: each intrinsic reads or writes one entire 16-byte array.
+    unsafe {
+        let load = |s: &[u8;16]| v128_load(s.as_ptr().cast());
+        let x = u8x16_sub(load(a), v128_and(load(b),load(temporal)));
+        v128_store(dst.as_mut_ptr().cast(), u8x16_sub(x,load(carry)));
+        v128_store(carry.as_mut_ptr().cast(),v128_and(x,load(spatial)));
+    }
+}
+
+/// Forward byte-plane transform. With prediction disabled the existing
+/// inverse transpose is its own inverse. Supply 16 full 16-byte rows.
+#[cfg(feature = "zstd")]
+#[inline(always)]
+pub(crate) fn transpose_tile(rows: &[[u8; 16]; 16]) -> [[u8; 16]; 16] {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_feature = "neon",
+        target_endian = "little"
+    ))]
+    use simd_neon::transpose_half_16;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    use simd_wasm::transpose_half_16;
+    #[cfg(all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2"
+    ))]
+    use simd_x86::transpose_half_16;
+
+    #[cfg(any(
+        all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            target_feature = "sse2"
+        ),
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
+    {
+        // SAFETY: all 16 unaligned vector loads are in this 256-byte tile.
+        // The selected target supports the intrinsics. No mode reads a
+        // carry; each returned vector holds 16 initialized bytes.
+        unsafe {
+            let columns = transpose_half_16(rows.as_ptr().cast(), 16, 0, 0, 0, 0, &mut [[0; 3]; 4]);
+            core::mem::transmute::<_, [[u8; 16]; 16]>(columns)
+        }
+    }
+    #[cfg(not(any(
+        all(
+            any(target_arch = "x86", target_arch = "x86_64"),
+            target_feature = "sse2"
+        ),
+        all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            target_endian = "little"
+        ),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    core::array::from_fn(|i| core::array::from_fn(|j| rows[j][i]))
 }
 
 #[allow(clippy::too_many_arguments)]

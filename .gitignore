@@ -6,6 +6,8 @@
 .working
 .working.*
 *.flux
+*.sreel
+!/demo/assets/*.sreel
 
 # Local coordination, tracker, and credentials
 /.beads/
@@ -13,3 +15,9 @@
 /.beads-credential-key
 /.dolt/
 /.gpu-coord/
+
+# Local, optional video fitting tools and weights
+/human/__pycache__/
+/demo/source/__pycache__/
+/human/*.onnx
+/human/*.npz

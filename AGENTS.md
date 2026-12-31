@@ -1,12 +1,12 @@
-# FluxSplat project guidance
+# SplatReel project guidance
 
 Inherit the global Codex operating policy and applicable skills. Read the README,
-`docs/design.md`, and `docs/format.md` before changing the Flux codec.
+`docs/design.md`, and `docs/format.md` before changing the SplatReel codec.
 
-- Improve the lossless codec and extend Flux encoding and decoding to the GPU.
+- Improve the lossless codec and extend SplatReel encoding and decoding to the GPU.
   Choose CUDA, WebGPU, or a combination based on the intended workloads and
   measured results. The existing `sub-windsplat-wgpu` paths address WSP and
-  Atlas; they do not currently decode or encode Flux streams.
+  Atlas; they do not currently decode or encode SplatReel streams.
 - Preserve exact fitted-record bytes, painter order, timing, holds, and camera
   metadata. Keep existing FLX1/FLX2 reads compatible unless an explicitly
   documented format change is authorized. Validate actual round trips and seek

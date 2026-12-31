@@ -10,12 +10,15 @@ import cv2
 import numpy as np
 
 
-def run(args, stdin=None):
+def run(args, stdin=None, *, binary=False):
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     result = subprocess.run(list(map(str, args)), cwd=Path.cwd(), input=stdin,
                             capture_output=True, creationflags=flags)
     if result.returncode:
-        raise RuntimeError((result.stderr + result.stdout).decode(errors="replace"))
+        details = result.stderr if binary else result.stderr + result.stdout
+        raise RuntimeError(details.decode(errors="replace"))
+    if binary:
+        return result.stdout
     print(result.stdout.decode().strip(), flush=True)
 
 
@@ -66,21 +69,49 @@ def effects(path):
 
 def film(source, entry):
     cap = cv2.VideoCapture(str(source))
+    count, step = entry.get("frames", 16), entry.get("step", 2)
+    size = tuple(entry.get("size", (640, 360)))
     frames = []
     try:
         for first in entry["starts"]:
             if not cap.set(cv2.CAP_PROP_POS_FRAMES, first):
                 raise ValueError(f"cannot seek to {first}")
-            for i in range(16):
+            for i in range(count):
                 ok, img = cap.read()
-                if not ok or int(cap.get(cv2.CAP_PROP_POS_FRAMES)) != first + 2*i + 1:
+                if not ok or int(cap.get(cv2.CAP_PROP_POS_FRAMES)) != first + step*i + 1:
                     raise ValueError("wrong presentation frame")
-                frames.append(cv2.resize(img, (640, 360), interpolation=cv2.INTER_AREA)[:, :, ::-1])
-                if i != 15:
-                    cap.grab()
+                frames.append(cv2.resize(img, size, interpolation=cv2.INTER_AREA)[:, :, ::-1])
+                if i + 1 < count:
+                    for _ in range(step - 1):
+                        cap.grab()
     finally:
         cap.release()
-    return frames, {0, 16}, 2
+    return frames, set(range(0, len(frames), count)), step
+
+
+def legacy_film(source, entry):
+    """Match the published fits when newer decoders honor different YUV tags."""
+    cap = cv2.VideoCapture(str(source))
+    try:
+        fps = round(cap.get(cv2.CAP_PROP_FPS))
+        w, h = (int(cap.get(key)) for key in (cv2.CAP_PROP_FRAME_WIDTH, cv2.CAP_PROP_FRAME_HEIGHT))
+    finally:
+        cap.release()
+    if [fps, 1] != entry["fps"] or min(w, h) <= 0:
+        raise ValueError("unexpected frame rate or dimensions")
+    if "seconds" in entry:
+        starts, size = [s * fps for s in entry["seconds"]], (512, 288)
+    else:
+        starts, size = entry["starts"], tuple(entry.get("size", (640, 360)))
+    count, step = entry.get("frames", 16), entry.get("step", 2)
+    select = "+".join(f"between(n,{s},{s+step*(count-1)})*not(mod(n-{s},{step}))" for s in starts)
+    filters = f"select='{select}',scale=in_color_matrix=bt601:in_range=limited,format=bgr24"
+    data = run(["ffmpeg", "-v", "error", "-nostdin", "-i", source, "-an", "-sn",
+                "-vf", filters, "-fps_mode", "passthrough", "-frames:v", count * len(starts),
+                "-threads", 1, "-f", "rawvideo", "-"], binary=True)
+    images = np.frombuffer(data, np.uint8).reshape(count * len(starts), h, w, 3)
+    frames = [cv2.resize(img, size, interpolation=cv2.INTER_AREA)[:, :, ::-1] for img in images]
+    return frames, set(range(0, len(frames), count)), step
 
 
 def pack(name, raw, dest, fps, wsp, grid=None):
@@ -102,14 +133,16 @@ def pack(name, raw, dest, fps, wsp, grid=None):
         run([wsp, action, stages[i], stages[i + 1], "--parallel", "--level", 9])
 
 
-def prepare(entry, source, dest, fitter, wsp):
+def prepare(entry, source, dest, fitter, wsp, *, legacy_yuv=False):
     name = entry["id"]
     img = source / entry["file"]
     if hashlib.sha256(img.read_bytes()).hexdigest() != entry["sha256"]:
         raise ValueError(f"wrong source: {name}")
     raw = dest / name
     if entry["kind"] == "film":
-        if "seconds" in entry:
+        if legacy_yuv:
+            frames, cuts, hold = legacy_film(img, entry)
+        elif "seconds" in entry:
             frames, fps, hold, cuts = movie(img, entry["seconds"])
             if [fps, 1] != entry["fps"]:
                 raise ValueError("unexpected frame rate")
@@ -159,10 +192,23 @@ if __name__ == "__main__":
     for key in ["matte", "wsp", "sources", "out"]:
         parser.add_argument(key, type=Path)
     parser.add_argument("names", nargs="*")
+    parser.add_argument("--legacy-yuv", action="store_true",
+                        help="decode films with FFmpeg's limited-range BT.601 conversion")
+    parser.add_argument("--extra", action="store_true",
+                        help="use extra.json instead of sources.json (held-out inputs by name only)")
     args = parser.parse_args()
+    manifest = "extra.json" if args.extra else "sources.json"
+    items = json.loads(Path(__file__).with_name(manifest).read_text(encoding="utf8"))
+    unknown = set(args.names) - {entry["id"] for entry in items}
+    if args.extra and unknown:
+        parser.error(f"Unknown input IDs for {manifest}: {sorted(unknown)}")
     args.out.mkdir(exist_ok=True)
-    items = json.loads(Path(__file__).with_name("sources.json").read_text(encoding="utf8"))
     for entry in items:
-        if (entry["id"] in args.names if args.names else entry["kind"] != "capture"):
+        default = entry["kind"] != "capture" and entry["split"] != "held-out"
+        if (entry["id"] in args.names if args.names else default):
             prepare(entry, args.sources.resolve(), args.out.resolve(),
-                    args.matte.resolve(), args.wsp.resolve())
+                    args.matte.resolve(), args.wsp.resolve(), legacy_yuv=args.legacy_yuv)
+            if args.extra:
+                path = args.out / (entry["id"] + ".wsp")
+                if hashlib.sha256(path.read_bytes()).hexdigest() != entry["wsp_sha256"]:
+                    print(f"Warning: {path} differs from extra.json. Check the fitted record hash.")

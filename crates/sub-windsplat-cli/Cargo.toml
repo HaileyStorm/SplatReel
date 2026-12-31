@@ -1,6 +1,6 @@
 [package]
 name = "sub-windsplat-cli"
-description = "SubWindSplat CLI tool for WindSplat (WSP2-WSP6) lossless animated splat streams"
+description = "SplatReel CLI and tools for lossless animated splat streams and WindSplat (WSP2-WSP6)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,7 +10,7 @@ authors.workspace = true
 readme = "../../README.md"
 keywords = ["windsplat", "splat", "codec", "cli"]
 categories = ["command-line-utilities", "multimedia", "compression"]
-default-run = "sub-windsplat"
+default-run = "splatreel"
 
 [[bin]]
 name = "sub-windsplat"
@@ -20,6 +20,11 @@ path = "src/bin/sub-windsplat.rs"
 name = "wsp"
 path = "src/main.rs"
 
+[features]
+cuda = ["dep:splatreel-cuda"]
+
 [dependencies]
+splatreel-cuda = { version = "0.9.1", path = "../splatreel-cuda", optional = true }
+rayon = "1.10"
 sub-windsplat-core = { version = "0.9.1", path = "../sub-windsplat-core", features = ["std", "zstd", "ruzstd", "rayon"] }
 zstd-safe = { version = "8", default-features = false, features = ["std"] }

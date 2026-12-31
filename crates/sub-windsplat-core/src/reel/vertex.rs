@@ -117,8 +117,7 @@ pub(super) fn decode(
         .split_at_checked(n * 8)
         .ok_or(crate::Error::Invalid(BAD))?;
     check(z.frame_content_size(packet)? == (8 + n * W) as u64, BAD)?;
-    let mut raw = vec![0; 8 + n * W];
-    z.decompress_exact(packet, &mut raw)?;
+    let raw = z.inflate(packet, 8 + n * W)?;
     let ratio = f64::from_le_bytes(raw[..8].try_into().unwrap());
     check(ratio > 0.0 && ratio.is_finite(), BAD)?;
     // The multiplier is already consumed. Reuse its eight bytes for
@@ -126,7 +125,7 @@ pub(super) fn decode(
     let mask = if base.is_empty() { 0u32 } else { 0xff00_cccc };
     raw[..4].fill(0);
     raw[4..8].copy_from_slice(&mask.to_le_bytes());
-    undo_ordered(&raw, base, out, W)?;
+    undo_ordered(raw, base, out, W)?;
     for (r, v) in out.chunks_exact_mut(W).zip(body.chunks_exact(8)) {
         for j in 0..4 {
             r[4 * j..4 * j + 2].copy_from_slice(&v[2 * j..2 * j + 2]);

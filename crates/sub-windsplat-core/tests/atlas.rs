@@ -191,9 +191,9 @@ fn quantization_bounds_and_asymmetric_landmark_orientation() {
                 .unwrap();
 
             // Position quantization bound: max(|pos - pos_hat|) <= extent / 65534.
-            for a in 0..3 {
+            for (a, &size) in extent.iter().enumerate() {
                 let err = (src.pos[a] - best_cpu.pos[a]).abs();
-                let bound = extent[a] / 65534.0 + 1e-6;
+                let bound = size / 65534.0 + 1e-6;
                 assert!(
                     err <= bound,
                     "pos axis {a} error {err} exceeded bound {bound} (compact_rot={compact_rot})"
@@ -229,9 +229,9 @@ fn quantization_bounds_and_asymmetric_landmark_orientation() {
 
             // Verify GPU packed unpack matches same landmark & det(R) = +1.
             let best_gpu = &gpu_unpacked[best_idx];
-            for a in 0..3 {
+            for (a, &size) in extent.iter().enumerate() {
                 let err = (src.pos[a] - best_gpu.pos[a]).abs();
-                assert!(err <= extent[a] / 65534.0 + 1e-6);
+                assert!(err <= size / 65534.0 + 1e-6);
             }
             let dot_gpu = quaternion_dot_abs(src.rot, best_gpu.rot);
             assert!(

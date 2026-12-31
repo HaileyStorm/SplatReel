@@ -42,6 +42,13 @@ struct Motion {
 }
 
 impl Motion {
+    fn store(self, header: &mut Vec<u8>) {
+        header.push(2);
+        for x in self.rows.into_iter().flatten().chain(self.drift) {
+            header.extend_from_slice(&(x as f32).to_le_bytes());
+        }
+    }
+
     #[inline(always)]
     fn predict(&self, base: &[u8], i: usize) -> [u32; 3] {
         let x = xyz(base);
@@ -59,7 +66,7 @@ impl Motion {
     // Centering before the solve handles geometry far from the origin.
     // Ridge regularization leaves underdetermined components close to
     // zero *motion* (not zero position) on planar or collinear patches.
-    fn fit(src: &[u8], base: &[u8]) -> Option<Self> {
+    fn fit<const DRIFT: bool>(src: &[u8], base: &[u8]) -> Option<Self> {
         let origin = xyz(base);
         if !origin.iter().all(|v| v.is_finite()) {
             return None;
@@ -73,11 +80,12 @@ impl Motion {
             let [u, v, w] = sub(xyz(r), point);
             // A fourth coordinate models drift along a strand even when its
             // embedding is folded or the displacement is not globally affine.
-            let values = [x, y, z, count, u, v, w];
+            let ordinal = if DRIFT { count } else { 0. };
+            let values = [x, y, z, ordinal, u, v, w];
             for (s, q) in sum.iter_mut().zip(values) {
                 *s += q;
             }
-            for (row, a) in cov.iter_mut().zip([x, y, z, count]) {
+            for (row, a) in cov.iter_mut().zip([x, y, z, ordinal]) {
                 for (s, q) in row.iter_mut().zip(values) {
                     *s += a * q;
                 }
@@ -177,12 +185,9 @@ fn plan(
         }
     }
     if n >= 8 && cost > 15 * 32 / 4 {
-        if let Some(m) = Motion::fit(src, base) {
+        if let Some(m) = Motion::fit::<true>(src, base) {
             if price(Some(m)) + 15 * 32 / 4 < cost {
-                header.push(2);
-                for x in m.rows.into_iter().flatten().chain(m.drift) {
-                    header.extend_from_slice(&(x as f32).to_le_bytes());
-                }
+                m.store(header);
                 *prev = Some(m);
                 return *prev;
             }
@@ -196,7 +201,11 @@ fn plan(
     }
 }
 
-pub(super) fn encode(input: &[u8], base: &[u8], z: &mut ZstdCodec) -> Result<Vec<u8>> {
+pub(super) fn encode<const COHERENT: bool>(
+    input: &[u8],
+    base: &[u8],
+    z: &mut ZstdCodec,
+) -> Result<Vec<u8>> {
     let n = input.len() / W;
     if !(BLOCK..=crate::MAX_RECORDS as usize).contains(&n)
         || n * W != input.len()
@@ -211,9 +220,20 @@ pub(super) fn encode(input: &[u8], base: &[u8], z: &mut ZstdCodec) -> Result<Vec
             (12..W).filter(|&k| input[p + k] == base[p + k]).count()
         })
         .sum::<usize>();
-    if same < 64 * 6 {
+    if !COHERENT && same < 64 * 6 {
         return Ok(Vec::new());
     }
+    // A registered head can turn as a whole. Fit one displacement
+    // transform over the entire frame, without ordinal drift (ordinals
+    // restart per block), and signal ordinary model reuse thereafter.
+    let global = if COHERENT {
+        let Some(model) = Motion::fit::<false>(input, base) else {
+            return Ok(Vec::new());
+        };
+        Some(model)
+    } else {
+        None
+    };
     let mut header = vec![0; 4];
     let mut planes = vec![0; 12 * n];
     let mut active = [0u8; W];
@@ -225,7 +245,16 @@ pub(super) fn encode(input: &[u8], base: &[u8], z: &mut ZstdCodec) -> Result<Vec
     {
         let tag = header.len();
         let mut all = 0u32;
-        let model = plan(src, anchor, &mut prev, &mut header);
+        let model = if let Some(model) = global {
+            if idx == 0 {
+                model.store(&mut header);
+            } else {
+                header.push(1);
+            }
+            Some(model)
+        } else {
+            plan(src, anchor, &mut prev, &mut header)
+        };
         for (i, (r, b)) in src.chunks_exact(W).zip(anchor.chunks_exact(W)).enumerate() {
             for (k, d) in residual(r, b, model, i).into_iter().enumerate() {
                 all |= d;
@@ -286,9 +315,8 @@ pub(super) fn decode(
         len >= 4 && len <= (4 + n.div_ceil(BLOCK) * 61 + n * W) as u64,
         BAD,
     )?;
-    let mut raw = vec![0; len as usize];
-    z.decompress_exact(packet, &mut raw)?;
-    let mask = word(&raw, 0);
+    let raw = z.inflate(packet, len as usize)?;
+    let mask = word(raw, 0);
     let mut head = &raw[4..];
     let bytes = n * mask.count_ones() as usize;
     let end = head.len().checked_sub(bytes).ok_or(Error::Invalid(BAD))?;

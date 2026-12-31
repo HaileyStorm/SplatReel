@@ -248,12 +248,11 @@ pub(super) fn decode(
             && len <= (16 + 38 * n + MAX * RANK * 4) as u64,
         BAD,
     )?;
-    let mut raw = vec![0; len as usize];
-    z.decompress_exact(packet, &mut raw)?;
-    let l = word(&raw, 0) as usize;
-    let offset = word(&raw, 4) as usize;
-    let r = word(&raw, 8) as usize;
-    let mode = word(&raw, 12);
+    let raw = z.inflate(packet, len as usize)?;
+    let l = word(raw, 0) as usize;
+    let offset = word(raw, 4) as usize;
+    let r = word(raw, 8) as usize;
+    let mode = word(raw, 12);
     check(
         (8..=MAX).contains(&l)
             && l <= n / 8
@@ -277,7 +276,7 @@ pub(super) fn decode(
     let mut weights = vec![[0.; RANK]; l];
     for (j, w) in weights.iter_mut().enumerate() {
         for (k, x) in w[..r].iter_mut().enumerate() {
-            *x = scalar(&raw, 16 + 4 * (j * r + k));
+            *x = scalar(raw, 16 + 4 * (j * r + k));
             check(x.is_finite(), BAD)?;
         }
     }

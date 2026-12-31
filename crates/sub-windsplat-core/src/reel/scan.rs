@@ -4,12 +4,12 @@
 use crate::{
     error::{check, Result},
     ordered::undo_ordered,
-    FrameDecoder, FrameEncoder, ZstdCodec,
+    FrameEncoder, ZstdCodec,
 };
 use alloc::{vec, vec::Vec};
 
 const BLOCK: usize = 256;
-const BAD: &str = "Invalid Flux scan";
+const BAD: &str = "Invalid SplatReel scan";
 
 #[inline]
 fn scale(p: &[u8], at: usize) -> f64 {
@@ -92,8 +92,7 @@ pub(super) fn encode(src: &[u8], z: &mut ZstdCodec) -> Result<Vec<u8>> {
 
 pub(super) fn decode(src: &[u8], n: usize, z: &mut ZstdCodec, out: &mut Vec<u8>) -> Result<()> {
     let offset = 8 * n.div_ceil(BLOCK);
-    let mut raw = vec![0; offset + 8 + 32 * n];
-    z.decompress_exact(src, &mut raw)?;
+    let raw = z.inflate(src, offset + 8 + 32 * n)?;
     let (volumes, planes) = raw.split_at(offset);
     check(planes[..8] == [0u8; 8], BAD)?;
     undo_ordered(planes, &[], out, 32)?;

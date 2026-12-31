@@ -1,4 +1,9 @@
-//! In-memory FLX2 packer, FLX1/2 reader and CPU comparison with Rust SubWindSplat.
+//! In-memory FLX2 packer, FLX1/2 reader and benchmarks.
+#[cfg(feature = "cuda")]
+#[path = "splatreel/cuda.rs"]
+mod cuda;
+#[path = "splatreel/fit.rs"]
+mod fit;
 use std::{
     env, fs,
     hint::black_box,
@@ -7,34 +12,68 @@ use std::{
     time::{Duration, Instant},
 };
 use sub_windsplat_core::{
-    self as wsp, flux, parallel, Decoder, Drawing, Options, Timing, TrackOptions, TrackPoint,
+    self as wsp, parallel, reel, Decoder, Drawing, Options, Timing, TrackOptions, TrackPoint,
     TreeOptions, WriteSeekSink, ZstdCodec, MAX_DRAWINGS, MAX_RECORDS,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "flux [--parallel] encode INPUT.wsp OUTPUT.flux
-flux [--parallel] pack OUT.flux STRIDE WIDTH HEIGHT FPS_NUM/FPS_DEN GROUP timeline.tsv
-flux [--parallel] unpack INPUT.flux NEW_DIR
-flux extract INPUT.flux TICK NEW_FILE
-flux verify INPUT.flux [REFERENCE.wsp]
-flux [--parallel] bench INPUT.wsp [REPEATS]
-flux [--parallel] baseline INPUT.wsp [REPEATS [LEVEL]]
-flux [--parallel] compare INPUT.wsp [REPEATS [LEVEL]]
+const USAGE: &str = "splatreel [--parallel] encode INPUT.wsp OUTPUT.sreel
+splatreel [--parallel] pack OUT.sreel STRIDE WIDTH HEIGHT FPS_NUM/FPS_DEN GROUP timeline.tsv
+splatreel [--threads N] human-fit OUT.sreel WIDTH HEIGHT FPS_NUM/FPS_DEN GROUP timeline.tsv [GUIDE.raw|GUIDE.sreel]
+splatreel [--threads N] portrait-fit OUT.sreel WIDTH HEIGHT FPS_NUM/FPS_DEN GROUP timeline.tsv
+splatreel [--parallel] unpack INPUT.sreel NEW_DIR
+splatreel extract INPUT.sreel TICK NEW_FILE
+splatreel verify INPUT.sreel [REFERENCE.wsp]
+splatreel [--parallel] bench INPUT.wsp [REPEATS]
+splatreel [--parallel] baseline INPUT.wsp [REPEATS [LEVEL]]
+splatreel [--parallel] compare INPUT.wsp [REPEATS [LEVEL]]
+splatreel [--threads N] duplex [--cpu-workers K] cpu-encode|cuda-encode IN.wsp OUT.sreel PLAY.sreel NEW_DIR
+splatreel [--threads N] duplex-bench [--cpu-workers K] cpu-encode|cuda-encode IN.wsp PLAY.sreel [REPEATS]
 
 Timeline: tick hold cut lens0 lens1 lens2 lens3 path (relative to timeline).
-WSP timings use SubWindSplat (Rust), not upstream WindSplat (C++17).
-bench times Flux encode and both decoders; baseline times SubWindSplat encode; compare
+WSP timings use SubWindSplat (Rust).
+bench times SplatReel encode and both decoders; baseline times SubWindSplat encode; compare
 alternates both encoders, then times both decoders. Full in-memory passes,
 median of 3 by default. --parallel also times prefetch with the same Rayon pool.
+Use --threads N in place of --parallel to set the Rayon pool size explicitly.
+Insert --ordered for device playback, --human for portrait compression trials,
+or --best to try both predictors and spend extra time reducing file size.
+human-fit reads RGBA8 and optional sibling .glr triples. A guide is a 16-byte
+registered drawing or a SplatReel clip of registered reference frames and holds.
+portrait-fit reads RGBA8 and a matching 729-point .splat beside each image.
+With the cuda build, insert --cuda before encode, pack, human-fit, portrait-fit, unpack, extract,
+verify or bench. CUDA uses the faster-to-plan ordered profile, which can cost space.
+The decoder handles other packet kinds on the CPU. Duplex requires the cuda build.
+It encodes one source while the other device decodes a separate clip. Give CUDA
+an ordered clip for GPU playback. --threads sets the total Rayon worker budget.
+--cpu-workers reserves K for the CPU job and leaves N-K for CUDA host work.
 Both encoders keep input keys as cuts. LEVEL sets WSP effort (16 for WSP2,
 9 for WSP3–6 by default).";
 
-fn encode(o: &Options, draws: &[Drawing], parallel: bool) -> wsp::Result<Vec<u8>> {
-    if parallel {
-        flux::encode_parallel(o, draws)
-    } else {
-        flux::encode(o, draws)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Profile {
+    Adaptive,
+    Ordered,
+    Human,
+    Best,
+}
+
+fn encode(
+    o: &Options,
+    draws: &[Drawing],
+    parallel: bool,
+    profile: Profile,
+) -> wsp::Result<Vec<u8>> {
+    match (parallel, profile) {
+        (false, Profile::Adaptive) => reel::encode(o, draws),
+        (true, Profile::Adaptive) => reel::encode_parallel(o, draws),
+        (false, Profile::Ordered) => reel::encode_ordered(o, draws),
+        (false, Profile::Best) => reel::encode_best(o, draws),
+        (true, Profile::Best) => reel::encode_best_parallel(o, draws),
+        (false, Profile::Human) => reel::encode_human(o, draws),
+        (true, Profile::Human) => reel::encode_human_parallel(o, draws),
+        (true, Profile::Ordered) => reel::encode_ordered_parallel(o, draws),
     }
 }
 
@@ -59,10 +98,17 @@ fn from_wsp(data: &[u8]) -> Result<(Options, Vec<Drawing>)> {
     Ok((d.options().clone(), drawings))
 }
 
-fn timeline(path: &Path, options: &Options) -> Result<Vec<Drawing>> {
+struct Row {
+    timing: Timing,
+    cut: bool,
+    path: std::path::PathBuf,
+}
+
+fn timeline(path: &Path, options: &Options) -> Result<Vec<Row>> {
     wsp::wire::validate_options(options)?;
     let mut drawings = Vec::new();
     let parent = path.parent().unwrap_or(Path::new(""));
+    let mut prev = None;
     for (i, line) in fs::read_to_string(path)?.lines().enumerate() {
         let mut rest = line.trim_start();
         if rest.is_empty() || rest.starts_with('#') {
@@ -89,23 +135,86 @@ fn timeline(path: &Path, options: &Options) -> Result<Vec<Drawing>> {
         if rest.is_empty() || drawings.len() >= MAX_DRAWINGS as usize {
             return Err(format!("Invalid timeline row {}", i + 1).into());
         }
-        let file = parent.join(rest);
-        let len = fs::metadata(&file)?.len();
-        let stride = u64::from(options.stride);
-        if len == 0 || len > u64::from(MAX_RECORDS) * stride || !len.is_multiple_of(stride) {
-            return Err(format!("Invalid drawing: {}", file.display()).into());
-        }
-        drawings.push(Drawing {
-            timing: Timing { frame, hold, lens },
-            records: fs::read(file)?,
+        let timing = Timing { frame, hold, lens };
+        wsp::wire::validate_timing(&timing, prev.as_ref())?;
+        prev = Some(wsp::Entry {
+            timing,
+            ..Default::default()
+        });
+        drawings.push(Row {
+            timing,
+            path: parent.join(rest),
             cut,
         });
     }
     Ok(drawings)
 }
 
-fn unpack(data: &[u8], dir: &Path, parallel: bool) -> Result<()> {
-    let mut d = flux::Decoder::new(data)?;
+fn records(path: &Path, options: &Options) -> Result<Vec<Drawing>> {
+    let mut drawings = Vec::new();
+    for row in timeline(path, options)? {
+        let len = fs::metadata(&row.path)?.len();
+        let stride = u64::from(options.stride);
+        if len == 0 || len > u64::from(MAX_RECORDS) * stride || !len.is_multiple_of(stride) {
+            return Err(format!("Invalid drawing: {}", row.path.display()).into());
+        }
+        drawings.push(Drawing {
+            timing: row.timing,
+            records: fs::read(row.path)?,
+            cut: row.cut,
+        });
+    }
+    Ok(drawings)
+}
+
+enum Engine {
+    Cpu {
+        parallel: bool,
+        profile: Profile,
+    },
+    #[cfg(feature = "cuda")]
+    Cuda(Box<splatreel_cuda::CudaCodec>),
+}
+
+impl Engine {
+    fn pack(&mut self, options: &Options, drawings: &[Drawing]) -> wsp::Result<Vec<u8>> {
+        match self {
+            Self::Cpu { parallel, profile } => encode(options, drawings, *parallel, *profile),
+            #[cfg(feature = "cuda")]
+            Self::Cuda(gpu) => gpu.encode(options, drawings),
+        }
+    }
+
+    fn visit(
+        &mut self,
+        d: &mut reel::Decoder<'_>,
+        range: std::ops::Range<usize>,
+        visit: impl Fn(usize, &[u8]) -> wsp::Result<()> + Sync,
+    ) -> wsp::Result<()> {
+        match self {
+            Self::Cpu { parallel: true, .. } => d.visit_parallel(range, visit),
+            Self::Cpu {
+                parallel: false, ..
+            } => {
+                for i in range {
+                    visit(i, d.decode(i)?)?;
+                }
+                Ok(())
+            }
+            #[cfg(feature = "cuda")]
+            Self::Cuda(gpu) => gpu.visit(d, range, visit),
+        }
+    }
+}
+
+type Visitor<'a> = dyn Fn(usize, &[u8]) -> wsp::Result<()> + Sync + 'a;
+
+fn unpack<T>(
+    data: &[u8],
+    dir: &Path,
+    run: impl FnOnce(&mut reel::Decoder<'_>, &Visitor<'_>) -> wsp::Result<T>,
+) -> Result<T> {
+    let mut d = reel::Decoder::new(data)?;
     fs::create_dir(dir)?;
     let mut list = fs::File::create_new(dir.join("timeline.tsv"))?;
     let ext = if d.options().stride == 32 {
@@ -113,19 +222,15 @@ fn unpack(data: &[u8], dir: &Path, parallel: bool) -> Result<()> {
     } else {
         "raw"
     };
-    if parallel {
-        d.visit_parallel(0..d.index().len(), |i, records| {
-            let mut f = fs::File::create_new(dir.join(format!("{i:07}.{ext}")))?;
-            f.write_all(records)?;
-            f.flush()?;
-            Ok(())
-        })?;
-    }
-    for i in 0..d.index().len() {
+    let n = d.index().len();
+    let result = run(&mut d, &|i, records| {
+        let mut f = fs::File::create_new(dir.join(format!("{i:07}.{ext}")))?;
+        f.write_all(records)?;
+        f.flush()?;
+        Ok(())
+    })?;
+    for i in 0..n {
         let name = format!("{i:07}.{ext}");
-        if !parallel {
-            save(&dir.join(&name), d.decode(i)?)?;
-        }
         let e = &d.index()[i];
         let t = e.timing;
         write!(
@@ -143,7 +248,7 @@ fn unpack(data: &[u8], dir: &Path, parallel: bool) -> Result<()> {
     list.flush()?;
     let o = d.options();
     println!(
-        "Repack: flux pack OUT.flux {} {} {} {}/{} {} \"{}\"",
+        "Repack: splatreel pack OUT.sreel {} {} {} {}/{} {} \"{}\"",
         o.stride,
         o.width,
         o.height,
@@ -152,11 +257,11 @@ fn unpack(data: &[u8], dir: &Path, parallel: bool) -> Result<()> {
         o.group,
         dir.join("timeline.tsv").display()
     );
-    Ok(())
+    Ok(result)
 }
 
 fn verify(data: &[u8], reference: Option<&[u8]>, order: Option<&[usize]>) -> Result<()> {
-    let mut d = flux::Decoder::new(data)?;
+    let mut d = reel::Decoder::new(data)?;
     let mut original = reference.map(Decoder::from_slice_zstd).transpose()?;
     let n = d.index().len();
     if let Some(src) = &original {
@@ -226,7 +331,7 @@ fn bench_decode(
                         black_box(d.decode(i)?);
                     }
                 } else {
-                    let mut d = flux::Decoder::new(packed)?;
+                    let mut d = reel::Decoder::new(packed)?;
                     for &i in &order {
                         black_box(d.decode(i)?);
                     }
@@ -234,20 +339,20 @@ fn bench_decode(
                 times[slot].push(start.elapsed());
             }
         }
-        let [wsp, flux] = times.map(median);
-        println!("{name}_ms wsp={wsp:.6} flux={flux:.6}");
+        let [wsp, reel] = times.map(median);
+        println!("{name}_ms wsp={wsp:.6} reel={reel:.6}");
         let raw: usize = draws.iter().map(|d| d.records.len()).sum();
         println!(
-            "Flux {name}: {:.1} MB/s, {:.3} ms/drawing",
-            raw as f64 / (flux * 1000.0),
-            flux / count as f64
+            "SplatReel {name}: {:.1} MB/s, {:.3} ms/drawing",
+            raw as f64 / (reel * 1000.0),
+            reel / count as f64
         );
     }
     // Draw-level timestamps are kept off the full-pass benchmark clock.
     let mut latency = Vec::with_capacity(count);
     let mut tails = Vec::with_capacity(repeats);
     for _ in 0..repeats {
-        let mut d = flux::Decoder::new(packed)?;
+        let mut d = reel::Decoder::new(packed)?;
         latency.clear();
         for i in 0..count {
             let start = Instant::now();
@@ -261,7 +366,7 @@ fn bench_decode(
         );
     }
     println!(
-        "Flux sequential p95_ms={:.6} (open excluded)",
+        "SplatReel sequential p95_ms={:.6} (open excluded)",
         median(tails)
     );
     if parallel {
@@ -275,9 +380,9 @@ fn bench_decode(
                 Ok(())
             };
             if slot == 0 {
-                flux::visit_wsp_parallel(data, 0..count, visit)
+                reel::visit_wsp_parallel(data, 0..count, visit)
             } else {
-                flux::Decoder::new(packed)?.visit_parallel(0..count, visit)
+                reel::Decoder::new(packed)?.visit_parallel(0..count, visit)
             }
         };
         pass(0, true)?;
@@ -289,8 +394,8 @@ fn bench_decode(
                 times[slot].push(start.elapsed());
             }
         }
-        let [wsp, flux] = times.map(median);
-        println!("prefetch_ms wsp={wsp:.3} flux={flux:.3}");
+        let [wsp, reel] = times.map(median);
+        println!("prefetch_ms wsp={wsp:.3} reel={reel:.3}");
     }
     Ok(())
 }
@@ -350,7 +455,14 @@ fn encode_wsp(
 
 // The WSP index cannot distinguish an authored cut from an encoder-chosen key.
 // Give the two encoders the same cut schedule, as exported by 'wsp unpack'.
-fn bench(cmd: &str, data: &[u8], repeats: usize, level: Option<i32>, parallel: bool) -> Result<()> {
+fn bench(
+    cmd: &str,
+    data: &[u8],
+    repeats: usize,
+    level: Option<i32>,
+    parallel: bool,
+    profile: Profile,
+) -> Result<()> {
     println!("WSP baseline: SubWindSplat (Rust)");
     let (o, draws) = from_wsp(data)?;
     let version = Decoder::from_slice_zstd(data)?.version();
@@ -360,8 +472,8 @@ fn bench(cmd: &str, data: &[u8], repeats: usize, level: Option<i32>, parallel: b
         ..o.clone()
     };
     let mode = if parallel { "parallel" } else { "1T" };
-    let (mut wsp_bytes, mut flux_bytes) = (Vec::new(), Vec::new());
-    let (mut wsp_times, mut flux_times) = (Vec::new(), Vec::new());
+    let (mut wsp_bytes, mut reel_bytes) = (Vec::new(), Vec::new());
+    let (mut wsp_times, mut reel_times) = (Vec::new(), Vec::new());
     for r in 0..repeats {
         for slot in [r % 2, 1 - r % 2] {
             if slot == 0 && cmd != "bench" {
@@ -373,9 +485,9 @@ fn bench(cmd: &str, data: &[u8], repeats: usize, level: Option<i32>, parallel: b
                 wsp_bytes = next;
             } else if slot == 1 && cmd != "baseline" {
                 let start = Instant::now();
-                let next = encode(&o, &draws, parallel)?;
-                flux_times.push(start.elapsed());
-                flux_bytes = next;
+                let next = encode(&o, &draws, parallel, profile)?;
+                reel_times.push(start.elapsed());
+                reel_bytes = next;
             }
         }
     }
@@ -389,51 +501,128 @@ fn bench(cmd: &str, data: &[u8], repeats: usize, level: Option<i32>, parallel: b
         println!("WSP{version} {mode} level={} group={} motion={} passes={repeats} bytes={} identical_stream={} encode_ms={:.6}",
                  baseline.level, baseline.group, baseline.motion, wsp_bytes.len(), wsp_bytes == data, median(wsp_times));
     }
-    if !flux_times.is_empty() {
-        if parallel && flux::encode(&o, &draws)? != flux_bytes {
-            return Err("Parallel Flux stream differs from serial output".into());
+    if !reel_times.is_empty() {
+        if parallel && encode(&o, &draws, false, profile)? != reel_bytes {
+            return Err("Parallel SplatReel stream differs from serial output".into());
         }
         let raw: usize = draws.iter().map(|d| d.records.len()).sum();
-        let ms = median(flux_times);
+        let ms = median(reel_times);
         println!(
-            "bytes raw={raw} wsp={} flux={}  flux_encode_ms={ms:.6}  passes={repeats} mode={mode}",
+            "bytes raw={raw} wsp={} reel={}  reel_encode_ms={ms:.6}  passes={repeats} mode={mode}",
             data.len(),
-            flux_bytes.len()
+            reel_bytes.len()
         );
         println!(
-            "Flux: {:.2}:1, {:.1} MB/s encode, {} drawings",
-            raw as f64 / flux_bytes.len() as f64,
+            "SplatReel: {:.2}:1, {:.1} MB/s encode, {} drawings",
+            raw as f64 / reel_bytes.len() as f64,
             raw as f64 / (ms * 1000.0),
             draws.len()
         );
-        bench_decode(data, &flux_bytes, &draws, repeats, parallel)?;
+        bench_decode(data, &reel_bytes, &draws, repeats, parallel)?;
     }
     Ok(())
 }
 
 fn run() -> Result<()> {
     let argv: Vec<_> = env::args().skip(1).collect();
-    let parallel = argv.first().is_some_and(|s| s == "--parallel");
-    let Some((cmd, args)) = argv[usize::from(parallel)..].split_first() else {
+    let (parallel, threads, rest) = match argv.first().map(String::as_str) {
+        Some("--parallel") => (true, None, &argv[1..]),
+        Some("--threads") => {
+            let n: std::num::NonZeroUsize = argv.get(1).ok_or(USAGE)?.parse()?;
+            (true, Some(n.get()), &argv[2..])
+        }
+        _ => (false, None, &argv[..]),
+    };
+    let cuda = rest.first().is_some_and(|arg| arg == "--cuda");
+    let profile = match rest.first().map(String::as_str) {
+        Some("--ordered") => Profile::Ordered,
+        Some("--human") => Profile::Human,
+        Some("--best") => Profile::Best,
+        _ => Profile::Adaptive,
+    };
+    let Some((cmd, args)) = rest[usize::from(cuda || profile != Profile::Adaptive)..].split_first()
+    else {
         return Err(USAGE.into());
     };
-    if parallel
+    if profile != Profile::Adaptive
         && !matches!(
             cmd.as_str(),
-            "encode" | "pack" | "unpack" | "bench" | "baseline" | "compare"
+            "encode" | "pack" | "human-fit" | "portrait-fit" | "bench"
         )
     {
         return Err(USAGE.into());
     }
+    if matches!(cmd.as_str(), "duplex" | "duplex-bench") {
+        #[cfg(feature = "cuda")]
+        return cuda::duplex(cmd, args, threads);
+        #[cfg(not(feature = "cuda"))]
+        return Err(
+            "Rebuild splatreel with --features cuda for simultaneous CPU/CUDA operation".into(),
+        );
+    }
+    if let Some(n) = threads {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .build_global()?;
+    }
+    if !cuda
+        && parallel
+        && !matches!(
+            cmd.as_str(),
+            "encode"
+                | "pack"
+                | "human-fit"
+                | "portrait-fit"
+                | "unpack"
+                | "bench"
+                | "baseline"
+                | "compare"
+        )
+    {
+        return Err(USAGE.into());
+    }
+    let mut engine = if cuda {
+        if !matches!(
+            cmd.as_str(),
+            "encode"
+                | "pack"
+                | "human-fit"
+                | "portrait-fit"
+                | "unpack"
+                | "extract"
+                | "verify"
+                | "bench"
+        ) {
+            return Err(USAGE.into());
+        }
+        #[cfg(not(feature = "cuda"))]
+        return Err("Rebuild splatreel with --features cuda for NVIDIA support".into());
+        #[cfg(feature = "cuda")]
+        {
+            Engine::Cuda(Box::new(cuda::open()?))
+        }
+    } else {
+        Engine::Cpu { parallel, profile }
+    };
     match (cmd.as_str(), args) {
         ("encode", [src, out]) => {
             let (o, draws) = from_wsp(&fs::read(src)?)?;
-            save(Path::new(out), &encode(&o, &draws, parallel)?)?;
+            save(Path::new(out), &engine.pack(&o, &draws)?)?;
         }
-        ("pack", [out, stride, width, height, fps, group, path]) => {
+        ("pack", [out, _, width, height, fps, group, path])
+        | ("portrait-fit", [out, width, height, fps, group, path])
+        | (
+            "human-fit",
+            [out, width, height, fps, group, path] | [out, width, height, fps, group, path, _],
+        ) => {
+            let fitting = cmd != "pack";
             let (num, den) = fps.split_once('/').unwrap_or((fps, "1"));
             let o = Options {
-                stride: stride.parse()?,
+                stride: match cmd.as_str() {
+                    "human-fit" => 16,
+                    "portrait-fit" => 32,
+                    _ => args[1].parse()?,
+                },
                 width: width.parse()?,
                 height: height.parse()?,
                 fps_num: num.parse()?,
@@ -441,19 +630,55 @@ fn run() -> Result<()> {
                 group: group.parse()?,
                 ..Default::default()
             };
-            let drawings = timeline(Path::new(path), &o)?;
-            save(Path::new(out), &encode(&o, &drawings, parallel)?)?;
+            let start = Instant::now();
+            let drawings = if fitting {
+                fit::read(Path::new(path), &o, parallel, args.get(6).map(Path::new))?
+            } else {
+                records(Path::new(path), &o)?
+            };
+            let fitted = Instant::now();
+            let output = engine.pack(&o, &drawings)?;
+            if fitting {
+                let bytes: usize = drawings.iter().map(|d| d.records.len()).sum();
+                println!(
+                    "fitted drawings={} raw={} reel={} load_fit_ms={:.3} encode_ms={:.3}",
+                    drawings.len(),
+                    bytes,
+                    output.len(),
+                    (fitted - start).as_secs_f64() * 1000.,
+                    fitted.elapsed().as_secs_f64() * 1000.
+                );
+            }
+            save(Path::new(out), &output)?;
         }
-        ("unpack", [src, dir]) => unpack(&fs::read(src)?, Path::new(dir), parallel)?,
+        ("unpack", [src, dir]) => unpack(&fs::read(src)?, Path::new(dir), |d, visitor| {
+            engine.visit(d, 0..d.index().len(), visitor)
+        })?,
         ("extract", [src, tick, out]) => {
             let data = fs::read(src)?;
-            let mut d = flux::Decoder::new(&data)?;
+            let mut d = reel::Decoder::new(&data)?;
             let i = d.find(tick.parse()?)?;
-            save(Path::new(out), d.decode(i)?)?;
+            engine.visit(&mut d, i..i + 1, |_, records| {
+                fs::File::create_new(out)?.write_all(records)?;
+                Ok(())
+            })?;
         }
         ("verify", [src] | [src, _]) => {
             let reference = args.get(1).map(fs::read).transpose()?;
-            verify(&fs::read(src)?, reference.as_deref(), None)?;
+            let data = fs::read(src)?;
+            #[cfg(feature = "cuda")]
+            if let Engine::Cuda(gpu) = &mut engine {
+                let mut reader = reel::Decoder::new(&data)?;
+                let mut cpu = reel::Decoder::new(&data)?;
+                let n = reader.index().len();
+                gpu.visit(&mut reader, 0..n, |i, bytes| {
+                    if cpu.decode(i)? != bytes {
+                        return Err(wsp::Error::Invalid("CUDA verification mismatch"));
+                    }
+                    Ok(())
+                })?;
+            }
+            verify(&data, reference.as_deref(), None)?;
         }
         ("bench", [src] | [src, _]) | ("baseline" | "compare", [src] | [src, _] | [src, _, _]) => {
             let repeats = args.get(1).map(|s| s.parse()).transpose()?.unwrap_or(3);
@@ -462,17 +687,29 @@ fn run() -> Result<()> {
             }
             let data = fs::read(src)?;
             let level = args.get(2).map(|s| s.parse()).transpose()?;
-            bench(cmd, &data, repeats, level, parallel)?;
+            #[cfg(feature = "cuda")]
+            if let Engine::Cuda(gpu) = &mut engine {
+                return cuda::bench(gpu, &data, repeats);
+            }
+            bench(cmd, &data, repeats, level, parallel, profile)?;
         }
         ("--help" | "-h", []) => println!("{USAGE}"),
         _ => return Err(USAGE.into()),
+    }
+    #[cfg(feature = "cuda")]
+    if let Engine::Cuda(gpu) = &mut engine {
+        let stats = gpu.take_stats();
+        eprintln!(
+            "CUDA ordered={} cpu_fallback={} batches={}",
+            stats.transformed, stats.fallback, stats.batches
+        );
     }
     Ok(())
 }
 
 fn main() {
     if let Err(e) = run() {
-        eprintln!("flux: {e}");
+        eprintln!("splatreel: {e}");
         std::process::exit(1);
     }
 }

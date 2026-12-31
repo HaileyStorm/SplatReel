@@ -1,0 +1,37 @@
+{
+  "title": "Tears of Steel (2012)",
+  "split": "test",
+  "file": "tears-of-steel-360.mp4",
+  "url": "https://video.blender.org/object-storage/web_videos/8533ea43-4271-4a57-9694-e9d0b35e1aa1-360.mp4",
+  "sha256": "a696e61bbe3644a3c68dff8338c156f9bfebd2e2597845c0dbe3fa8268fc539b",
+  "source": "https://video.blender.org/w/hs1zJY8mdr3iH2JNmxpeGV",
+  "credit": "Tears of Steel, (CC) Blender Foundation - http://www.tearsofsteel.org",
+  "license": "CC BY 3.0",
+  "license_url": "https://creativecommons.org/licenses/by/3.0/",
+  "project_terms": "https://mango.blender.org/about/",
+  "portrait_rights": "https://mango.blender.org/production/4-tb-original-4k-footage-available-as-cc-by/",
+  "scope": "Local codec test only. No footage or audio distributed. The actors retain personal image and privacy rights.",
+  "selection": "Zero-based presentation frames chosen by visible action before running any tracker or codec. Both clips use consecutive frames and start a new local timeline.",
+  "conversion": "OpenCV 4.13.0.92, FFmpeg CPU decoder. Lossless full-frame PNG sequences at source resolution and frame rate, without audio. Hashes cover concatenated row-major RGBA8 bytes with alpha 255.",
+  "size": [
+    864,
+    360
+  ],
+  "fps": 24,
+  "clips": [
+    {
+      "id": "bridge",
+      "first_frame": 720,
+      "frames": 96,
+      "content": "Two people turn and gesture on a canal bridge against a detailed background.",
+      "rgba_sha256": "9cc6cbb9dd99a10c2b79820a6181599f75bfe8fa81443b5d2c21c5d06640c6fb"
+    },
+    {
+      "id": "closeup",
+      "first_frame": 12436,
+      "frames": 60,
+      "content": "One person speaks and moves their head in a close shot against a canal backdrop.",
+      "rgba_sha256": "47ab8cc7f65c0af512e60d8aecfae03679dd08babb0f20303ec880ce92785325"
+    }
+  ]
+}

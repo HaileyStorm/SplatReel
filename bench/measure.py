@@ -49,12 +49,12 @@ def measure_rust(args, source, n, raw, size):
         raise RuntimeError("Missing verification")
     base, wt = re.search(r"bytes=(\d+) identical_stream=true encode_ms=([.\d]+)", log).groups()
     expected, wb, fb, ft = re.search(
-        r"raw=(\d+) wsp=(\d+) flux=(\d+)\s+flux_encode_ms=([.\d]+)", log).groups()
+        r"raw=(\d+) wsp=(\d+) reel=(\d+)\s+reel_encode_ms=([.\d]+)", log).groups()
     if (int(expected), int(wb), int(base)) != (raw, size, size):
         raise RuntimeError("Rust encoder did not reproduce input WSP")
     rows = {"subwind": [base, wt], "flux": [fb, ft]}
     for k in ("sequential", "shuffled"):
-        w, f = re.search(k + r"_ms wsp=([.\d]+) flux=([.\d]+)", log).groups()
+        w, f = re.search(k + r"_ms wsp=([.\d]+) reel=([.\d]+)", log).groups()
         rows["subwind"].append(w)
         rows["flux"].append(f)
     rows["flux"].append(re.search(r"p95_ms=([.\d]+)", log).group(1))

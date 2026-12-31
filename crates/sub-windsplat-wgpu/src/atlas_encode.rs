@@ -804,9 +804,9 @@ fn water_fill_select_from_gpu(
     while rem > 0 {
         let mut total_slack = 0usize;
         let mut total_weight = 0.0f64;
-        for c in 0..total_cells {
+        for (c, &used) in alloc.iter().enumerate() {
             let cap = gpu.cell_counts[c] as usize;
-            let slack = cap - alloc[c];
+            let slack = cap - used;
             if slack > 0 {
                 total_slack += slack;
                 total_weight += (slack as f64) * (1.0 + f64::from(sw * bscore(c)));
@@ -816,8 +816,8 @@ fn water_fill_select_from_gpu(
             break;
         }
         if rem >= total_slack {
-            for c in 0..total_cells {
-                alloc[c] = gpu.cell_counts[c] as usize;
+            for (c, used) in alloc.iter_mut().enumerate() {
+                *used = gpu.cell_counts[c] as usize;
             }
             break;
         }
@@ -825,13 +825,13 @@ fn water_fill_select_from_gpu(
         let mut added = 0usize;
         if total_weight > 0.0 {
             let inv_w = (rem as f64) / total_weight;
-            for c in 0..total_cells {
+            for (c, used) in alloc.iter_mut().enumerate() {
                 let cap = gpu.cell_counts[c] as usize;
-                let slack = cap - alloc[c];
+                let slack = cap - *used;
                 if slack > 0 {
                     let w = (slack as f64) * (1.0 + f64::from(sw * bscore(c)));
                     let grant = ((w * inv_w) as usize).min(slack);
-                    alloc[c] += grant;
+                    *used += grant;
                     added += grant;
                 }
             }
@@ -840,9 +840,9 @@ fn water_fill_select_from_gpu(
 
         if added == 0 {
             let mut candidates: Vec<(f64, usize)> = Vec::new();
-            for c in 0..total_cells {
+            for (c, &used) in alloc.iter().enumerate() {
                 let cap = gpu.cell_counts[c] as usize;
-                let slack = cap - alloc[c];
+                let slack = cap - used;
                 if slack > 0 {
                     let w = (slack as f64) * (1.0 + f64::from(sw * bscore(c)));
                     candidates.push((w, c));

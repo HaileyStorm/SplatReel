@@ -172,7 +172,7 @@ int main(int argc, char** argv) try {
 
     std::string stream;
     auto enc = measure(passes, [&] {
-        Drawings owned = input; // exclude input copy, as in flux compare
+        Drawings owned = input; // exclude input copy, as in splatreel compare
         auto start = Clock::now();
         stream = encode_wind(options, version, owned);
         return start;

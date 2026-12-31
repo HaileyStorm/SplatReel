@@ -8,7 +8,7 @@ use crate::rans::{
 };
 use alloc::{vec, vec::Vec};
 
-const BAD: Error = Error::Invalid("Invalid Flux entropy lane");
+const BAD: Error = Error::Invalid("Invalid SplatReel entropy lane");
 const MASK: u32 = TOTAL - 1;
 
 // Place small signed residuals next to one another in the header. The
@@ -46,10 +46,10 @@ fn read_model(src: &mut &[u8], table: &mut [u32]) -> Result<()> {
         let mut f = u32::from(byte(src)?);
         if f >= 128 {
             let hi = u32::from(byte(src)?);
-            check(hi != 0, "Noncanonical Flux frequency")?;
+            check(hi != 0, "Noncanonical SplatReel frequency")?;
             f = (f & 127) | (hi << 7);
         }
-        check(f < rem, "Oversubscribed Flux model")?;
+        check(f < rem, "Oversubscribed SplatReel model")?;
         freq[symbol(j)] = f;
         rem -= f;
     }
@@ -73,15 +73,22 @@ pub(super) fn encode<const N: usize>(
     context: impl Fn(usize, &[u8]) -> usize,
     models: &mut Vec<u8>,
     body: &mut Vec<u8>,
+    slots: &mut Vec<u16>,
 ) {
     let first = symbols.first().copied().unwrap_or(0);
     if symbols.iter().all(|&s| s == first) {
         models.extend_from_slice(&[0, 0, 0, 0, first]);
         return;
     }
+    // The reverse pass reads one compact parameter index per symbol.
+    // Reuse the storage across lanes and only classify each sample once.
+    const { assert!(N <= 256) };
     let mut hist = vec![[0u32; 256]; N];
-    for (i, &s) in symbols.iter().enumerate() {
-        hist[context(i, symbols)][s as usize] += 1;
+    slots.resize(symbols.len(), 0);
+    for (i, (&s, slot)) in symbols.iter().zip(slots.iter_mut().rev()).enumerate() {
+        let c = context(i, symbols);
+        hist[c][s as usize] += 1;
+        *slot = (c as u16) << 8 | u16::from(s);
     }
     let size_at = models.len();
     models.extend_from_slice(&[0; 4]);
@@ -97,22 +104,29 @@ pub(super) fn encode<const N: usize>(
             }
         }
     }
-    let begin = body.len();
-    body.extend_from_slice(&[0; 16]);
     let mut state = [LOWER; 4];
-    for (i, &s) in symbols.iter().enumerate().rev() {
-        let (inv, width, start) = params[context(i, symbols)][s as usize];
-        let x = &mut state[i & 3];
-        if (*x >> (32 - BITS)) >= width {
-            body.extend_from_slice(&(*x as u16).to_le_bytes());
-            *x >>= 16;
-        }
+    // Reverse-ordered indices double as the emitted word buffer.
+    // A step emits at most one word, so end never passes the read head.
+    let mut end = 0;
+    for i in 0..slots.len() {
+        let (inv, width, start) = params.as_flattened()[slots[i] as usize];
+        let x = &mut state[(slots.len() - 1 - i) & 3];
+        let flush = u32::from((*x >> (32 - BITS)) >= width);
+        slots[end] = *x as u16;
+        end += flush as usize;
+        *x >>= 16 * flush;
         // x < width * 2^20: ceil(2^44/width) is exact here.
         let q = ((u64::from(*x) * inv) >> 44) as u32;
         *x += q * (TOTAL - width) + start;
     }
-    for (dst, x) in body[begin..begin + 16].chunks_exact_mut(4).zip(state) {
-        dst.copy_from_slice(&x.to_le_bytes());
+    let begin = body.len();
+    body.reserve(16 + end * 2);
+    for x in state {
+        body.extend_from_slice(&x.to_le_bytes())
+    }
+    body.resize(begin + 16 + 2 * end, 0);
+    for (dst, word) in body[begin + 16..].chunks_exact_mut(2).zip(&slots[..end]) {
+        dst.copy_from_slice(&word.to_le_bytes())
     }
     models[size_at..size_at + 4].copy_from_slice(&((body.len() - begin) as u32).to_le_bytes());
 }
@@ -154,7 +168,7 @@ pub(super) fn decode<const N: usize>(
     }
     check(
         len >= 16 && len.is_multiple_of(2) && (len - 16) / 2 <= symbols.len(),
-        "Invalid Flux lane length",
+        "Invalid SplatReel lane length",
     )?;
     let (data, tail) = body.split_at_checked(len).ok_or(BAD)?;
     // read_model overwrites the entire active prefix. Keep the high-water
@@ -170,7 +184,7 @@ pub(super) fn decode<const N: usize>(
     let mut state = [0u32; 4];
     for (x, bytes) in state.iter_mut().zip(data.chunks_exact(4)) {
         *x = u32::from_le_bytes(bytes.try_into().unwrap());
-        check(*x >= LOWER, "Invalid Flux initial state")?;
+        check(*x >= LOWER, "Invalid SplatReel initial state")?;
     }
     let mut pos = len;
     // Materialize the offsets separately: the context pass can run ahead
@@ -221,7 +235,7 @@ pub(super) fn decode<const N: usize>(
         }
         i += 1;
     }
-    check(pos == 16 && state == [LOWER; 4], "Invalid Flux final state")?;
+    check(pos == 16 && state == [LOWER; 4], "Invalid SplatReel final state")?;
     *body = tail;
     Ok(())
 }

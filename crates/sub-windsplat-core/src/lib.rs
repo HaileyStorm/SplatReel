@@ -1,5 +1,5 @@
-//! Bit-exact `#![no_std]` + `alloc` Rust implementation of the WindSplat (`WSP2`–`WSP6`)
-//! lossless animated splat container format and codec.
+//! SplatReel animation codec (`reel` module with the `zstd` feature) and
+//! bit-exact `#![no_std]` + `alloc` implementation of WindSplat (`WSP2`–`WSP6`).
 
 #![no_std]
 
@@ -16,7 +16,7 @@ pub mod encoder;
 pub mod error;
 #[cfg(feature = "zstd")]
 #[deny(unsafe_code)]
-pub mod flux;
+pub mod reel;
 pub mod forest;
 pub mod grid;
 pub mod lattice;

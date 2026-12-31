@@ -14,7 +14,6 @@
 //! plane relative to the anchor or previous record. Integer additions wrap.
 use crate::error::{check, Error, Result};
 use crate::{FrameDecoder, FrameEncoder, ZstdCodec};
-use alloc::vec;
 use alloc::vec::Vec;
 
 const MAX_PERIOD: usize = 512;
@@ -408,9 +407,8 @@ pub(super) fn decode(
     )?;
     let len = z.frame_content_size(packet)?;
     check(len <= (n * STRIDE + 32) as u64 && len >= 32, BAD)?;
-    let mut raw = vec![0; len as usize];
-    z.decompress_exact(packet, &mut raw)?;
-    let mut s = raw.as_slice();
+    let raw = z.inflate(packet, len as usize)?;
+    let mut s = &raw[..];
     let header = take(&mut s, 24)?;
     let p = word(header, 0) as usize;
     let blocks = word(header, 4) as usize;

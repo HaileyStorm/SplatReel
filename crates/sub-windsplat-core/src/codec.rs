@@ -149,10 +149,10 @@ pub struct ZstdCodec {
 impl ZstdCodec {
     /// Create a new `ZstdCodec` with reusable compression and decompression contexts.
     pub fn new() -> Result<Self> {
-        let cctx = zstd_safe::CCtx::try_create()
-            .ok_or(Error::Invalid("Missing compression context"))?;
-        let mut dctx = zstd_safe::DCtx::try_create()
-            .ok_or(Error::Invalid("Missing decompression context"))?;
+        let cctx =
+            zstd_safe::CCtx::try_create().ok_or(Error::Invalid("Missing compression context"))?;
+        let mut dctx =
+            zstd_safe::DCtx::try_create().ok_or(Error::Invalid("Missing decompression context"))?;
         dctx.set_parameter(zstd_safe::DParameter::WindowLogMax(MAX_ZSTD_WINDOW_LOG))
             .map_err(|_| Error::Invalid("Missing decompression context"))?;
         Ok(Self {
@@ -160,6 +160,19 @@ impl ZstdCodec {
             dctx,
             scratch: Vec::new(),
         })
+    }
+
+    /// Inflate into the context's reusable byte buffer. The caller must
+    /// bound the size from the packet layout before requesting storage.
+    pub(crate) fn inflate(&mut self, src: &[u8], size: usize) -> Result<&mut [u8]> {
+        let mut buf = core::mem::take(&mut self.scratch);
+        if buf.len() < size {
+            buf.resize(size, 0);
+        }
+        let result = self.decompress_exact(src, &mut buf[..size]);
+        self.scratch = buf;
+        result?;
+        Ok(&mut self.scratch[..size])
     }
 
     /// Return the underlying `libzstd` version string.
