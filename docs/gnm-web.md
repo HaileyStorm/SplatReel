@@ -30,6 +30,14 @@ is opt-in on browsers with file handles. To use a textured head, include
 selectors are independent, so CPU tracking can feed a WebGPU encoder or
 WebGPU tracking can feed CPU workers.
 
+For a 3D head, **Head shape** offers a per-frame estimate, a lock on the
+first clear frame or **Whole shot · two passes**. The last choice uses
+all valid estimates within each continuous face track. It can project a
+later pose back to the beginning of a profile turn. The worker keeps
+about 12 kB of observations per tracked frame in memory and reads the
+selected images again for the fit. A supplied landmark reference takes
+priority from its frame. Divide clips at known scene cuts.
+
 The CPU example uses `ort.wasm.min.mjs`, `ort-wasm-simd-threaded.mjs`
 and `ort-wasm-simd-threaded.wasm`.
 
@@ -104,7 +112,12 @@ For a sequence, reuse the tracker and head. On a clear frame, use
 lock shape and pivots. Passing `{ reference }` instead also calibrates depth,
 offsets and scales from a 23,328-byte `Uint8Array` in the
 [native reference format](gnm-native.md#guiding-the-fit-with-a-keyframe-or-reference).
-A missing fit at a requested anchor throws. On other misses, `head.fallback`
+A missing fit at a requested anchor throws. To try a rigid refit when
+the parameter estimator rejects a pose, request
+`tracker.track(imageData, { keepLandmarks: true })` and pass that result
+to `head.fit`. The returned observations can have `valid: false`.
+Check `head.recovered` for a rigid refit. Its shape can follow the image
+while missing a change in expression. When fitting fails, `head.fallback`
 becomes true and the output is a 27×27 grid sampling the current frame.
 Loss clears the anchor. Call `head.reset()` at cuts and redetections.
 Set a cut when changing between grid and head. Use the same `camera` for
@@ -113,6 +126,9 @@ When an external estimate omits sigma, fitting assumes 1% crop uncertainty.
 Pass these records to the [worker encoder](web.md#encode-fitted-drawings)
 with stride 32 and `{ profile: "human" }`. Lossless recovery starts at
 the fitted bytes.
+
+See the [whole-shot and WebGPU results](../bench/fitting.md) for the
+two-person bridge shot and a 100-frame synthetic sequence.
 
 ## CPU check
 
@@ -125,7 +141,7 @@ GPU disabled and FP32 landmarks. Threaded runs used cross-origin isolation.
 The browser uses a 640-pixel detector input and bilinear crops. It rejected
 a blank frame. Origin-private test files verified IndexedDB restore after
 reload, missing-file detection and forget.
-The operating-system picker was not exercised manually.
+Multi-file selection also ran in the browser fitter. The native directory permission prompt was not tested.
 
 On the 100-frame synthetic `set_01` development clip, JavaScript and Python
 fits given the same model outputs differed by at most 0.18 µm per

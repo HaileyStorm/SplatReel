@@ -8,7 +8,9 @@ import math
 import os
 from pathlib import Path
 import subprocess
+from tempfile import TemporaryFile
 from time import perf_counter
+from zlib import crc32
 
 import cv2
 import numpy as np
@@ -56,9 +58,13 @@ class Tracker:
 
     def detect(self, rgba):
         h, w = rgba.shape[:2]
-        ratio = 320 / max(h, w)
+        # Retain small, turned faces in wide shots. This runs only when
+        # acquiring a track. Subsequent crops still use the same network.
+        side = 640 if max(h, w) > 640 else 320
+        self.yunet.setInputSize((side, side))
+        ratio = side / max(h, w)
         target = (max(1, round(w * ratio)), max(1, round(h * ratio)))
-        pad = np.zeros((320, 320, 3), np.uint8)
+        pad = np.zeros((side, side, 3), np.uint8)
         pad[:target[1], :target[0]] = cv2.resize(rgba[:, :, 2::-1], target)
         faces = self.yunet.detect(pad)[1]
         if faces is None or not len(faces):
@@ -117,6 +123,69 @@ class Tracker:
         return None, False
 
 
+def refit_pose(last, glr, camera):
+    """Refit a recent valid 3D shape to current rays when a profile turns."""
+    if last is None or glr is None:
+        return None
+    points, scale = last
+    observed = glr[:, :2].astype(np.float64)
+    extent = np.ptp(observed, axis=0).max()
+    if extent < 1 or not np.isfinite(observed).all():
+        return None
+    f, c = camera.diagonal()[:2], camera[:2, 2]
+    rays = (observed - c) / f
+    confidence = 1 / (1 + (glr[:, 2:] / 0.01)**2)
+    u, v = rays.T
+    center = points.mean(0, dtype=np.float64)
+    local = points - center
+    start = center.copy()
+    prev = points[:, :2] / points[:, 2:] * f + c
+    if np.linalg.norm((observed - prev).mean(0)) > 0.45 * extent:
+        return None
+    jac = np.zeros((len(points), 2, 6))
+    jac[:, 0, 3] = jac[:, 1, 4] = 1
+    jac[:, :, 5] = -rays
+    for _ in range(8):
+        xyz = local + center
+        # Linearize the two ray constraints X-uZ=0, Y-vZ=0 about the
+        # centroid. Each row has three rotation and three translation terms.
+        residual = rays * xyz[:, 2:] - xyz[:, :2]
+        x, y, z = local.T
+        jac[:, 0, 0], jac[:, 0, 1], jac[:, 0, 2] = -u*y, z+u*x, -y
+        jac[:, 1, 0], jac[:, 1, 1], jac[:, 1, 2] = -z-v*y, v*x, x
+        error = np.linalg.norm(residual * f, axis=1, keepdims=True)
+        weight = confidence / np.maximum(1, error / (.04*extent*center[2]))
+        a = jac.reshape(-1, 6)
+        w = (jac * weight[:, :, None]).reshape(-1, 6).T
+        try:
+            step = np.linalg.solve(w @ a, w @ residual.ravel())
+        except np.linalg.LinAlgError:
+            return None
+        theta = np.linalg.norm(step[:3])
+        if not np.isfinite(step).all() or theta > .65:
+            return None
+        rotation = cv2.Rodrigues(step[:3])[0]
+        local = local @ rotation.T
+        center += step[3:]
+        if not .65*start[2] < center[2] < 1.5*start[2]:
+            return None
+        if np.dot(step, step) < 1e-12:
+            break
+    rigid = local + center
+    if not np.isfinite(rigid).all() or rigid[:, 2].min() < .03:
+        return None
+    predicted = rigid[:, :2] / rigid[:, 2:] * f + c
+    gap = np.median(np.linalg.norm(observed - predicted, axis=1))
+    if gap > 0.065 * extent:
+        return None
+    xy = predicted + (observed - predicted) * confidence
+    xyz = rigid.copy()
+    xyz[:, :2] = (xy - c) * xyz[:, 2:] / f
+    # Propagate only the rigid result. Reapplying image-space corrections
+    # to the reference would distort the shape over a long profile turn.
+    return (rigid, scale), (xyz.astype(np.float32), xy.astype(np.float32), scale)
+
+
 class Landmarks:
     """Apply the GNM Head v4 joint hierarchy to its reduced landmark basis."""
 
@@ -135,7 +204,8 @@ class Landmarks:
         self.reset()
 
     def reset(self):
-        self.anchor = self.reference = None
+        self.anchor = self.reference = self.last = None
+        self.recovered = False
 
     @staticmethod
     def align(xyz, rays, confidence):
@@ -168,7 +238,27 @@ class Landmarks:
         self.reference = ratio, (points - xyz * ratio) @ head, scale
         return points, uv, scale
 
+    def basis(self, shape):
+        g = self.g
+        neutral = shape @ g["identity_basis"]
+        pivots = g["joints"] + (shape @ g["joint_basis"]).reshape(4, 3)
+        return neutral, pivots
+
     def project(self, glr, camera, key, reference):
+        self.recovered = False
+        fit = self._estimate(glr, camera, key, reference)
+        if fit is not None:
+            self.last = fit[0], fit[2]
+        elif not key:
+            recovered = refit_pose(self.last, glr, camera)
+            if recovered is not None:
+                self.last, fit = recovered
+                self.recovered = True
+        if fit is None:
+            self.reset()
+        return fit
+
+    def _estimate(self, glr, camera, key, reference):
         names = ["expression.coefficients", "identity.coefficients", "rotations.rotmats",
                  "translation.camera", "valid"]
         expr, shape, turns, shift, valid = self.params.run(
@@ -177,11 +267,7 @@ class Landmarks:
         if not valid[0]:
             return None
         g = self.g
-        if self.anchor is None:
-            neutral = shape[0] @ g["identity_basis"]
-            pivots = g["joints"] + (shape[0] @ g["joint_basis"]).reshape(4, 3)
-        else:
-            neutral, pivots = self.anchor
+        neutral, pivots = self.anchor or self.basis(shape[0])
         local = g["template"] + (expr[0] @ g["expression_basis"] + neutral).reshape(COUNT, 3)
         axes = turns[0].copy()
         moved = np.empty_like(pivots)
@@ -303,6 +389,122 @@ def metadata(path):
     return rows
 
 
+def readings(frames, authored):
+    """Use identical frame validation, timing and intrinsics on both passes."""
+    size = None
+    for i, rgba in enumerate(frames):
+        h, w = rgba.shape[:2]
+        if size is None:
+            size = (w, h)
+            f = math.hypot(*size) * math.sqrt(3) / 2
+            default = np.array([f, f, w / 2, h / 2], np.float32)
+        if size != (w, h) or max(size) > 4096 or i >= 1_000_000:
+            raise ValueError("frames must have fixed dimensions up to 4096 and count up to 1000000")
+        if authored is not None and i >= len(authored):
+            raise ValueError("too few timing rows")
+        timing = authored[i] if authored is not None else (i, 1, int(i == 0), default)
+        lens = timing[3]
+        fx, fy, cx, cy = lens if np.all(lens[:2] > 0) else default
+        camera = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]], np.float32)
+        yield i, rgba, timing, camera
+    if size is None or (authored is not None and len(authored) != i + 1):
+        raise ValueError("empty input or excess timing rows")
+
+
+class ShotPlan:
+    """Cache compact observations, then replay pixels with one shape per track."""
+
+    dtype = np.dtype([("image", "<u4"), ("present", "?"), ("fresh", "?"),
+                      ("camera", "<f4", (3, 3)), ("glr", "<f4", (COUNT, 3))], align=True)
+
+    def __init__(self, cache, source, tracker, head, anchors):
+        self.cache = cache
+        self.starts = {}
+        self.tracks = []
+        self.inference = 0.
+        means = []
+        active = None
+        automatic = True
+        row = np.zeros(1, dtype=self.dtype)
+        for i, rgba, timing, camera in source:
+            cut = timing[2]
+            start = perf_counter()
+            glr, fresh = tracker.track(rgba, cut)
+            if cut or fresh or glr is None or i in anchors:
+                # Supplied references always take priority from their frame
+                # forward. Never combine shapes across a redetection or cut.
+                active = None
+                automatic = i not in anchors
+            if automatic and glr is not None:
+                if active is None:
+                    active = dict(start=i, first=None, total=None, count=0)
+                    means.append(active)
+                identity, valid = head.params.run(
+                    ["identity.coefficients", "valid"],
+                    {"points": np.ascontiguousarray(glr[None, :, :2]), "camera_to_image": camera[None]})
+                if valid[0] and np.isfinite(identity).all():
+                    if not active["count"]:
+                        active["total"] = np.zeros_like(identity[0], dtype=np.float64)
+                        active["first"] = i
+                    active["last"] = i
+                    active["total"] += identity[0]
+                    active["count"] += 1
+            self.inference += perf_counter() - start
+            row["image"], row["camera"] = crc32(rgba), camera
+            row["present"], row["fresh"] = glr is not None, fresh
+            if glr is not None:
+                row["glr"] = glr
+            cache.write(row.tobytes())
+        self.length = i + 1
+        self.size = rgba.shape
+        start = perf_counter()
+        for segment in means:
+            count = segment["count"]
+            if not count:
+                continue
+            mean = (segment["total"] / count).astype(np.float32)
+            # A valid identity estimate can still fail reprojection with
+            # the common shape. Start from a pose we can actually render.
+            basis = head.basis(mean)
+            head.reset()
+            for first in range(segment["first"], segment["last"] + 1):
+                head.anchor = basis
+                row = self.get(first)
+                fit = head.project(row["glr"], row["camera"], False, None)
+                if fit is not None:
+                    break
+            else:
+                continue
+            index, seed = first, None
+            if first > segment["start"]:
+                # Work back from a later usable pose over a leading profile.
+                # Keep only the rigid state for the earliest reachable frame.
+                last = fit[0], fit[2]
+                for frame in range(first - 1, segment["start"] - 1, -1):
+                    row = self.get(frame)
+                    back = refit_pose(last, row["glr"], row["camera"])
+                    if back is None:
+                        break
+                    index, seed, last = frame, last, back[0]
+            self.starts[index] = mean, seed
+            self.tracks.append(dict(start=segment["start"], observations=count,
+                                    first_valid=first, apply_from=index))
+        head.reset()
+        self.inference += perf_counter() - start
+
+    def get(self, i):
+        self.cache.seek(i * self.dtype.itemsize)
+        return np.frombuffer(self.cache.read(self.dtype.itemsize), dtype=self.dtype, count=1)[0]
+
+    def replay(self, i, rgba):
+        if i >= self.length or rgba.shape != self.size:
+            raise ValueError("input changed between shot passes")
+        row = self.get(i)
+        if row["image"] != crc32(rgba):
+            raise ValueError(f"input changed between shot passes at frame {i}")
+        return (row["glr"] if row["present"] else None), bool(row["fresh"])
+
+
 def run(args):
     cv2.setNumThreads(1)
     cv2.ocl.setUseOpenCL(False)
@@ -322,11 +524,12 @@ def run(args):
         raise ValueError("duplicate keyframe")
     if anchors and (generator is None or min(anchors) < 0):
         raise ValueError("anchors require landmarks and nonnegative frame numbers")
-    missing, fallback = [], []
-    size = None
+    missing, fallback, recovered = [], [], []
+    plan = None
     inference = 0.0
     with ExitStack() as stack:
-        frames, rate = inputs(args.source, stack)
+        decoder = stack.enter_context(ExitStack())
+        frames, rate = inputs(args.source, decoder)
         if args.fps is not None:
             rate = args.fps
         if rate is None or rate <= 0 or max(rate.numerator, rate.denominator) > 0xffffffff:
@@ -338,29 +541,29 @@ def run(args):
             folder.mkdir()
             tables[mode] = stack.enter_context((folder / "timeline.tsv").open("x", newline=""))
         ready = perf_counter()
+        if args.shot:
+            cache = stack.enter_context(TemporaryFile(dir=args.output))
+            plan = ShotPlan(cache, readings(frames, authored), tracker, generator, anchors)
+            inference += plan.inference
+            decoder.close()
+            frames, _ = inputs(args.source, stack)
         last_missing = False
-        for i, rgba in enumerate(frames):
+        for i, rgba, (tick, hold, cut, lens), camera in readings(frames, authored):
             height, width = rgba.shape[:2]
-            if size is None:
-                size = (width, height)
-                f = math.hypot(*size) * math.sqrt(3) / 2
-                default = np.array([f, f, width / 2, height / 2], np.float32)
-            if size != (width, height) or max(size) > 4096 or i >= 1_000_000:
-                raise ValueError("frames must have fixed dimensions up to 4096 and count up to 1000000")
-            if authored is not None and i >= len(authored):
-                raise ValueError("too few timing rows")
-            tick, hold, cut, lens = (authored[i] if authored is not None
-                                     else (i, 1, int(i == 0), default))
-            fx, fy, cx, cy = lens if np.all(lens[:2] > 0) else default
-            camera = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]], np.float32)
             before = perf_counter()
-            glr, fresh = tracker.track(rgba, cut) if tracker else (None, False)
+            if plan:
+                glr, fresh = plan.replay(i, rgba)
+            else:
+                glr, fresh = tracker.track(rgba, cut) if tracker else (None, False)
             if tracker and glr is None:
                 missing.append(i)
             key, fitted = i in anchors, None
             if generator is not None:
                 if cut or fresh or key:
                     generator.reset()
+                if plan and i in plan.starts:
+                    shape, generator.last = plan.starts[i]
+                    generator.anchor = generator.basis(shape)
                 fitted = (generator.project(glr, camera, key, anchors.get(i))
                           if glr is not None else None)
                 if fitted is None:
@@ -368,6 +571,8 @@ def run(args):
                         raise ValueError(f"cannot anchor frame {i} without a usable fit")
                     generator.reset()
                     fallback.append(i)
+                elif generator.recovered:
+                    recovered.append(i)
             if tracker:
                 inference += perf_counter() - before
             if args.strict and (glr is None or (generator is not None and fitted is None)):
@@ -390,19 +595,21 @@ def run(args):
                     last_missing = fitted is None
                 values = [tick, hold, int(reset), *(format(float(v), ".9g") for v in lens), path.name]
                 print(*values, sep="\t", file=table)
-        if size is None or (authored is not None and len(authored) != i + 1):
-            raise ValueError("empty input or excess timing rows")
+        if plan and plan.length != i + 1:
+            raise ValueError("input changed between shot passes")
         if anchors and max(anchors) > i:
             raise ValueError("anchor beyond end of input")
     fitted_at = perf_counter()
     stats = dict(frames=i + 1, width=width, height=height,
                  fps=f"{rate.numerator}/{rate.denominator}", group=args.group,
-                 missing_glr=missing, fallback_grid=fallback, modes=modes,
+                 missing_glr=missing, fallback_grid=fallback, pose_refit=recovered, modes=modes,
                  anchors=sorted(anchors), references=sorted(i for i, p in anchors.items() if p),
                  threads=args.threads, inference_seconds=inference,
                  landmark_device=args.device if tracker else None,
                  landmark_model=tracker.graph.name if tracker else None,
                  setup_seconds=ready - start, fit_and_write_seconds=fitted_at - ready)
+    if plan:
+        stats["shot_shapes"] = plan.tracks
     if args.splatreel:
         stats["pack"] = {}
         for mode in modes:
@@ -441,6 +648,8 @@ def main():
                         help="defaults to landmarks with models and full-frame raster otherwise")
     parser.add_argument("--fps", type=Fraction, help="tick rate, e.g. 30000/1001")
     parser.add_argument("--timing", type=Path, help="one row per input: tick hold cut fx fy cx cy")
+    parser.add_argument("--shot", action="store_true",
+                        help="use all tracked frames for head shape and recover leading profiles in two passes")
     parser.add_argument("--keyframe", type=int, action="append", default=[], metavar="FRAME",
                         help="hold the shape predicted at this zero-based frame until a cut or loss")
     parser.add_argument("--reference", action="append", default=[], metavar="[FRAME=]FILE.splat",
@@ -458,6 +667,8 @@ def main():
         parser.error("face tracking requires --model-dir")
     if args.raster_guide and (args.mode not in ("raster", "both") or not args.splatreel):
         parser.error("--raster-guide requires --splatreel and raster or both mode")
+    if args.shot and args.mode == "raster":
+        parser.error("--shot requires landmarks, portrait or both mode")
     if args.codec and not args.splatreel:
         parser.error("--codec requires --splatreel")
     if not 1 <= args.group <= 64 or args.threads <= 0:

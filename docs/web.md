@@ -43,6 +43,8 @@ The full-frame path works without face tracking. For portraits, follow the
 729-point `.splat` drawing or a matching sequence of landmark drawings.
 A multi-drawing guide must match dimensions, stride and tick rate.
 A new landmark reference takes effect at the start of each hold.
+For a head that turns away, try **Whole shot · two passes**. A later
+clear view can guide earlier frames. The default fit is single-pass.
 
 ## Read, seek and prefetch
 

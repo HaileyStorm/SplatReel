@@ -209,7 +209,7 @@ export async function openGnm(ort, files, { provider = "wasm" } = {}) {
     }
 
     let previous;
-    async function track(frame, { box, camera } = {}) {
+    async function track(frame, { box, camera, keepLandmarks = false } = {}) {
         if (!landmarks) throw new Error("Image tracking requires a landmarks model");
         const image = imageBytes(frame);
         const old = previous;
@@ -218,20 +218,35 @@ export async function openGnm(ort, files, { provider = "wasm" } = {}) {
         else if (old?.width === image.width && old.height === image.height) box = old.box;
         else if (detector) box = await detect(ort, detector, image);
         else throw new Error("Supply a face box or face_detector.onnx");
-        if (!box) return null;
-        if (box !== old?.box) {
-            // Refine a fresh crop once. Subsequent frames can use the previous
-            // landmarks directly, saving one full landmark inference.
-            const initial = await locate(ort, landmarks, image, box);
-            if (!initial) return null;
-            box = initial.box;
+        let fresh = box !== old?.box;
+        let result;
+        while (box) {
+            if (fresh) {
+                const initial = await locate(ort, landmarks, image, box);
+                if (!initial) return null;
+                box = initial.box;
+            }
+            const candidate = await locate(ort, landmarks, image, box);
+            if (candidate && Math.max(candidate.box[2], candidate.box[3]) >= 48 &&
+                candidate.inside >= count * 0.35 && candidate.sigma.slice().sort()[count >> 1] <= 0.018) {
+                result = candidate;
+                break;
+            }
+            // A stale crop can miss the first frame after an edit. Try
+            // detection once on the same image, never on a supplied box.
+            if (fresh || !detector) return null;
+            fresh = true;
+            box = await detect(ort, detector, image);
         }
-        const result = await locate(ort, landmarks, image, box);
-        if (!result || Math.max(result.box[2], result.box[3]) < 48 ||
-            result.inside < count * 0.35 || result.sigma.slice().sort()[count >> 1] > 0.018) return null;
-        const output = await estimate(result.points, camera ?? gnmCamera(image.width, image.height), result.sigma);
-        if (output) previous = { box: result.box, width: image.width, height: image.height };
-        return output;
+        if (!result) return null;
+        camera ??= gnmCamera(image.width, image.height);
+        const output = await estimate(result.points, camera, result.sigma);
+        // The 2D tracker can survive a side view even when the parameter
+        // estimator explicitly rejects its 3D output. Discard that pose.
+        if (!output && !keepLandmarks) return null;
+        previous = { box: result.box, width: image.width, height: image.height };
+        return output ? { ...output, fresh }
+            : { valid:false, points:result.points, sigma:result.sigma, camera, fresh };
     }
 
     // Keep crop history in frame order and release sessions after in-flight

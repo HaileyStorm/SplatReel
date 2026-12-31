@@ -55,7 +55,8 @@ function controls() {
     el("clear").hidden = !guide;
     const head = el("mode").value !== "16";
     el("required").textContent = head ? "Required" : "Optional";
-    el("lock-row").hidden = !head;
+    el("shape-row").hidden = !head;
+    el("shape-note").hidden = !head || el("shape").value !== "shot";
     el("fit-note").textContent = el("mode").value === "portrait" ?
         "Project visible detail onto one tracked head. Missed detections use a flat surface." :
         head ? "Track one face. Missed detections use a flat grid." :
@@ -264,7 +265,7 @@ upload("choose","media",([file]) => load(file));
 el("demo").onclick = () => load();
 upload("choose-guide","guide",([file]) => { guide = file; configure(); status("Reference selected."); });
 el("clear").onclick = () => { guide = null; configure(); status("Reference removed."); };
-for (const id of ["mode","codec","provider","fps","maxside","duration","start","lock"]) {
+for (const id of ["mode","codec","provider","fps","maxside","duration","start","shape"]) {
     el(id).onchange = () => { configure(); status("Ready to fit."); };
 }
 
@@ -332,6 +333,7 @@ el("settings").onsubmit = async event => {
     const options = {stride:el("mode").value === "16" ? 16 : 32, width:input.canvas.width, height:input.canvas.height,
         fpsNum:fps, fpsDen:1, group:12};
     const label = media === sample ? "point-study" : media.name.replace(/\.[^.]+$/,"");
+    const shape = options.stride === 32 ? el("shape").value : "frame";
     const then = performance.now();
     busy = true;
     try {
@@ -351,8 +353,9 @@ el("settings").onsubmit = async event => {
             if (data.error) throw new Error(data.error);
             if (data.packing) return status("Compressing fitted records…");
             if (data.sample != null) {
-                el("progress").value = (data.sample+1)/count;
-                status(`Fitting frame ${data.sample+1} of ${count}…`);
+                const progress = (data.sample+1)/count;
+                el("progress").value = shape === "shot" ? (Number(!data.analysis)+progress)/2 : progress;
+                status(`${data.analysis ? "Tracking" : "Fitting"} frame ${data.sample+1} of ${count}…`);
                 await show(data.sample);
                 if (job !== worker) return;
                 const image = input.getImageData(0,0,options.width,options.height);
@@ -369,13 +372,14 @@ el("settings").onsubmit = async event => {
             stop();
             const duration = ((performance.now()-then)/1000).toFixed(2);
             let extra = models.length ? ` · ${data.tracked}/${count} tracked` : "";
+            if (data.refitted) extra += ` · ${data.refitted} pose refits`;
             if (data.fallback) extra += ` · ${data.fallback} flat grid frames`;
             status(`Ready in ${duration} s${extra}. Previewing decoded records.`);
             el("stats").hidden = false;
             el("stats").textContent = `${(data.raw/options.stride).toLocaleString()} splats · ${(data.bytes.length/1024).toFixed(1)} KiB · ${(data.raw/data.bytes.length).toFixed(2)}× compression`;
         } catch (error) { if (job === worker) fail(error); }
     };
-    job.postMessage({options,count,files:models,reference:guide,texture:el("mode").value === "portrait",lock:el("lock").checked,
+    job.postMessage({options,count,files:models,reference:guide,texture:el("mode").value === "portrait",shape,
         codec:el("codec").value,
         workers:Math.min(count, Number(el("workers").value)), provider:el("provider").value});
 };

@@ -1,6 +1,7 @@
 // Browser equivalent of Landmarks and splats in human/track.py. The 729
 // samples retain GLR order. No triangles or connectivity enter the fit.
 import { gnmBytes, selectGnm } from "./gnm-files.mjs";
+import { refitPose } from "./refit.mjs";
 import { gnmCamera } from "./gnm.mjs";
 
 const count = 729, stride = 32;
@@ -269,13 +270,46 @@ function splats({ data, width, height }, { xyz, xy, scale }) {
 /** Compile the optional reduced landmark basis once per local model. */
 export async function openHead(files) {
     const g = await geometry(files), scale = footprints(g.template);
-    let anchor, fallback = false;
+    let anchor, last, fallback = false, recovered = false;
     function reset() {
-        anchor = null;
-        fallback = false;
+        anchor = last = null;
+        fallback = recovered = false;
+    }
+    // One uninterrupted, unanchored track. Estimate a common neutral shape
+    // from all valid observations. Walk back only as far as the current
+    // rays agree with that shape. Keep no image data in the plan.
+    function plan(faces, start, end) {
+        const identity = new Float64Array(253);
+        let first = -1, observations = 0;
+        for (let i = start; i < end; ++i) {
+            const face = faces[i];
+            if (!face?.valid) continue;
+            if (first < 0) first = i;
+            for (let j = 0; j < identity.length; ++j) identity[j] += face.identity[j];
+            ++observations;
+        }
+        if (!observations) return null;
+        const basis = shape(g, { identity: Float32Array.from(identity, x => x/observations) });
+        let direct;
+        for (; first < end; ++first) {
+            const face = faces[first];
+            if (face?.valid && (direct = fitFace(g, face, face.camera, scale, basis))) break;
+        }
+        if (!direct) return null;
+        let apply = first, seed = null, xyz = direct.xyz;
+        for (let i = first-1; i >= start; --i) {
+            const pose = refitPose(xyz, faces[i], faces[i].camera);
+            if (!pose) break;
+            const probe = pose.xyz.slice();
+            if (!project(probe, faces[i].camera, faces[i].points, pose.weights, pose.tolerance, .03)) break;
+            apply = i;
+            seed = xyz;
+            xyz = pose.xyz;
+        }
+        return { basis, seed, apply, first, observations };
     }
     function fit(image, face, { camera = face?.camera ?? gnmCamera(image.width, image.height),
-        keyframe = false, reference } = {}) {
+        keyframe = false, reference, shot, lockFirst = false } = {}) {
         const { width, height, data } = image;
         if (![width, height].every(n => Number.isInteger(n) && n > 0 && n <= 4096) ||
             !(data instanceof Uint8Array || data instanceof Uint8ClampedArray) ||
@@ -289,16 +323,35 @@ export async function openHead(files) {
             throw new RangeError("Invalid GNM head parameters");
         }
         const key = keyframe || reference != null;
-        if (key) reset();
-        const frame = face?.valid ? fitFace(g, face, camera, scale, anchor, reference) : null;
+        if (key || face?.fresh) reset();
+        if (shot && !key) {
+            anchor = shot.basis;
+            last = shot.seed ? {xyz: shot.seed, scale} : null;
+        }
+        recovered = false;
+        let frame = face?.valid ? fitFace(g, face, camera, scale, anchor, reference) : null;
+        if (frame) {
+            last = {xyz:frame.xyz,scale:frame.scale};
+        } else if (last && face && !key) {
+            const pose = refitPose(last.xyz,face,camera);
+            if (pose) {
+                const xyz = pose.xyz.slice();
+                const xy = project(xyz,camera,face.points,pose.weights,pose.tolerance,.03);
+                if (xy) {
+                    last.xyz = pose.xyz;
+                    frame = {xyz,xy,scale:last.scale};
+                    recovered = true;
+                }
+            }
+        }
         if (!frame) {
             reset();
             if (key) throw new Error("Cannot anchor without a usable head fit");
         }
         const records = splats(image, frame ?? grid(width, height, camera));
-        if (key) anchor = frame.basis;
+        if (key || (lockFirst && frame?.basis && !anchor)) anchor = frame.basis;
         fallback = !frame;
         return records;
     }
-    return { reset, fit, get fallback() { return fallback; } };
+    return { reset, fit, plan, get recovered() { return recovered; }, get fallback() { return fallback; } };
 }

@@ -22,7 +22,7 @@ Speeds are in-memory codec throughput on a Ryzen 9 7900X with 12 CPU threads. Th
 
 Scrub to a drawing, switch to **Centers** or **Depth**, then choose **Inspect** and pick a splat to see its exact bytes. The portrait shows three views of one set of splats fitted from a [synthetic video](demo/assets/NOTICE.txt).
 
-[Desktop and held-out results](bench/desktop.md) · [Codec comparisons](bench/README.md) · [Stills vs. sequences](bench/stills.csv) · [How it works](docs/design.md) · [Format and Rust API](docs/format.md) · [Browser API](docs/web.md)
+[Desktop and held-out results](bench/desktop.md) · [Fitting quality](bench/fitting.md) · [Codec comparisons](bench/README.md) · [Stills vs. sequences](bench/stills.csv) · [How it works](docs/design.md) · [Format and Rust API](docs/format.md) · [Browser API](docs/web.md)
 
 ## What you can make
 
@@ -48,7 +48,7 @@ target/release/splatreel extract output/raster.sreel 0 first.raw
 
 Substitute a PNG or a directory of images for the movie. Use a fresh output directory. The local adapter writes uncompressed intermediate frames, so allow space for them.
 
-For **optional references**, pass `--raster-guide first.raw` for an aligned drawing, or a timed `.sreel` guide for several drawings. In portrait mode, `--keyframe 0` holds the first estimated neutral shape. Use `--reference 0=first.splat --reference 48=next.splat` for calibrated 729-point head references. See [video and portrait fitting](docs/gnm-native.md) for the local model files and camera requirements.
+For **optional references**, pass `--raster-guide first.raw` for an aligned drawing, or a timed `.sreel` guide for several drawings. In portrait mode, `--shot` estimates head shape from the whole track in two passes. Use `--keyframe 0` to hold the first estimated shape. Use `--reference 0=first.splat --reference 48=next.splat` for calibrated 729-point head references. See [video and portrait fitting](docs/gnm-native.md) for the local model files and camera requirements.
 
 ## Pack existing splats
 

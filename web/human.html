@@ -102,7 +102,14 @@
             <input id="guide" type="file" accept=".raw,.splat,.sreel" hidden>
           </div>
           <p class="note" id="guide-note">Aligned .raw drawing or timed .sreel clip</p>
-          <label class="check" id="lock-row" hidden><input type="checkbox" id="lock">Lock shape on the first clear frame</label>
+          <label id="shape-row" hidden>Head shape
+            <select id="shape">
+              <option value="frame">Estimate per frame</option>
+              <option value="first">Lock on first clear frame</option>
+              <option value="shot">Whole shot · two passes</option>
+            </select>
+          </label>
+          <p id="shape-note" class="note" hidden>Use later views to help fit earlier frames. A supplied reference takes priority.</p>
         </section>
       </fieldset>
       <div class="action"><button class="primary wide" id="fit" type="submit">Fit and encode</button></div>

@@ -125,6 +125,28 @@ when the fixed shape would otherwise bias the projection. A missing or
 unusable requested anchor is an error. These options affect the 32-byte
 track only, including when exporting both modes.
 
+## Fitting a whole shot
+
+For a clip that begins in profile, try a two-pass fit. The first pass
+estimates one neutral shape from all accepted observations in each
+uninterrupted track. A later clear pose can also guide earlier frames.
+The second pass revisits the source for each frame's colors, pose and
+expression. The landmark image network runs once per tracking step.
+A temporary file holds about 8.8 kB of observations per frame. Keep the
+source unchanged until both passes finish.
+
+```sh
+python human/track.py clip.mp4 shot --model-dir "$models" --mode portrait --shot --splatreel target/release/splatreel
+```
+
+A cut, lost detection or fresh acquisition separates tracks. Mark known
+cuts with `--timing`. A supplied keyframe or reference takes precedence
+from its frame until the next anchor, cut or loss. `shot_shapes` in
+`track.json` gives the track start, count of shape observations, first
+usable pose and earliest frame it could guide. With `--mode both`, the
+second pass changes only the 3D landmark fit. Whole-shot fitting models
+one head at a time. It does not jointly reconstruct the rest of a scene.
+
 ## What the files contain
 
 * YuNet selects a large, confident detection. GLR predicts 729 locations
@@ -142,10 +164,14 @@ track only, including when exporting both modes.
   use neutral fourth-neighbour spacing for their radii, 40% thickness,
   and bilinear image samples. Coordinates outside the image can be transparent.
 * Every input frame gets a timeline row. On a miss, raster mode keeps the
-  pixels and omits the `.glr`. A failed 3D fit produces a clearly different
-  fallback, a 27 × 27 grid sampling the **current** frame at a nominal depth
-  of one metre. A change between grid and face starts a key. Inspect the
-  zero-based `missing_glr` and `fallback_grid` lists in `track.json`, or use
+  pixels and omits the `.glr`. If the parameter estimator rejects the pose but
+  the visible landmarks remain reliable, the fitter tries to align the
+  last usable 3D shape to the current image with a rotation and translation.
+  The refit checks depth and projection error. It can preserve a turned
+  profile but may miss changes in expression. A failed fit falls back to
+  a 27 × 27 grid sampling the **current** frame at a nominal depth of one
+  metre. A change between grid and face starts a key. Inspect the
+  zero-based `missing_glr`, `pose_refit` and `fallback_grid` lists in `track.json`, or use
   `--strict` to reject any missing fit. The detector cannot guarantee
   identity continuity across people, occlusions or cuts.
 * The grid size stays fixed and each dimension must be at most 4096.
@@ -158,50 +184,16 @@ track only, including when exporting both modes.
   uses the default 60° diagonal camera while keeping the supplied metadata.
   Without a sidecar each frame lasts one tick. Audio is excluded.
 
-## Reference experiment
+## Results
 
-Two synthetic Google GNM clips, 100 drawings each at 384 × 480 and 10 Hz,
-were fitted with and without the first drawing as a reference. All 200
-drawings yielded a face. The initial reference came from the unanchored
-fit, so the experiment measures the effect of **locking shape**, without
-introducing extra 3D information.
-
-| Development clip | Median change in pair length, mm | With reference, mm | Median GLR projection gap, px | With reference, px |
-|---|---:|---:|---:|---:|
-| set_01 | 0.631 | 0.417 | 0.275 | 0.234 |
-| set_02 | 0.415 | 0.267 | 0.411 | 0.326 |
-
-The median change in pair length fell by **34% and 36%**. To repeat the
-calculation, reshape `expression_basis` to 383 × 729 × 3 and take the
-Euclidean norm over the first and last axes. Choose the 88 markers in
-the lowest quartile with `weights[:, 1] > 0.95`. Keep the 3,437 unordered
-pairs separated by over 40 mm in the neutral template. Pool absolute
-changes in 3D pair distance over successive frames and take the median.
-For the second metric project every fitted XYZ with its timeline camera
-and take the median 2D distance to the corresponding GLR observation.
-Rigid movement leaves true pair lengths unchanged. The measurements
-indicate temporal stability and agreement with the detector. Neither
-establishes true depth or visual quality. The model's estimator used all
-four sample clips during training.
-
-The local run used a Ryzen 9 7900X, Python 3.12.16, NumPy 2.6.0, OpenCV
-5.1.0 and ONNX Runtime 1.32.0 on CPU, with four inference threads and one
-OpenBLAS thread. Floating-point libraries can change the low bits of
-newly fitted records. For a codec comparison, reuse the same exported
-files. To reproduce with the [pinned synthetic clips and source hashes](https://github.com/google/GNM/blob/aa3c1150a8b0ab75304cd8784a840accb5a47f0c/gnm/prediction/fitter/sample_data/README.md)
-from Google LLC (GNM Team), use fresh directories and the model setup above.
-
-```sh
-base=https://raw.githubusercontent.com/google/GNM/aa3c1150a8b0ab75304cd8784a840accb5a47f0c/gnm/prediction/fitter/sample_data/video
-for name in set_01 set_02
-do
-  curl -fL "$base/$name/clip_01.mp4" -o "bench/data/$name.mp4" || exit 1
-  python human/track.py "bench/data/$name.mp4" "bench/data/$name" --model-dir "$models" --mode both
-  python human/track.py "bench/data/$name.mp4" "bench/data/$name-ref" --model-dir "$models" \
-    --reference "bench/data/$name/landmarks/0000000.splat"
-done
-```
+On four synthetic portrait clips, holding the first estimated shape
+reduced the median change in marker-pair length by 19–42%. Fitting the
+whole shot reduced it by 20–43%. The projections on two clips moved
+slightly farther from their image landmarks. The
+[measurements and reproduction steps](../bench/fitting.md) include
+two live-action shots, the effect of facial guidance on full-frame image
+quality and the cost of CPU, CUDA, Wasm and WebGPU tracking.
 
 See the [model notice](https://huggingface.co/sayakaaiart/gnm-v4-lite/blob/5c626890145ff9773ec131a3516e336d206893e8/NOTICE)
 for attribution to GNM Tracker contributors, Google GLR and GNM, Salvador
-Medina and YuNet. Weights, videos and per-frame data stay outside Git.
+Medina and YuNet. Local model files and source footage stay outside Git. The [portrait demo](../demo/README.md) includes the fitted splats and renders with their credits.
