@@ -83,4 +83,18 @@ Build with `--features cuda` for [NVIDIA acceleration](docs/cuda.md). Use `--cud
 
 Twelve browser workers reached **550 MB/s encoding** and **2,086 MB/s decoding** on the same 21 animations with adaptive compression. For the three demos, decoding and rendering directly on an RTX 5090 through WebGPU was [5.4–7.1× faster](bench/desktop.md#rendering-the-demos) than using a single CPU worker and painter. Returning all records to the host favors CPU workers on this machine.
 
+## How SplatReel compares with WindSplat
+
+SplatReel builds on [SubWindSplat](https://github.com/sub-net/SubWindSplat), the Rust port of [WindSplat](https://github.com/waltwildwest/wind-splat). The Rust WSP encoder in this repository and the original C++ encoder produced byte-identical files.
+
+The [original comparison](bench/README.md#method) ran on one thread of an Intel Core i7-1270P. All three codecs received the same 887 fitted drawings and required keyframes. Sizes cover complete files. Speeds count uncompressed MB processed per second in memory. Encoder effort differed across presets.
+
+| 21 animations | Stored bytes | Encode MB/s | Sequential decode MB/s | Shuffled decode MB/s |
+|:--|--:|--:|--:|--:|
+| **SplatReel · adaptive** | **16,009,924** | **83.5** | **222.2** | **193.2** |
+| SubWindSplat · Rust | 17,179,837 | 4.0 | 182.0 | 118.0 |
+| WindSplat · C++17 | 17,179,837 | 4.3 | 107.5 | 71.1 |
+
+SplatReel used **6.8% fewer bytes** overall and produced smaller files on [19 of 21 clips](bench/README.md#individual-animations). WSP was smaller on *Robot HD* and *WING IT!*. Across the [three held-out clips](bench/README.md#held-out-transfer), the larger *WING IT!* file outweighed savings on *Ninja* and *Wolf*, so SplatReel used **10.3% more bytes**.
+
 [Source](crates/sub-windsplat-core/src/reel) · [License](LICENSE) · [Credits](NOTICE.md)
