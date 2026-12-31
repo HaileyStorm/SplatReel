@@ -1,7 +1,15 @@
 /target
+/bench/data/
 **/*.rs.bk
 *.partial
 *.wsp
 .working
 .working.*
 *.flux
+
+# Local coordination, tracker, and credentials
+/.beads/
+/.beads*.lock*
+/.beads-credential-key
+/.dolt/
+/.gpu-coord/

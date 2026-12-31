@@ -21,6 +21,15 @@ Inherit the global Codex operating policy and applicable skills. Read the README
   current lease for this project before use, revalidate as required while
   running, and withdraw when finished. Registration alone is not a lease. Do
   not borrow another project's identity or change coordinator priorities.
+- The canonical local Beads tracker is `/home/hailey/AI/FluxSplat/.beads`, with
+  the `fluxsplat` prefix and embedded Dolt backend. After the global activation
+  audit, use `bd -C /home/hailey/AI/FluxSplat` for tracker commands. The tracker
+  is excluded from Git; a Git clone does not contain its issues or history.
+  Keep automatic JSONL import/export and hook-driven staging disabled, and use
+  a Dolt remote only when it has been reviewed and the task authorizes it.
+- The full local tracker backup is at
+  `/home/hailey/.local/share/beads-backups/fluxsplat`. Maintain it with
+  `bd -C /home/hailey/AI/FluxSplat backup sync`; it is not cross-host sync.
 - Use focused, meaningful acceptance evidence. Keep local datasets and generated
   outputs out of Git, preserve unrelated work, and follow the global sentinel
-  and tracker rules. An absent tracker is not authorization to initialize one.
+  and tracker rules.
