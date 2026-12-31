@@ -122,7 +122,7 @@ pub(super) fn bench(gpu: &mut CudaCodec, source: &[u8], passes: usize) -> Result
     if enc[0].1.batches > 1 || dec[0].1.batches > 1 {
         // Same packet choices and transfers with host overlap disabled.
         gpu.set_overlap(false);
-        let (mut forward, mut inverse) = (Vec::new(), Vec::new());
+        let (mut forward, mut inverse, mut device) = (Vec::new(), Vec::new(), Vec::new());
         for _ in 0..passes {
             let start = Instant::now();
             let file = gpu.encode(&o, &drawings)?;
@@ -137,9 +137,17 @@ pub(super) fn bench(gpu: &mut CudaCodec, source: &[u8], passes: usize) -> Result
                 Ok(())
             })?;
             inverse.push((start.elapsed().as_secs_f64() * 1000., gpu.take_stats()));
+            let start = Instant::now();
+            let mut d = reel::Decoder::new(&file)?;
+            gpu.visit_device(&mut d, 0..n, |_, _, view| {
+                black_box(view);
+                Ok(())
+            })?;
+            device.push((start.elapsed().as_secs_f64() * 1000., gpu.take_stats()));
         }
         report("single_encode", raw, &mut forward);
         report("single_decode", raw, &mut inverse);
+        report("single_resident", raw, &mut device);
         gpu.set_overlap(true);
     }
     println!(

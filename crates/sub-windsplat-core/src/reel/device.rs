@@ -443,24 +443,39 @@ impl<B: AsRef<[u8]> + AsMut<[u8]> + Sync> Batch<B> {
     }
 }
 
+fn shift_table(p: usize, row: &mut [u32]) {
+    use crc32fast::Hasher;
+    let zeros = Hasher::new_with_initial_len(0, 1 << p);
+    for (i, block) in row.chunks_exact_mut(256).enumerate() {
+        for bit in 0..8 {
+            let mut unit = Hasher::new_with_initial(1 << (i * 8 + bit));
+            unit.combine(&zeros);
+            let value = unit.finalize();
+            for j in 0..1 << bit {
+                block[j + (1 << bit)] = block[j] ^ value;
+            }
+        }
+    }
+}
+
+// Whole tiles always span 4096, 8192 or 16384 bytes. Fold their CRCs
+// with the same byte tables as the shaders. Only the final partial tile
+// of each drawing needs the general variable-length combine operation.
+static TILE_SHIFT: std::sync::LazyLock<[[u32; 1024]; 3]> = std::sync::LazyLock::new(|| {
+    let mut tables = [[0; 1024]; 3];
+    for (i, row) in tables.iter_mut().enumerate() {
+        shift_table(i + 12, row);
+    }
+    tables
+});
+
 /// Tables for the parallel CRC-32 check on a device-resident decode. Table
 /// p shifts a CRC across 2^p bytes. The four byte contributions XOR together.
 /// Use the same polynomial and combination rule as the ordinary reader.
 pub fn crc_tables() -> Vec<u32> {
-    use crc32fast::Hasher;
     let mut tables = vec![0; 14 * 1024];
     for (p, row) in tables.chunks_exact_mut(1024).enumerate() {
-        let zeros = Hasher::new_with_initial_len(0, 1 << p);
-        for (i, block) in row.chunks_exact_mut(256).enumerate() {
-            for bit in 0..8 {
-                let mut unit = Hasher::new_with_initial(1 << (i * 8 + bit));
-                unit.combine(&zeros);
-                let value = unit.finalize();
-                for j in 0..1 << bit {
-                    block[j + (1 << bit)] = block[j] ^ value;
-                }
-            }
-        }
+        shift_table(p, row);
     }
     tables
 }
@@ -477,20 +492,27 @@ impl<B: AsRef<[u8]> + AsMut<[u8]> + Sync> Batch<B> {
             "Invalid SplatReel CRC tiling",
         )?;
         let tile_bytes = tile_records * self.options.stride as usize;
+        let table = &TILE_SHIFT[tile_bytes.trailing_zeros() as usize - 12];
         let mut iter = sums.iter();
         for row in &self.rows {
-            let mut crc = Hasher::new();
+            let mut crc = 0u32;
             let mut remaining = row.raw as usize;
-            while remaining > 0 {
-                let n = remaining.min(tile_bytes);
-                let sum = *iter.next().ok_or(INVALID)?;
-                crc.combine(&Hasher::new_with_initial_len(sum, n as u64));
-                remaining -= n;
+            while remaining >= tile_bytes {
+                let [a, b, c, d] = crc.to_le_bytes();
+                crc = table[a as usize]
+                    ^ table[256 + b as usize]
+                    ^ table[512 + c as usize]
+                    ^ table[768 + d as usize]
+                    ^ *iter.next().ok_or(INVALID)?;
+                remaining -= tile_bytes;
             }
-            check(
-                crc.finalize() == row.crc,
-                "SplatReel reconstruction checksum",
-            )?;
+            if remaining > 0 {
+                let sum = *iter.next().ok_or(INVALID)?;
+                let mut partial = Hasher::new_with_initial(crc);
+                partial.combine(&Hasher::new_with_initial_len(sum, remaining as u64));
+                crc = partial.finalize();
+            }
+            check(crc == row.crc, "SplatReel reconstruction checksum")?;
         }
         check(iter.next().is_none(), "Excess SplatReel tile CRCs")?;
         Ok(self.jobs[self.prefix][0] as usize)

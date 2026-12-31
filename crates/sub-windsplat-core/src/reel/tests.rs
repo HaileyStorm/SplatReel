@@ -1,6 +1,45 @@
 use super::*;
 
 #[test]
+fn device_tile_checksums_cover_full_and_partial_drawings() -> Result<()> {
+    // A CPU-only build can check both device tile sizes against complete
+    // drawings without emulating the predictor or depending on a GPU.
+    for stride in [16, 32] {
+        let options = Options {
+            stride,
+            ..Options::default()
+        };
+        let drawings: Vec<_> = [1024, 1537]
+            .into_iter()
+            .enumerate()
+            .map(|(frame, n)| Drawing {
+                timing: Timing {
+                    frame: frame as u32,
+                    ..Timing::default()
+                },
+                cut: true,
+                records: (0..n * stride)
+                    .map(|i| (i ^ (i >> 6) ^ (i >> 11)) as u8)
+                    .collect(),
+            })
+            .collect();
+        let file = encode_ordered(&options, &drawings)?;
+        let mut reader = Decoder::new(&file)?;
+        let batch = device::Batch::decode(&mut reader, 0..drawings.len())?;
+        for records in [256, 512] {
+            let mut sums: Vec<_> = drawings
+                .iter()
+                .flat_map(|d| d.records.chunks(records * stride as usize).map(checksum))
+                .collect();
+            assert_eq!(batch.verify_tiles(&sums, records)?, 0);
+            sums[1] ^= 1;
+            assert!(batch.verify_tiles(&sums, records).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn smallest_stream_preserves_registered_drawings_and_seeks() -> Result<()> {
     let o = Options {
         stride: 16,

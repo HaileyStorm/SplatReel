@@ -106,7 +106,7 @@ pub struct CudaCodec {
     finish: CudaFunction,
     checksums: CudaFunction,
     tables: Option<CudaSlice<u32>>,
-    tile_crc: Vec<u32>,
+    tile_crc: Option<Host>,
     events: [CudaEvent; 4],
     buffers: Option<Buffers>,
     slots: [Slot; 2],
@@ -146,7 +146,7 @@ impl CudaCodec {
             finish: module.load_function("finish").map_err(error)?,
             checksums: module.load_function("checksums").map_err(error)?,
             tables: None,
-            tile_crc: Vec::new(),
+            tile_crc: None,
             events: [event()?, event()?, event()?, event()?],
             buffers: None,
             slots: Default::default(),
@@ -229,23 +229,68 @@ impl CudaCodec {
         if range.start > range.end || range.end > reader.index().len() {
             return Err(Error::Invalid("Invalid CUDA range"));
         }
-        let ctx = Arc::clone(self.stream.context());
-        let mut input = self.slots[0].input.take();
-        while !range.is_empty() {
-            let batch = Batch::decode_in(reader, range.clone(), |n| {
-                Host::staging(&mut input, &ctx, n)
-            })?;
-            self.transform(&batch, None, || Ok(()))?;
-            let mut offset = batch.verify_tiles(&self.tile_crc, 256)?;
-            let result = &self.buffers.as_ref().unwrap().src;
-            for i in range.start..batch.end() {
-                let end = offset + reader.index()[i].raw as usize;
-                visit(i, &self.stream, result.slice(offset..end))?;
-                offset = end;
-            }
-            range.start = batch.end();
+        if range.is_empty() {
+            return Ok(());
         }
-        self.slots[0].input = input;
+        let ctx = Arc::clone(self.stream.context());
+        fn prepare<'a>(
+            reader: &mut Decoder<'_>,
+            range: Range<usize>,
+            slot: &'a mut Option<Host>,
+            ctx: &Arc<CudaContext>,
+        ) -> Result<Batch<&'a mut [u8]>> {
+            Batch::decode_in(reader, range, |n| Host::staging(slot, ctx, n))
+        }
+        let mut slots = std::mem::take(&mut self.slots);
+        let [a, b] = &mut slots;
+        let end = range.end;
+        let mut first = prepare(reader, range.clone(), &mut a.input, &ctx)?;
+        loop {
+            // Fill the other pinned slab during upload and reconstruction.
+            // A renderer must get the verified records before the next upload
+            // reuses device storage. Its commands run on this same stream.
+            let more = self.overlap && first.end() < end;
+            let (_, next) = self.transform(&first, None, || {
+                more.then(|| prepare(reader, first.end()..end, &mut b.input, &ctx))
+                    .transpose()
+            })?;
+            self.deliver(range.start, &first, &mut visit)?;
+            range.start = first.end();
+            drop(first);
+            if range.start == end {
+                break;
+            }
+            if let Some(second) = next {
+                let more = second.end() < end;
+                let (_, third) = self.transform(&second, None, || {
+                    more.then(|| prepare(reader, second.end()..end, &mut a.input, &ctx))
+                        .transpose()
+                })?;
+                self.deliver(range.start, &second, &mut visit)?;
+                range.start = second.end();
+                let Some(next) = third else { break };
+                first = next;
+            } else {
+                first = prepare(reader, range.clone(), &mut a.input, &ctx)?;
+            }
+        }
+        self.slots = slots;
+        Ok(())
+    }
+
+    fn deliver(
+        &self,
+        first: usize,
+        batch: &Batch<&mut [u8]>,
+        visit: &mut impl FnMut(usize, &Arc<CudaStream>, CudaView<'_, u8>) -> Result<()>,
+    ) -> Result<()> {
+        let result = &self.buffers.as_ref().unwrap().src;
+        let skip = batch.jobs().len() - (batch.end() - first);
+        for (i, job) in batch.jobs()[skip..].iter().enumerate() {
+            let start = job[0] as usize;
+            let end = start + (job[1] * job[6]) as usize;
+            visit(first + i, &self.stream, result.slice(start..end))?;
+        }
         Ok(())
     }
 
@@ -347,7 +392,6 @@ impl CudaCodec {
             if self.tables.is_none() {
                 self.tables = Some(s.clone_htod(&crc_tables()).map_err(error)?);
             }
-            self.tile_crc.resize(tiles as usize, 0);
             &mut []
         };
         // A failed launch or event must not release host buffers while a
@@ -421,17 +465,31 @@ impl CudaCodec {
         }
         computed.record(s).map_err(error)?;
         let result = if batch.inverse() { &b.src } else { &b.dst };
-        if resident {
-            s.memcpy_dtoh(&b.totals.slice(..tiles as usize), &mut self.tile_crc)
+        let crc = if resident {
+            // Pageable downloads can block the host before it can prepare
+            // the next batch. Reuse a small pinned checksum allocation.
+            let bytes = Host::staging(&mut self.tile_crc, s.context(), tiles as usize * 4)?;
+            // SAFETY: the allocation is initialized and uniquely borrowed.
+            // Every u32 bit pattern is valid. Check alignment before use.
+            let (before, words, after) = unsafe { bytes.align_to_mut::<u32>() };
+            if !before.is_empty() || !after.is_empty() {
+                return Err(Error::Invalid("Unaligned CUDA checksum buffer"));
+            }
+            s.memcpy_dtoh(&b.totals.slice(..tiles as usize), words)
                 .map_err(error)?;
+            Some(words)
         } else {
             s.memcpy_dtoh(&result.slice(..bytes), output)
                 .map_err(error)?;
-        }
+            None
+        };
         downloaded.record(s).map_err(error)?;
         let work = during()?;
         downloaded.synchronize().map_err(error)?;
         std::mem::forget(pending);
+        if let Some(sums) = crc {
+            batch.verify_tiles(sums, 256)?;
+        }
         self.stats.batches += 1;
         let fallback = jobs.iter().filter(|job| job[7] != 0).count();
         self.stats.fallback += fallback;
