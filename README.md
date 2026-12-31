@@ -5,7 +5,7 @@
 Start from pixels alone, supply reference splats or keyframes, or pack your own splats directly. Screen-space fits keep a fixed viewpoint. Depth-guided fits capture visible surfaces, so moving the camera can reveal gaps.
 
 <p align="center">
-  <a href="https://haileystorm.github.io/splatreel/assets/splatreel-demo-v2.mp4"><img src="https://haileystorm.github.io/splatreel/assets/splatreel-demo-v2.gif" width="640" alt="A camera sweep around a paused jellyfish, a synthetic video beside its 3D portrait, and Koi pond in Render, Centers and Depth views"></a><br>
+  <a href="https://haileystorm.github.io/splatreel/assets/splatreel-demo-v2.mp4"><img src="https://haileystorm.github.io/splatreel/assets/splatreel-demo-v2.gif?v=189a9bd977" width="440" alt="A camera sweep around a paused jellyfish, a synthetic video beside its 3D portrait, and Koi pond in Render, Centers and Depth views"></a><br>
   <a href="https://haileystorm.github.io/splatreel/assets/splatreel-demo-v2.mp4">Watch the 29-second demo in 1080p</a> · Silent MP4 · 10.4 MB
 </p>
 
