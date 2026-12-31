@@ -1,6 +1,8 @@
 # SplatReel
 
-**SplatReel turns images and video into Gaussian splats, then compresses the fitted splats losslessly for seekable playback.** Supply a reference drawing or keyframes to guide the fit, start from the pixels alone, or pack your own splats directly.
+**SplatReel turns images and video into Gaussian splats with interactive 3D views, then compresses the fitted records losslessly for seekable playback.** [Drag the jellyfish in Moon tide](https://haileystorm.github.io/splatreel/#moon) to change perspective while it plays. [Shift the camera in a depth-guided scene](https://haileystorm.github.io/splatreel/fit/#scene) to see parallax.
+
+Start from pixels alone, supply reference splats or keyframes, or pack your own splats directly. Screen-space fits keep a fixed viewpoint. Depth-guided fits capture visible surfaces, so moving the camera can reveal gaps.
 
 On **400 frames fitted from video** with depth and a tracked subject, SplatReel packed **1.04 GB of 3D splats into 66.98 MB** (15.49×) with `--best`. The [faster adaptive encoder](bench/guides.md#full-scene-depth-and-compression) stored the same splats in 79.92 MB at 3,880 MB/s. On the bridge shot, tracking the person on the right raised [subject detail from 35.3 to 47.6 dB](bench/guides.md) in the screen-space fit. The file grew from 10.24 to 11.41 MB.
 

@@ -1,6 +1,8 @@
 # SplatReel player
 
-[Play the gallery](https://haileystorm.github.io/splatreel/) in a browser. Pause on a drawing, switch to **Centers** or **Depth**, then open **Inspect**. Click anywhere on the image to select the closest projected center, or enter its position in drawing order. The panel shows the decoded record, its exact bytes, the packet type, its key and the camera. **Save drawing** exports every record of the displayed drawing in order.
+[Play Moon tide](https://haileystorm.github.io/splatreel/#moon) and drag the jellyfish to change the 3D viewpoint. Watch the nearer strands shift against the ones behind them. Koi pond shows the fixed-view alternative. In the [depth-guided sample](https://haileystorm.github.io/splatreel/fit/#scene), choose **Fit and encode** and move **Camera shift** to try parallax yourself.
+
+Pause on a drawing, switch to **Centers** or **Depth**, then open **Inspect**. Click anywhere on the image to select the closest projected center, or enter its position in drawing order. The panel shows the decoded record, its exact bytes, the packet type, its key and the camera. **Save drawing** exports every record of the displayed drawing in order.
 
 | Play the splats | Drawings | Records per drawing | Raw bytes | Complete file | Watch the render |
 |:--|--:|:--|--:|--:|:--|
