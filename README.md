@@ -5,8 +5,8 @@
 Start from pixels alone, supply reference splats or keyframes, or pack your own splats directly. Screen-space fits keep a fixed viewpoint. Depth-guided fits capture visible surfaces, so moving the camera can reveal gaps.
 
 <p align="center">
-  <a href="https://haileystorm.github.io/splatreel/assets/splatreel-demo-v2.mp4"><img src="https://haileystorm.github.io/splatreel/assets/splatreel-demo-v2.gif?v=189a9bd977" width="440" alt="A camera sweep around a paused jellyfish, a synthetic video beside its 3D portrait, and Koi pond in Render, Centers and Depth views"></a><br>
-  <a href="https://haileystorm.github.io/splatreel/assets/splatreel-demo-v2.mp4">Watch the 29-second demo in 1080p</a> · Silent MP4 · 10.4 MB
+  <a href="https://haileystorm.github.io/splatreel/assets/splatreel-demo-v3.mp4"><img src="https://haileystorm.github.io/splatreel/assets/splatreel-demo-v3.gif" width="440" alt="Moon tide plays, then pauses as the camera turns through Render, Centers and Depth. A synthetic video appears beside its 3D portrait, followed by three views of Koi pond."></a><br>
+  <a href="https://haileystorm.github.io/splatreel/assets/splatreel-demo-v3.mp4">Watch the 29-second demo in 1080p</a> · Silent MP4 · 13.4 MB
 </p>
 
 On **400 frames fitted from video** with depth and a tracked subject, SplatReel packed **1.04 GB of 3D splats into 66.98 MB** (15.49×) with `--best`. The [faster adaptive encoder](bench/guides.md#full-scene-depth-and-compression) stored the same splats in 79.92 MB at 3,880 MB/s. On the bridge shot, tracking the person on the right raised [subject detail from 35.3 to 47.6 dB](bench/guides.md) in the screen-space fit. The file grew from 10.24 to 11.41 MB.
