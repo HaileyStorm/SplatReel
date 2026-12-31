@@ -129,7 +129,9 @@ The selected thumbnail loops silently while visible. **Source** shows the [origi
 
 Use the arrow keys to step, Home and End to seek, Space to play or pause, and F for full screen where available. Focused buttons and sliders also have their native keyboard actions. With reduced motion enabled, the player waits for Play.
 
-The default path uses WebAssembly workers and a CPU painter. On supported browsers the **WebGPU** option keeps a window of six drawings on the device. Moon tide and Koi pond use the ordered GPU transform. Portrait uses a compact projected-cell packet decoded by the CPU and uploaded for WebGPU rendering. See the [timings and image comparisons](../bench/desktop.md#rendering-the-demos).
+The player tries **WebGPU** first and falls back to WebAssembly workers and a CPU painter if WebGPU is unavailable or fails. Choose **CPU** under **Renderer** to keep using it as you switch scenes.
+
+WebGPU keeps a window of six drawings on the device. Moon tide and Koi pond use the ordered GPU transform. Portrait uses a compact projected-cell packet decoded by the CPU and uploaded for WebGPU rendering. See the [timings and image comparisons](../bench/desktop.md#rendering-the-demos).
 
 ### Run locally
 
