@@ -43,6 +43,15 @@ Depending on enabled Cargo features, builds may incorporate:
 | [cudarc](https://github.com/chelsea0x3b/cudarc) | Optional NVIDIA driver and NVRTC bindings | MIT OR Apache-2.0 |
 | [wasm-bindgen](https://github.com/wasm-bindgen/wasm-bindgen) | WebAssembly bindings | MIT OR Apache-2.0 |
 
+### Player and examples
+
+The [gallery](https://github.com/HaileyStorm/SplatReel/tree/main/demo) includes two
+original procedural animations and a portrait fitted from synthetic video
+by Google LLC (GNM Team), Apache 2.0. The gallery includes changes and
+attribution in `assets/NOTICE.txt`, the source license in
+`assets/Apache-2.0.txt` and notices for the WebAssembly dependencies in
+`third-party.txt`. No original movie or audio is distributed.
+
 ### Optional portrait fitting
 
 The fitting tools support the [GNM v4 Lite](https://huggingface.co/sayakaaiart/gnm-v4-lite/tree/5c626890145ff9773ec131a3516e336d206893e8)

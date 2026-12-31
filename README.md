@@ -4,14 +4,23 @@
 
 On **21 game and film animations**, SplatReel stored **114.52 MB in 15.62 MB** with `--best`. Every one of the 887 drawings decoded byte-for-byte, in painter order, with its original timing and camera values.
 
-| Same 6,879,089 splats | Stored bytes | Compression |
-|:--|--:|--:|
-| **21 animations · best** | **15,620,362** | **7.33×** |
-| 21 animations · adaptive | 16,009,924 | 7.15× |
-| 887 separate stills · best | 18,150,833 | 6.31× |
-| 21 animations · ordered for GPU playback | 31,679,730 | 3.61× |
+| Same 6,879,089 splats | Stored bytes | Compression | Encode MB/s | Decode MB/s |
+|:--|--:|--:|--:|--:|
+| **21 animations · best** | **15,620,362** | **7.33×** | 243 | 4,448 |
+| 21 animations · adaptive | 16,009,924 | 7.15× | 1,618 | 4,439 |
+| 21 animations · ordered for GPU playback | 31,679,730 | 3.61× | 5,575 | 10,118 |
+| 887 separate stills · best | 18,150,833 | 6.31× | — | — |
 
-The sizes include all headers, indexes, shared data and checksums. Fitting approximates the source image. These ratios compare the fitted records with the complete `.sreel` files. They don't measure compression of the original movie.
+Speeds are in-memory codec throughput on a Ryzen 9 7900X with 12 CPU threads. The sizes include all headers, indexes, shared data and checksums. Fitting approximates the source image. The ratios compare the fitted records with complete `.sreel` files.
+
+**[Play and inspect the splats in your browser](https://haileystorm.github.io/splatreel/)** · [Rendered videos and downloads](demo/README.md)
+
+| [Moon tide](https://haileystorm.github.io/splatreel/#moon) | [Koi pond](https://haileystorm.github.io/splatreel/#koi) | [Portrait](https://haileystorm.github.io/splatreel/#portrait) |
+|:--:|:--:|:--:|
+| [![Glowing jellyfish](demo/assets/moon.webp)](https://haileystorm.github.io/splatreel/#moon) | [![Koi among water lilies](demo/assets/koi.webp)](https://haileystorm.github.io/splatreel/#koi) | [![Three views of one synthetic face](demo/assets/portrait.webp)](https://haileystorm.github.io/splatreel/#portrait) |
+| 3D light · 8.32× | Screen space · 14.86× | Video to 3D splats · 11.32× |
+
+Scrub to a drawing, switch to **Centers** or **Depth**, then choose **Inspect** and pick a splat to see its exact bytes. The portrait shows three views of one set of splats fitted from a [synthetic video](demo/assets/NOTICE.txt).
 
 [Desktop and held-out results](bench/desktop.md) · [Codec comparisons](bench/README.md) · [Stills vs. sequences](bench/stills.csv) · [How it works](docs/design.md) · [Format and Rust API](docs/format.md) · [Browser API](docs/web.md)
 
@@ -61,8 +70,10 @@ The default encoder selects a predictor from the input. `--best` spends more tim
 
 ## Desktop and browser
 
-Build with `--features cuda` for NVIDIA acceleration. Use `--cuda` before a command for the ordered GPU path. The CPU handles entropy coding and can decode other packet kinds. The `duplex` command can encode one clip on the CPU while decoding another on CUDA, or reverse the roles.
+Build with `--features cuda` for [NVIDIA acceleration](docs/cuda.md). Use `--cuda` before a command for the ordered GPU path. The CPU handles entropy coding and can decode other packet kinds. The [duplex command](docs/cuda.md#two-clips-at-once) can encode one clip on the CPU while decoding another on CUDA, or reverse the roles.
 
 [Build the WebAssembly workers](docs/web.md#build) and run `python3 web/serve.py` to open the local video fitter. Select files on your device for [optional face guidance](docs/gnm-web.md). [WebGPU](docs/webgpu.md) is optional. The worker pool also runs on CPU-only browsers and Node.js.
+
+Twelve browser workers reached **550 MB/s encoding** and **2,086 MB/s decoding** on the same 21 animations with adaptive compression. For the three demos, decoding and rendering directly on an RTX 5090 through WebGPU was [5.4–7.1× faster](bench/desktop.md#rendering-the-demos) than using a single CPU worker and painter. Returning all records to the host favors CPU workers on this machine.
 
 [Source](crates/sub-windsplat-core/src/reel) · [License](LICENSE) · [Credits](NOTICE.md)

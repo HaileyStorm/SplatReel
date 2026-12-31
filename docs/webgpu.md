@@ -5,8 +5,9 @@ with literal and repeat fallbacks. It accepts 16- and 32-byte records.
 The GPU applies byte predictors and transposes the planes. Rust in Wasm
 selects predictors, runs Zstandard, writes the directory and verifies CRCs.
 All [packet kinds](format.md) remain readable. Existing surface, rig and
-other specialized packets decode in Wasm. A range containing only CPU
-packets skips GPU submission.
+other specialized packets decode in Wasm. A host read containing only CPU
+packets skips GPU submission. Device playback uploads those records for
+the renderer.
 
 The ordered profile trades some compression for parallel work. See the
 [desktop measurements](../bench/desktop.md) and compare complete file sizes
@@ -83,6 +84,12 @@ start ticks and holds survive.
 
 ## Render directly on the device
 
+The [gallery renderer](../demo/device.mjs) uses the same device for
+decoding and drawing. It copies spans into a six-drawing playback window
+and draws instanced splats with [WGSL](../demo/render.wgsl). See the
+[live player](https://haileystorm.github.io/splatreel/) and [CPU and GPU
+image comparisons](../bench/desktop.md#rendering-the-demos).
+
 `gpu.visitDevice(decoder, first, end, visit)` calls
 `visit(buffer, firstIndex, spans, device)` after verifying each batch.
 Each span gives `offset` and `size` in bytes in a GPU buffer that supports
@@ -95,6 +102,17 @@ To use separate CPU and GPU jobs, create a normal worker pool and a GPU
 instance, then use `Promise.all` with the CPU encode and GPU decode, or
 the reverse. The [duplex benchmark](../web/duplex-bench.mjs) compares both
 directions with serialized runs and checks the outputs.
+
+```js
+// cpuPool is an openReel pool. gpu, reader and encoder are independent
+// objects as in the example above. Each line runs two jobs concurrently.
+const [adaptive, gpuFrames] = await Promise.all([
+    cpuPool.encode(options, drawings), gpu.decode(reader, 0, count),
+]);
+const [ordered, cpuFrames] = await Promise.all([
+    gpu.encode(encoder), cpuPool.read(),
+]);
+```
 
 ## Measure
 
@@ -129,8 +147,8 @@ A software adapter such as SwiftShader is useful for compatibility testing.
 Report it separately from hardware results.
 
 `gpu.last` contains timings for the latest completed operation.
-The benchmark reports medians for the following fields in `forward` and
-`inverse`.
+The benchmark reports medians for the following fields in `forward`,
+`inverse` and `resident`.
 
 | Field | Meaning |
 |---|---|

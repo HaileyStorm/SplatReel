@@ -142,6 +142,11 @@ adds an independent key, so different batch limits can change the size.
 
 ## Measuring a pool
 
+See [measured throughput and startup](../bench/desktop.md#cpu-and-webassembly)
+for one to twelve workers, and the [GPU comparison](../bench/desktop.md#gpu-codecs)
+for ordered jobs. [The player](../demo/README.md) shows how to decode,
+draw and inspect individual records without selecting models.
+
 The [benchmark driver](../web/bench.mjs) times complete `read` and `encode`
 operations after warm-up, including the worker transfers, checksums and
 assembly. It reports startup separately. It marks all input self-keys as

@@ -1,0 +1,11 @@
+backend,direction,workers,cpu_workers,gpu_host_workers,passes,stored_bytes,separate_ms,full_ms,paired_ms
+cuda,cpu-encode,12,8,4,15,6408157,105.458158,98.219285,73.405800
+cuda,cuda-encode,12,10,2,15,18936032,98.686275,71.415513,62.689641
+cuda,cpu-encode,24,16,8,15,6408157,84.656274,100.357759,69.679499
+cuda,cuda-encode,24,20,4,15,18936032,78.687377,78.266563,69.228279
+webgpu,cpu-encode,4,4,0,7,6408157,960.225,,814.98
+webgpu,cpu-encode,8,8,0,7,6408157,897.135,,759.605
+webgpu,cpu-encode,12,12,0,7,6408157,728.97,,676.05
+webgpu,gpu-encode,4,4,0,7,18818515,526.18,,459.105
+webgpu,gpu-encode,8,8,0,7,18818515,424.01,,329.52
+webgpu,gpu-encode,12,12,0,7,18818515,368.22,,299.125
