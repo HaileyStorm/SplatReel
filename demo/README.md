@@ -22,7 +22,9 @@
 
 ## What's in the file
 
-The [format](../docs/format.md) stores records, a timeline, camera values, prediction data and checksums. The [player](player.mjs) downloads the selected file, decodes it in the browser and follows its timing. The choice of light accumulation, painter blending or the three portrait views belongs to the [scene renderer](scenes.mjs). The small WebP images are posters and thumbnails. The MP4s are separate, lossy exports rendered from the decoded files. Playback never samples the original video or the MP4.
+The [format](../docs/format.md) stores records, a timeline, camera values, prediction data and checksums. The [player](player.mjs) downloads the selected file, decodes it in the browser and follows its timing. The choice of light accumulation, painter blending or the three portrait views belongs to the [scene renderer](scenes.mjs). The main player draws the decoded splats. The MP4 links above are separate renders of those same records.
+
+The selected thumbnail loops silently while visible. **Source** shows the [original synthetic portrait video](assets/portrait-source.mp4) before fitting. Moon tide and Koi pond began as splats, so their previews show the corresponding **Render**. If reduced motion is enabled or video playback is unavailable, the thumbnails remain still.
 
 Use the arrow keys to step, Home and End to seek, Space to play or pause, and F for full screen where available. Focused buttons and sliders also have their native keyboard actions. With reduced motion enabled, the player waits for Play.
 

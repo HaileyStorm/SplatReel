@@ -14,7 +14,7 @@ GALLERY = "https://haileystorm.github.io/splatreel/"
 def files(fitter):
     for name in ("index.html", "mark.svg", "player.css", "render.wgsl", "third-party.txt",
                  "player.mjs", "painter.mjs", "inspect.mjs", "scenes.mjs", "device.mjs",
-                 "assets/NOTICE.txt", "assets/Apache-2.0.txt"):
+                 "assets/NOTICE.txt", "assets/Apache-2.0.txt", "assets/portrait-source.mp4"):
         yield DEMO / name, name
     for scene in ("moon", "koi", "portrait"):
         for extension in ("sreel", "webp", "mp4"):
@@ -54,11 +54,11 @@ def stage(folder, fitter=False):
         if source.suffix in (".mjs", ".html") and source.parent != WEB / "ort":
             # GitHub Pages serves .js with a module-compatible MIME type.
             code = source.read_text(encoding="utf8")
+            if name == "index.html":
+                code = code.replace("../web/human.html", "./fit/" if fitter else GALLERY + "fit/")
             code = code.replace("../web/", "./runtime/").replace(".mjs", ".js")
-            if fitter and name == "index.html":
-                code = code.replace(GALLERY + "fit/", "./fit/")
             if name == "fit/index.html":
-                code = code.replace("./human.js", "../runtime/human.js").replace(GALLERY, "../")
+                code = code.replace("./human.js", "../runtime/human.js").replace("../demo/", "../")
             path.write_text(code, encoding="utf8")
         else:
             copyfile(source, path)
