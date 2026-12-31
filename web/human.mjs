@@ -1,6 +1,8 @@
 import init, { ReelDecoder } from "./pkg/reel_wasm.js";
-import { selectGnm, pickGnm, restoreGnm, forgetGnm } from "./gnm-files.mjs";
+import { selectModels, pickModels, restoreModels, forgetModels } from "./model-files.mjs";
 import { drawHead } from "./preview.mjs";
+import { makeSceneView } from "./scene.mjs";
+import { subjectBox } from "./box.mjs";
 import { study } from "./study.mjs";
 
 const el = id => document.getElementById(id);
@@ -8,7 +10,22 @@ const input = el("image").getContext("2d", { willReadFrequently: true });
 const output = el("result").getContext("2d");
 const sample = { name: "Point study · built-in sample", width: 720, height: 560, length: 2 };
 let media = sample, models = [], guide = null, worker, reader, file, playing, lenses;
-let previewBytes, previewIndex;
+let previewBytes, previewIndex, renderScene;
+const maps={mask:[],depth:[]};
+const sceneMode=()=>el("mode").value==="scene";
+const useSampleDepth=()=>media===sample && sceneMode() && el("depth-source").value==="sample";
+const headMode=()=>["32","portrait"].includes(el("mode").value);
+const focusMode=()=>headMode() ? "off" : el("focus").value;
+const boxMode=()=>["box","track"].includes(focusMode());
+const selected=name=>models.some(f=>f.name===name);
+const faceSelected=()=>["params.onnx","landmarks.onnx","landmarks_fp16.onnx","face_detector.onnx","geometry.npz"].some(selected);
+const hasLandmarks=()=>selected("landmarks.onnx") || selected("landmarks_fp16.onnx");
+const edgeFiles=["vision_encoder.onnx","mask_decoder.onnx","memory_attention.onnx","memory_encoder.onnx","model.safetensors"];
+const selection=subjectBox(el("selection"),el("bounds"),()=>{
+    if(reader) configure();
+    if(selection.read()) status("Subject box set on the first frame.");
+    else status("Choose a box inside the source image.",true);
+});
 let current = 0, count = 24, fps = 12, start = 0, busy = false, view = "source";
 let painting = Promise.resolve(), revision = 0;
 const views = ["source","compare","fitted"];
@@ -25,10 +42,14 @@ function status(message, error = false) {
 function problem(error) {
     if (error?.name !== "AbortError") status(error?.message || String(error), true);
 }
+function overlay() {
+    selection.display(boxMode() && !busy && !reader && !current && !playing, input.canvas.width,input.canvas.height);
+}
 function setView(next) {
     view = next;
     el("stage").dataset.view = next;
     el("turn").hidden = next === "source" || reader?.options()[0] !== 32;
+    el("fill-row").hidden = !sceneMode() || el("turn").hidden;
     for (const name of views) el(name).setAttribute("aria-pressed", String(name === next));
 }
 for (const name of views) el(name).onclick = () => setView(name);
@@ -36,6 +57,7 @@ for (const name of views) el(name).onclick = () => setView(name);
 function pause() {
     if (playing) cancelAnimationFrame(playing);
     playing = null;
+    overlay();
     el("play").title = "Play";
     el("play").setAttribute("aria-label", "Play");
     el("play").querySelector("path").setAttribute("d","M6 3l15 9-15 9z");
@@ -49,17 +71,47 @@ function controls() {
     el("compare").disabled = el("fitted").disabled = !reader;
     for (const id of ["back","play","next","cursor"]) el(id).disabled = count < 2 || busy;
     el("progress").hidden = !worker;
-    el("model-name").textContent = models.length ? `GNM Lite · ${models.length} files` : "No model selected";
+    const head=headMode(), scene=sceneMode(), focus=focusMode();
+    const depthFiles=scene && el("depth-source").value==="maps";
+    const names=[];
+    if(faceSelected()) names.push(selected("params.onnx") && hasLandmarks() ? "GNM Lite" : "GNM Lite (incomplete)");
+    if(edgeFiles.some(selected)) names.push(edgeFiles.every(selected) ? "EdgeTAM" : "EdgeTAM (incomplete)");
+    if(selected("model.onnx")) names.push("Depth Anything");
+    el("model-name").textContent = models.length
+        ? names.join(" + ") + " · " + models.length + (models.length === 1 ? " file" : " files")
+        : "No model selected";
     el("provider-row").hidden = !models.length;
+    el("face-row").hidden = head || !faceSelected();
     el("codec-note").hidden = !["ordered","webgpu"].includes(el("codec").value);
     el("clear").hidden = !guide;
-    const head = el("mode").value !== "16";
-    el("required").textContent = head ? "Required" : "Optional";
+    el("required").textContent = head || (scene && el("depth-source").value==="model") || focus==="track" ? "Required" : "Optional";
+    el("guides").hidden=head;
+    el("guide-label").textContent=scene ? "Depth required" : "Optional";
+    el("depth-panel").hidden=!scene;
+    el("depth-pick").hidden=!depthFiles;
+    el("sample-depth").hidden=el("sample-depth").disabled=media!==sample;
+    el("sample-note").hidden=!useSampleDepth();
+    el("depth-model-note").hidden=el("depth-source").value!=="model";
+    el("mask-pick").hidden=focus!=="maps";
+    el("bounds-panel").hidden=!boxMode();
+    el("order").hidden=!depthFiles && focus!=="maps";
+    el("bounds-note").textContent=focus==="track" ?
+        "Drag on the first frame or enter coordinates. EdgeTAM follows one subject." :
+        "Drag on the first frame or enter coordinates. The box stays in place.";
+    for(const key of ["depth","mask"]) {
+        const files=maps[key];
+        el("remove-"+key).hidden=!files.length;
+        el(key+"-note").textContent=files.length ? (files.length===1 ? files[0].name : files.length+" files") :
+            key==="depth" ? "16-bit grayscale PNG or .depth · positive mm" :
+                "8-bit grayscale PNG or .mask · white protects detail";
+    }
+    overlay();
     el("shape-row").hidden = !head;
     el("shape-note").hidden = !head || el("shape").value !== "shot";
     el("fit-note").textContent = el("mode").value === "portrait" ?
         "Project visible detail onto one tracked head. Missed detections use a flat surface." :
         head ? "Track one face. Missed detections use a flat grid." :
+        scene ? "Fit the whole visible surface, including people and background." :
         "Keep the whole image. Add face guidance for finer detail.";
     el("guide-note").textContent = guide?.name || (head ?
         "A matching 729-point .splat or timed .sreel track" : "Aligned .raw drawing or timed .sreel clip");
@@ -70,8 +122,14 @@ function reset() {
     revision++;
     reader?.free();
     reader = file = lenses = previewBytes = previewIndex = null;
-    el("yaw").value = 0;
-    el("angle").value = "0°";
+    renderScene = null;
+    const scene=sceneMode();
+    el("view-label").textContent=scene ? "Camera shift" : "View angle";
+    el("yaw").min=scene ? -5 : -35;
+    el("yaw").max=scene ? 5 : 35;
+    el("yaw").step=scene ? .1 : 1;
+    el("yaw").value=0;
+    el("angle").value=scene ? "0%" : "0°";
     setView("source");
     el("stats").hidden = true;
     controls();
@@ -113,6 +171,11 @@ async function load(file) {
         if (media.url) URL.revokeObjectURL(media.url);
         media.image?.close();
         media = next;
+        if(media===sample) el("depth-source").value="sample";
+        else if(el("depth-source").value==="sample") el("depth-source").value="maps";
+        maps.depth = [];
+        maps.mask = [];
+        el("bounds").value="";
         el("demo").hidden = media === sample;
         el("filename").textContent = media.name;
         el("timing").hidden = !media.length;
@@ -133,8 +196,7 @@ async function load(file) {
     }
 }
 
-// For a registered frame, expand each fitted footprint exactly once. A 32-byte
-// head instead previews the stored centers and scales under the stored camera.
+// Draw only the decoded bytes, using the projection selected for this fit.
 function preview(index) {
     if (index !== previewIndex) {
         previewBytes = reader.decode(index);
@@ -157,18 +219,25 @@ function preview(index) {
     } else {
         lenses ??= new Float32Array(reader.index().buffer);
         const lens = lenses.subarray(10*index+6, 10*index+10);
-        drawHead(output, bytes, lens, input.canvas.width, input.canvas.height,
-            Number(el("yaw").value)*Math.PI/180, el("mode").value === "portrait");
+        if(sceneMode()) {
+            renderScene ??= makeSceneView(input.canvas.width,input.canvas.height,w,h);
+            const rgba=renderScene(bytes,lens,Number(el("yaw").value),el("fill").checked);
+            output.putImageData(new ImageData(rgba,w,h),0,0);
+        } else {
+            drawHead(output, bytes, lens, input.canvas.width, input.canvas.height,
+                Number(el("yaw").value)*Math.PI/180, el("mode").value === "portrait");
+        }
     }
 }
 
 function rotate(angle) {
     el("yaw").value = angle;
-    el("angle").value = angle+"°";
+    el("angle").value = angle+(sceneMode() ? "%" : "°");
     if (reader) preview(current);
 }
 el("yaw").oninput = event => rotate(event.target.value);
 el("front").onclick = () => rotate(0);
+el("fill").onchange = () => rotate(el("yaw").value);
 
 async function draw(index) {
     const {width,height} = input.canvas;
@@ -190,7 +259,8 @@ async function draw(index) {
             throw new Error("This video frame could not be decoded.");
         }
     }
-    if (media === sample) study(input,t/sample.length);
+    let depth;
+    if (media === sample) depth=study(input,t/sample.length,!!worker && useSampleDepth());
     else {
         input.clearRect(0,0,width,height);
         input.drawImage(media.video ?? media.image,0,0,width,height);
@@ -198,6 +268,8 @@ async function draw(index) {
     if (reader) preview(index);
     el("time").value = `${index+1} / ${count}`;
     el("cursor").value = current = index;
+    overlay();
+    return depth;
 }
 
 function show(index) {
@@ -261,16 +333,36 @@ function upload(button, field, accept) {
         if (files.length) try { await accept(files); } catch (error) { problem(error); }
     };
 }
+el("draw-box").onclick=()=>{
+    configure();
+    el("workspace").scrollIntoView({block:"start"});
+    status("Drag a rectangle around the subject on the first frame.");
+};
 upload("choose","media",([file]) => load(file));
 el("demo").onclick = () => load();
 upload("choose-guide","guide",([file]) => { guide = file; configure(); status("Reference selected."); });
 el("clear").onclick = () => { guide = null; configure(); status("Reference removed."); };
-for (const id of ["mode","codec","provider","fps","maxside","duration","start","shape"]) {
-    el(id).onchange = () => { configure(); status("Ready to fit."); };
+for (const key of ["depth","mask"]) {
+    upload("choose-"+key,key,files=>{
+        maps[key]=files;
+        configure();
+        status("Selected "+files.length+" "+key+(files.length===1 ? " map." : " maps."));
+    });
+    el("remove-"+key).onclick=()=>{
+        maps[key]=[];
+        configure();
+        status("Removed "+key+" maps.");
+    };
+}
+for (const id of ["mode","codec","provider","fps","maxside","duration","start","shape","depth-source","face-enabled","focus"]) {
+    el(id).onchange = () => {
+        configure();
+        status(boxMode() && !selection.read() ? "Draw a subject box on the first frame." : "Ready to fit.");
+    };
 }
 
 async function setModels(selected, remembered) {
-    if (!remembered && !el("forget").hidden) await forgetGnm();
+    if (!remembered && !el("forget").hidden) await forgetModels();
     models = selected;
     el("forget").hidden = !models.length;
     el("remember").checked = remembered;
@@ -280,18 +372,18 @@ async function setModels(selected, remembered) {
 async function chooseModels(directory) {
     try {
         const remember = el("remember").checked;
-        await setModels(await pickGnm({directory,remember}),remember);
+        await setModels(await pickModels({directory,remember}),remember);
     } catch (error) { problem(error); }
 }
 el("folder").onclick = () => chooseModels(true);
-upload("files","models",async list => setModels(await selectGnm(list),false));
+upload("files","models",async list => setModels(await selectModels(list),false));
 if (pickers) el("files").onclick = () => {
     if (el("remember").checked) return chooseModels(false);
     el("models").click();
 };
 el("forget").onclick = async () => {
     try {
-        await forgetGnm();
+        await forgetModels();
         models = [];
         el("remember").checked = false;
         el("forget").hidden = true;
@@ -302,7 +394,7 @@ el("forget").onclick = async () => {
 el("remember").onchange = async e => {
     try {
         if (!e.target.checked) {
-            await forgetGnm();
+            await forgetModels();
             status("File locations will no longer be remembered.");
         } else if (models.length) {
             status("Select the model files again to remember their locations.");
@@ -329,11 +421,25 @@ el("settings").onsubmit = async event => {
     }
     configure();
     if (count > 1_000_000) return problem("Shorten the selection to one million frames or fewer.");
-    if (el("mode").value !== "16" && !models.length) return problem("Choose GNM Lite files for a 3D face track.");
+    const head=headMode(), scene=sceneMode(), focus=focusMode();
+    const face = head || (faceSelected() && el("face-enabled").checked);
+    if (face && (!selected("params.onnx") || !hasLandmarks())) {
+        return problem("For face tracking, choose params.onnx and a landmarks model together.");
+    }
+    if (head && !selected("geometry.npz")) return problem("Include geometry.npz with the face models for a 3D head.");
+    const maskFiles=focus==="maps" ? maps.mask : [];
+    const depthFiles=scene && el("depth-source").value==="maps" ? maps.depth : [];
+    if (focus==="maps" && !maskFiles.length) return problem("Choose detail masks.");
+    if (scene && el("depth-source").value==="maps" && !depthFiles.length) return problem("Choose depth maps.");
+    if (scene && !useSampleDepth() && !depthFiles.length && !selected("model.onnx")) return problem("Choose the Depth Anything V2 Small model.onnx file.");
+    const box=boxMode() ? selection.read() : null;
+    if (boxMode() && !box) return problem("Draw a box on the first frame or enter its bounds.");
+    if (focus==="track" && !edgeFiles.every(selected)) return problem("Choose the five EdgeTAM files to follow a subject.");
+    const files=face ? models : models.filter(f=>f.name!=="params.onnx");
     const options = {stride:el("mode").value === "16" ? 16 : 32, width:input.canvas.width, height:input.canvas.height,
         fpsNum:fps, fpsDen:1, group:12};
     const label = media === sample ? "point-study" : media.name.replace(/\.[^.]+$/,"");
-    const shape = options.stride === 32 ? el("shape").value : "frame";
+    const shape = head ? el("shape").value : "frame";
     const then = performance.now();
     busy = true;
     try {
@@ -356,10 +462,10 @@ el("settings").onsubmit = async event => {
                 const progress = (data.sample+1)/count;
                 el("progress").value = shape === "shot" ? (Number(!data.analysis)+progress)/2 : progress;
                 status(`${data.analysis ? "Tracking" : "Fitting"} frame ${data.sample+1} of ${count}…`);
-                await show(data.sample);
+                const depth=await show(data.sample);
                 if (job !== worker) return;
                 const image = input.getImageData(0,0,options.width,options.height);
-                job.postMessage({image},[image.data.buffer]);
+                job.postMessage({image,depth},depth ? [image.data.buffer, depth.buffer] : [image.data.buffer]);
                 return;
             }
             await module;
@@ -371,15 +477,17 @@ el("settings").onsubmit = async event => {
             if (job !== worker) return;
             stop();
             const duration = ((performance.now()-then)/1000).toFixed(2);
-            let extra = models.length ? ` · ${data.tracked}/${count} tracked` : "";
+            let extra = files.some(f=>f.name==="params.onnx") ? ` · ${data.tracked}/${count} tracked` : "";
             if (data.refitted) extra += ` · ${data.refitted} pose refits`;
+            if (data.lost) extra += ` · ${data.lost} empty subject masks`;
             if (data.fallback) extra += ` · ${data.fallback} flat grid frames`;
             status(`Ready in ${duration} s${extra}. Previewing decoded records.`);
             el("stats").hidden = false;
             el("stats").textContent = `${(data.raw/options.stride).toLocaleString()} splats · ${(data.bytes.length/1024).toFixed(1)} KiB · ${(data.raw/data.bytes.length).toFixed(2)}× compression`;
         } catch (error) { if (job === worker) fail(error); }
     };
-    job.postMessage({options,count,files:models,reference:guide,texture:el("mode").value === "portrait",shape,
+    job.postMessage({options,count,files,reference:guide,texture:el("mode").value === "portrait",shape,
+        scene,sampleDepth:useSampleDepth(),maskFiles,depthFiles,box,trackBox:focus==="track",
         codec:el("codec").value,
         workers:Math.min(count, Number(el("workers").value)), provider:el("provider").value});
 };
@@ -391,8 +499,9 @@ el("save").onclick = () => {
     link.click();
     setTimeout(() => URL.revokeObjectURL(url),60_000);
 };
+if (location.hash==="#scene") el("mode").value="scene";
 configure();
-restoreGnm().then(saved => {
+restoreModels().then(saved => {
     if (models.length || busy || saved.status === "none" || saved.status === "unavailable") return;
     el("forget").hidden = false;
     if (saved.status === "ready") {

@@ -1,6 +1,6 @@
 // Browser equivalent of Landmarks and splats in human/track.py. The 729
 // samples retain GLR order. No triangles or connectivity enter the fit.
-import { gnmBytes, selectGnm } from "./gnm-files.mjs";
+import { modelBytes, selectModels } from "./model-files.mjs";
 import { refitPose } from "./refit.mjs";
 import { gnmCamera } from "./gnm.mjs";
 
@@ -8,12 +8,12 @@ const count = 729, stride = 32;
 const median = values => values.sort()[count >> 1];
 
 async function geometry(files) {
-    const file = files instanceof File ? files : (await selectGnm(files)).find(f => f.name === "geometry.npz");
+    const file = files instanceof File ? files : (await selectModels(files)).find(f => f.name === "geometry.npz");
     if (file?.name !== "geometry.npz") throw new Error("Select geometry.npz for a landmark head");
     // The exact SHA-256 is checked before any inflation. These are the six
     // raw DEFLATE ranges in this one pinned NPZ, each containing a 128-byte
     // NPY header and a C-order float32 matrix. No general ZIP/NPY parser.
-    const archive = await gnmBytes(file);
+    const archive = await modelBytes(file);
     async function read(start, bytes, length) {
         const stream = new Blob([archive.subarray(start, start + bytes)]).stream();
         const raw = await new Response(stream.pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer();

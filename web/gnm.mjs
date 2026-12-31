@@ -2,7 +2,7 @@
 // GNM Tracker contributors' predict.py (Apache-2.0, see ../NOTICE.md).
 // This JS implementation uses the fixed-size YuNet ONNX input, one tracked
 // face and bilinear RGB crops. It never loads the optional geometry model.
-import { gnmBytes, selectGnm } from "./gnm-files.mjs";
+import { modelBytes, selectModels } from "./model-files.mjs";
 
 const count = 729;
 const tile = 448;
@@ -156,8 +156,9 @@ async function locate(ort, session, image, box) {
 // chooses a model URL or changes the application's ORT environment settings.
 export async function openGnm(ort, files, { provider = "wasm" } = {}) {
     if (!["wasm", "webgpu"].includes(provider)) throw new Error("Expected wasm or webgpu");
-    const local = await selectGnm(files);
+    const local = await selectModels(files);
     const file = name => local.find(f => f.name === name);
+    if (!file("params.onnx")) throw new Error("Select params.onnx to track a face");
     const full = file("landmarks.onnx"), half = file("landmarks_fp16.onnx");
     const glr = full ?? half;
     const executionProviders = provider === "wasm" ? ["wasm"] : ["webgpu", "wasm"];
@@ -165,7 +166,7 @@ export async function openGnm(ort, files, { provider = "wasm" } = {}) {
     async function create(graph) {
         // Keep the small detector and parameter head on the CPU. On short
         // sequences their WebGPU setup and transfers dominate the actual work.
-        const session = await ort.InferenceSession.create(await gnmBytes(graph), {
+        const session = await ort.InferenceSession.create(await modelBytes(graph), {
             executionProviders: graph === glr ? executionProviders : ["wasm"],
         });
         sessions.push(session);

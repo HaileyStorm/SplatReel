@@ -7,6 +7,7 @@ image, or a directory of images in filename order. It samples each frame. Option
 |---|---|---|
 | `landmarks` (default with models) | A sparse animated head with stable point order | 729 camera-space records in a 32-byte-per-point `.splat` |
 | `raster` (default without models) | The entire frame, including bodies, hair and background | Packed RGBA8 and, when available, 729 image-space landmarks to guide the native 16-byte fitter |
+| `scene` (with depth maps) | The full visible scene, with parallax | 32-byte color splats using a [depth image for each frame](guides.md) |
 | `portrait` | A textured view of the visible head surface | Camera-space 32-byte color splats, fitted from each RGBA frame and tracked head |
 | `both` | Comparing the two or measuring reference stability | Both directories, with one shared detection pass |
 
@@ -30,7 +31,7 @@ For optional face tracking, use Python, NumPy, ONNX Runtime and OpenCV with
 YuNet and FFmpeg support. The following commands explicitly download
 dependencies and the [pinned GNM v4 Lite bundle](https://huggingface.co/sayakaaiart/gnm-v4-lite/tree/5c626890145ff9773ec131a3516e336d206893e8).
 The adapter itself opens local files only. Keep the model's licenses and
-notices with the files. For raster-only use, omit `params.onnx` and
+notices with the files. For raster or scene guidance, omit `params.onnx` and
 `geometry.npz`.
 
 ```sh
@@ -60,7 +61,7 @@ build of ONNX Runtime and cuDNN. `--fp16` selects the optional
 `landmarks_fp16.onnx`. The independent `--codec` choice is `adaptive`,
 `human`, `best`, `ordered` or `cuda`. The last requires the CLI built with
 `--features cuda`. Tracking and packing can use different devices.
-The CLI defaults to adaptive for raster and human for the two 3D modes.
+The CLI defaults to adaptive for raster and human for the 3D modes. The separate [guide generator](guides.md#generate-guides-on-the-device) can also use CPU or CUDA.
 
 Choose a fresh output directory on every run. Omit `--splatreel` to export just
 the inputs. The adapter writes `landmarks/timeline.tsv` or

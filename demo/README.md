@@ -39,6 +39,12 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory target/gallery
 
 Open <http://127.0.0.1:8000/>. The [staging script](source/site.py) copies only the player, its runtime, the three examples and notices. The gallery works in a subdirectory and needs no cross-origin isolation.
 
+The **Fit a clip** link opens the [video fitter](https://haileystorm.github.io/splatreel/fit/).
+To include it in your own site, follow [static hosting](../docs/web.md#stage-a-static-site).
+The [point study](https://haileystorm.github.io/splatreel/fit/#scene) supplies its own
+color and depth. Fit the sample to try the camera shift without installing
+models.
+
 ## Regenerate the examples
 
 Use Python with NumPy for the two original scenes. For Portrait, follow the [model and synthetic clip instructions](../docs/gnm-native.md) for set 02. The [generator](source/pack.py) uses a fresh output path for each scene, verifies decoded camera and timing values and compares every record. For rendering, use Node.js 22 and FFmpeg with libx264 and libwebp.

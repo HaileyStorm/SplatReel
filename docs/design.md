@@ -14,13 +14,16 @@ dictionary or artist-specific preset is needed at playback.
 The model-free fitter covers the frame with cells from 1 to 8 pixels wide.
 It subdivides where colors or opacity change and near guided details. A
 reference can guide cell sizes, and a timed set of references can change
-with the shot. The optional portrait fitter estimates one visible head
+with the shot. A [grayscale mask](guides.md) can also protect an object
+without changing its colors or transparency. With depth maps, cells split
+across depth discontinuities and their centers and scales are back-projected
+into the camera. The optional portrait fitter estimates one visible head
 surface. Both use the current frame's colors. Tracking follows the last
 good fit and can lock neutral shape at a reference frame. An optional
 [two-pass fit](gnm-native.md#fitting-a-whole-shot) uses the average
 neutral shape over a continuous head track. When the 3D estimate fails,
 the fitter can reproject that shape onto the current landmarks and test
-the alignment. Neither fitter jointly reconstructs all objects from
+the alignment. These fits do not jointly reconstruct all objects from
 every view of a scene.
 
 For a textured portrait, projecting a splat center into the camera often

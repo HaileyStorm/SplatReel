@@ -18,13 +18,13 @@
     <symbol id="lock-icon" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></symbol>
   </svg>
   <header>
-    <div class="brand">
+    <a class="brand" href="https://haileystorm.github.io/splatreel/" title="SplatReel gallery">
       <svg viewBox="0 0 32 32" aria-hidden="true">
         <circle cx="8" cy="22" r="5"/><circle cx="17" cy="13" r="6"/><circle cx="26" cy="5" r="3"/>
         <circle cx="21" cy="25" r="3"/><circle cx="5" cy="9" r="2"/>
       </svg>
       SplatReel
-    </div>
+    </a>
     <h1>Video fitter</h1>
     <span class="privacy"><svg><use href="#lock-icon"/></svg>Local processing</span>
     <button id="save" disabled><svg><use href="#save-icon"/></svg>Save .sreel</button>
@@ -50,6 +50,7 @@
           <label>Fit
             <select id="mode">
               <option value="16">Full frame · registered</option>
+              <option value="scene">3D scene · depth</option>
               <option value="32">3D face · 729 points</option>
               <option value="portrait">3D portrait · textured</option>
             </select>
@@ -77,21 +78,68 @@
           </label>
           <p class="note" id="codec-note" hidden>Ordered files support GPU playback and may be larger. The preview uses the CPU.</p>
         </section>
+        <section id="guides">
+          <h2>Guides <small id="guide-label">Optional</small></h2>
+          <div id="depth-panel" hidden>
+            <label>Depth
+              <select id="depth-source">
+                <option id="sample-depth" value="sample">Built-in sample depth</option>
+                <option value="maps">Depth maps</option>
+                <option value="model">Depth Anything V2 Small</option>
+              </select>
+            </label>
+            <p class="note" id="sample-note">The sample includes its own depth. After fitting, shift the camera to see the surface.</p>
+            <div id="depth-pick">
+              <div class="row note">
+                <button type="button" id="choose-depth" class="wide">Choose depth maps</button>
+                <button type="button" id="remove-depth" hidden>Clear</button>
+                <input type="file" id="depth" multiple accept=".png,.depth" hidden>
+              </div>
+              <p id="depth-note" class="note"></p>
+            </div>
+            <p class="note" id="depth-model-note" hidden>Choose model.onnx below. Depth is relative, with a virtual range of 0.8 to 1.2 m.</p>
+          </div>
+          <label>Extra detail
+            <select id="focus">
+              <option value="off">Off</option>
+              <option value="box">Fixed box</option>
+              <option value="track">Follow subject · EdgeTAM</option>
+              <option value="maps">Detail masks</option>
+            </select>
+          </label>
+          <div id="bounds-panel" hidden>
+            <p class="note" id="bounds-note"></p>
+            <button class="text" id="draw-box" type="button">Draw on first frame</button>
+            <label>Box in pixels<input type="text" id="bounds" placeholder="Left, top, right, bottom" autocomplete="off"></label>
+          </div>
+          <div id="mask-pick" hidden>
+            <div class="row note">
+              <button type="button" id="choose-mask" class="wide">Choose masks</button>
+              <button type="button" id="remove-mask" hidden>Clear</button>
+              <input type="file" id="mask" multiple accept=".png,.mask" hidden>
+            </div>
+            <p id="mask-note" class="note"></p>
+          </div>
+          <p id="order" class="note" hidden>Match the output size. Choose one map or one per sampled frame in filename order.</p>
+        </section>
         <section>
-          <h2>Face guidance <small id="required">Optional</small></h2>
+          <h2>Local models <small id="required">Optional</small></h2>
           <div class="row">
             <button type="button" id="folder" class="wide"><svg><use href="#folder-icon"/></svg>Model folder</button>
             <button type="button" id="files">Files</button>
-            <input type="file" multiple accept=".onnx,.npz" id="models" hidden>
+            <input type="file" multiple accept=".onnx,.npz,.safetensors" id="models" hidden>
           </div>
           <div class="row note"><span id="model-name">No model selected</span><button type="button" id="forget" class="text" hidden>Forget</button></div>
           <label class="check"><input type="checkbox" id="remember">Remember file locations</label>
-          <label id="provider-row" hidden>Landmark model
+          <label class="check" id="face-row" hidden><input id="face-enabled" type="checkbox" checked>Protect facial detail</label>
+          <label id="provider-row" hidden>Model processing
             <select id="provider"><option value="wasm">CPU</option><option value="webgpu">WebGPU</option></select>
           </label>
-          <details><summary>About the model</summary>
-            <p>Choose GNM v4 Lite files already on this device. Use params.onnx, landmarks.onnx or its FP16 version, and face_detector.onnx. Without a detector, start with a centered face. The 3D fit also uses geometry.npz.</p>
-            <p>Remembering stores read handles in this browser. It may ask for permission again. Forget removes saved handles and keeps your files.</p>
+          <details><summary>Which files do I need?</summary>
+            <p>Choose all the files for this fit together, or use a folder with the supported models at its top level.</p>
+            <p>For faces, use GNM v4 Lite params.onnx, landmarks.onnx or its FP16 version, and face_detector.onnx. A 3D head also needs geometry.npz.</p>
+            <p>For EdgeTAM, include model.safetensors, vision_encoder.onnx, mask_decoder.onnx, memory_attention.onnx and memory_encoder.onnx. For depth, use the FP32 model.onnx from Depth Anything V2 Small.</p>
+            <p>Remembering saves read handles for this site in your browser. Only selected model files are remembered. It may ask for permission again. Forget removes saved handles and keeps your files.</p>
           </details>
         </section>
         <section>
@@ -124,7 +172,7 @@
         <output id="dimensions"></output>
       </div>
       <div class="stage" id="stage" data-view="source">
-        <div class="pane original"><canvas id="image" aria-label="Sampled source"></canvas><span>Source</span></div>
+        <div class="pane original"><canvas id="image" aria-label="Sampled source"></canvas><canvas id="selection" aria-hidden="true" hidden></canvas><span>Source</span></div>
         <div class="pane decoded"><canvas id="result" aria-label="Decoded splats"></canvas><span>Fitted</span></div>
       </div>
       <div class="transport">
@@ -135,17 +183,18 @@
         <output id="time">1 / 24</output>
       </div>
       <div class="row" id="turn" hidden>
-        <label for="yaw">View angle</label>
+        <label for="yaw" id="view-label">View angle</label>
         <input type="range" id="yaw" min="-35" max="35" value="0">
         <output id="angle" for="yaw">0°</output>
         <button id="front">Front</button>
       </div>
+      <label id="fill-row" class="check" hidden><input id="fill" type="checkbox" checked>Fill exposed gaps with nearby colors in the preview</label>
       <div class="info">
         <div role="status" id="status">Try the built-in sample or open a local file.</div>
         <progress id="progress" aria-label="Fitting progress" hidden></progress>
         <div id="stats" hidden></div>
       </div>
-      <p class="foot">Fitting approximates the source. The codec preserves every fitted record.</p>
+      <p class="foot">Fitting approximates the source. The codec preserves every fitted record. <a href="https://github.com/HaileyStorm/SplatReel/blob/main/docs/guides.md" target="_blank" rel="noopener noreferrer">Guide setup</a></p>
     </section>
   </main>
 </body>

@@ -17,7 +17,7 @@ pub mod device;
 mod entropy;
 mod fit;
 mod trials;
-pub use fit::{fit_portrait, fit_rgba};
+pub use fit::{fit_portrait, fit_rgba, fit_scene, FitGuides};
 mod join;
 pub use join::join;
 mod motion;

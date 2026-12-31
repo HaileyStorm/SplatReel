@@ -27,7 +27,7 @@ function tube() {
     return cloud;
 }
 let points;
-export function study(ctx, phase) {
+export function study(ctx, phase, withDepth=false) {
     points ??= tube();
     const {width:w,height:h} = ctx.canvas, s = Math.min(w,h)/6.6;
     ctx.fillStyle = "#080d12";
@@ -57,4 +57,11 @@ export function study(ctx, phase) {
         }
     }
     ctx.putImageData(frame,0,0);
+    // The same z-buffer used to draw the clip can supply calibrated
+    // depth. One scene unit is 100 mm and the background is two metres away.
+    if(withDepth) {
+        const mm=new Uint16Array(w*h);
+        for(let i=0;i<mm.length;++i) mm[i]=Math.round(100*(10-depth[i]));
+        return mm;
+    }
 }

@@ -22,6 +22,7 @@ const USAGE: &str = "splatreel [--parallel] encode INPUT.wsp OUTPUT.sreel
 splatreel still OUT.sreel STRIDE WIDTH HEIGHT DRAWING [FX FY CX CY]
 splatreel [--parallel] pack OUT.sreel STRIDE WIDTH HEIGHT FPS_NUM/FPS_DEN GROUP timeline.tsv
 splatreel [--threads N] human-fit OUT.sreel WIDTH HEIGHT FPS_NUM/FPS_DEN GROUP timeline.tsv [GUIDE.raw|GUIDE.sreel]
+splatreel [--threads N] scene-fit OUT.sreel WIDTH HEIGHT FPS_NUM/FPS_DEN GROUP timeline.tsv [GUIDE.raw|GUIDE.sreel]
 splatreel [--threads N] portrait-fit OUT.sreel WIDTH HEIGHT FPS_NUM/FPS_DEN GROUP timeline.tsv
 splatreel [--parallel] unpack INPUT.sreel NEW_DIR
 splatreel extract INPUT.sreel TICK NEW_FILE
@@ -40,10 +41,12 @@ median of 3 by default. --parallel also times prefetch with the same Rayon pool.
 Use --threads N in place of --parallel to set the Rayon pool size explicitly.
 Insert --ordered for device playback, --human for portrait compression trials,
 or --best to try both predictors and spend extra time reducing file size.
-human-fit reads RGBA8 and optional sibling .glr triples. A guide is a 16-byte
-registered drawing or a SplatReel clip of registered reference frames and holds.
+human-fit and scene-fit read RGBA8, optional .glr triples and a .mask detail map
+(one byte per pixel, optional). A guide is a 16-byte drawing or a SplatReel clip
+of registered references. scene-fit also requires positive uint16 little-endian
+Z in millimetres at every pixel in a sibling .depth file.
 portrait-fit reads RGBA8 and a matching 729-point .splat beside each image.
-With the cuda build, insert --cuda before encode, still, pack, human-fit, portrait-fit, unpack, extract,
+With the cuda build, insert --cuda before encode, still, pack, human-fit, scene-fit, portrait-fit, unpack, extract,
 verify or bench. CUDA uses the faster-to-plan ordered profile, which can cost space.
 The decoder handles other packet kinds on the CPU. Duplex requires the cuda build.
 It encodes one source while the other device decodes a separate clip. Give CUDA
@@ -551,7 +554,7 @@ fn run() -> Result<()> {
     if profile != Profile::Adaptive
         && !matches!(
             cmd.as_str(),
-            "encode" | "still" | "pack" | "human-fit" | "portrait-fit" | "bench"
+            "encode" | "still" | "pack" | "human-fit" | "scene-fit" | "portrait-fit" | "bench"
         )
     {
         return Err(USAGE.into());
@@ -577,6 +580,7 @@ fn run() -> Result<()> {
                 | "pack"
                 | "still"
                 | "human-fit"
+                | "scene-fit"
                 | "portrait-fit"
                 | "unpack"
                 | "bench"
@@ -593,6 +597,7 @@ fn run() -> Result<()> {
                 | "pack"
                 | "still"
                 | "human-fit"
+                | "scene-fit"
                 | "portrait-fit"
                 | "unpack"
                 | "extract"
@@ -641,7 +646,7 @@ fn run() -> Result<()> {
         ("pack", [out, _, width, height, fps, group, path])
         | ("portrait-fit", [out, width, height, fps, group, path])
         | (
-            "human-fit",
+            "human-fit" | "scene-fit",
             [out, width, height, fps, group, path] | [out, width, height, fps, group, path, _],
         ) => {
             let fitting = cmd != "pack";
@@ -649,7 +654,7 @@ fn run() -> Result<()> {
             let o = Options {
                 stride: match cmd.as_str() {
                     "human-fit" => 16,
-                    "portrait-fit" => 32,
+                    "portrait-fit" | "scene-fit" => 32,
                     _ => args[1].parse()?,
                 },
                 width: width.parse()?,
@@ -661,7 +666,13 @@ fn run() -> Result<()> {
             };
             let start = Instant::now();
             let drawings = if fitting {
-                fit::read(Path::new(path), &o, parallel, args.get(6).map(Path::new))?
+                fit::read(
+                    Path::new(path),
+                    &o,
+                    parallel,
+                    args.get(6).map(Path::new),
+                    cmd == "portrait-fit",
+                )?
             } else {
                 records(Path::new(path), &o)?
             };

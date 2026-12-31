@@ -1,14 +1,13 @@
 // One local run owns this worker. The producer sends a single frame on
 // demand. Tracking, fitting and packet encoding stay off the page thread.
-import init, { fit_human, fit_portrait, ReelDecoder } from "./pkg/reel_wasm.js";
+import init, { fit_human, fit_portrait, fit_scene, ReelDecoder } from "./pkg/reel_wasm.js";
 import { openReel } from "./reel.mjs";
 import { gnmCamera, openGnm } from "./gnm.mjs";
 
 const empty = new Uint8Array();
 const noPoints = new Float32Array();
 
-async function openTracker(files, provider, threads) {
-    if (!files?.length) return null;
+async function runtime(provider, threads) {
     if (provider === "webgpu" && !navigator.gpu) {
         throw new Error("WebGPU is unavailable in this worker. Select CPU tracking.");
     }
@@ -19,19 +18,20 @@ async function openTracker(files, provider, threads) {
     } catch {
         throw new Error("Missing local ONNX Runtime. Run web/install-ort.sh or remove the model selection.");
     }
-    ort.env.wasm.wasmPaths = new URL("./ort/", import.meta.url).href;
+    // The static host can serve ES modules under a .js suffix. Name both
+    // artifacts explicitly so the unmodified runtime can find its loader.
+    const prefix = provider === "webgpu" ? "ort-wasm-simd-threaded.asyncify" : "ort-wasm-simd-threaded";
+    ort.env.wasm.wasmPaths = {
+        mjs: new URL(`./ort/${prefix}.mjs`,import.meta.url).href,
+        wasm: new URL(`./ort/${prefix}.wasm`,import.meta.url).href,
+    };
     ort.env.wasm.numThreads = crossOriginIsolated ? threads : 1;
     if (provider === "webgpu") {
         const adapter = await navigator.gpu.requestAdapter({powerPreference:"high-performance"});
         if (!adapter) throw new Error("No WebGPU adapter available. Select CPU tracking.");
         ort.env.webgpu.adapter = adapter;
     }
-    const tracker = await openGnm(ort, files, { provider });
-    if (!tracker.landmarks) {
-        await tracker.close();
-        throw new Error("Select a landmarks model together with params.onnx.");
-    }
-    return tracker;
+    return ort;
 }
 
 function triples(face) {
@@ -86,18 +86,50 @@ function sample(index, analysis = false) {
     });
 }
 
-async function run({ options, count, files, reference, provider, workers, texture, shape = "frame", codec = "human" }) {
+async function run({ options, count, files = [], reference, provider, workers, texture,
+                     scene=false, sampleDepth=false, maskFiles, depthFiles, box, trackBox=false,
+                     shape = "frame", codec = "human" }) {
     await init();
     const { width, height, stride } = options;
     const camera = gnmCamera(width, height);
+    if(sampleDepth) camera[0]=camera[4]=Math.min(width,height)*10/6.6;
     const lens = [camera[0], camera[4], camera[2], camera[5]];
-    let tracker, pool, guide;
+    let tracker, pool, guide, vision, focusMap, depthMap, fixed;
     let tracked = 0, refitted = 0, locked = false, raw = 0, acquired = false, fallback = 0, previousFallback = false;
-    const sparse = stride === 32;
+    const sparse = stride === 32 && !scene;
+    const faceModel = files.some(f=>f.name==="params.onnx");
+    if (sparse && !faceModel) throw new Error("Load GNM Lite models for a 3D face track.");
+    if (trackBox && !box) throw new Error("Draw the subject box first.");
+    if (scene && stride!==32) throw new Error("Scene fitting requires 32-byte drawings.");
+    if (maskFiles?.length || depthFiles?.length) {
+        const { openMaps } = await import("./maps.mjs");
+        focusMap=openMaps(maskFiles,count,width,height);
+        depthMap=openMaps(depthFiles,count,width,height,true);
+    }
+    if (box) {
+        const [left,top,right,bottom]=box;
+        if (!box.every(Number.isInteger) || !(0<=left && left<right && right<=width &&
+            0<=top && top<bottom && bottom<=height)) throw new Error("Invalid subject box.");
+        if (!trackBox) {
+            fixed=new Uint8Array(width*height);
+            for (let y=top;y<bottom;++y) fixed.fill(255,y*width+left,y*width+right);
+        }
+    }
+    const estimate = scene && !depthMap && !sampleDepth;
+    let lost=0;
     try {
-        guide = await guideFor(reference, options);
-        tracker = await openTracker(files, provider, Math.min(8, navigator.hardwareConcurrency || 1));
-        if (sparse && !tracker) throw new Error("Load GNM Lite models for a 3D face track.");
+        guide = await guideFor(reference, scene ? {...options,stride:16} : options);
+        if (faceModel || trackBox || estimate) {
+            const ort = await runtime(provider,Math.min(8,navigator.hardwareConcurrency || 1));
+            if (faceModel) {
+                tracker = await openGnm(ort,files,{provider});
+                if (!tracker.landmarks) throw new Error("Select a landmarks model together with params.onnx.");
+            }
+            if (trackBox || estimate) {
+                const {openVision}=await import("./vision.mjs");
+                vision=await openVision(ort,files,{provider,tracking:trackBox,depth:estimate});
+            }
+        }
         const head = sparse ? await (await import("./gnm-head.mjs")).openHead(files) : null;
         let following = false;
         async function observe(image) {
@@ -111,7 +143,7 @@ async function run({ options, count, files, reference, provider, workers, textur
         if (faces) {
             let start = 0, manual = false;
             for (let i = 0; i <= count; ++i) {
-                const face = i < count ? await observe(await sample(i,true)) : null;
+                const face = i < count ? await observe((await sample(i,true)).image) : null;
                 const key = i < count && guide.starts?.(i);
                 if (!face || face.fresh || key) {
                     if (i > start && !manual) {
@@ -128,7 +160,7 @@ async function run({ options, count, files, reference, provider, workers, textur
         pool = await openReel(undefined, { workers, webgpu });
         async function* frames() {
             for (let i = 0; i < count; ++i) {
-                const image = await sample(i);
+                const {image,depth:sourceDepth} = await sample(i);
                 const face = faces ? faces[i] : await observe(image);
                 if (faces) faces[i] = null;
                 const next = !!face;
@@ -137,16 +169,25 @@ async function run({ options, count, files, reference, provider, workers, textur
                 if (cut) { head?.reset(); locked = false; }
                 const ref = guide.at(i);
                 const lockFirst = shape === "first" && !locked;
-                let records = head
-                    ? head.fit(image, face ?? null, { camera, lockFirst, reference:ref, shot:starts.get(i) })
-                    : fit_human(width, height, image.data, triples(face), ref ?? empty);
-                if (texture) records = fit_portrait(width,height,image.data,records,lens);
+                let records;
                 if (head) {
+                    records=head.fit(image, face ?? null, { camera, lockFirst, reference:ref, shot:starts.get(i) });
+                    if (texture) records = fit_portrait(width,height,image.data,records,lens);
                     if (head.fallback) { fallback++; locked = false; }
                     else if (!head.recovered && (ref || lockFirst)) { locked = true; cut = true; }
                     if (head.recovered) refitted++;
                     cut ||= head.fallback !== previousFallback;
                     previousFallback = head.fallback;
+                } else {
+                    const focus=trackBox ? await vision.mask(image,i ? null : box) :
+                        focusMap ? await focusMap(i) : fixed ?? empty;
+                    if (trackBox && !focus.includes(255)) ++lost;
+                    if (scene) {
+                        const depth=sampleDepth ? sourceDepth : depthMap ? await depthMap(i) : await vision.estimate(image);
+                        records=fit_scene(width,height,image.data,depth,lens,triples(face),ref ?? empty,focus);
+                    } else {
+                        records=fit_human(width,height,image.data,triples(face),ref ?? empty,focus);
+                    }
                 }
                 acquired = next;
                 raw += records.length;
@@ -155,10 +196,11 @@ async function run({ options, count, files, reference, provider, workers, textur
             self.postMessage({packing: true});
         }
         const bytes = await pool.encodeStream(options, frames(), {profile: webgpu ? "ordered" : codec});
-        self.postMessage({ bytes, tracked, raw, fallback, refitted, shots:starts.size }, [bytes.buffer]);
+        self.postMessage({ bytes, tracked, raw, fallback, refitted, lost, shots:starts.size }, [bytes.buffer]);
     } finally {
         pool?.close();
         guide?.close?.();
+        await vision?.close();
         await tracker?.close();
     }
 }
@@ -167,7 +209,7 @@ self.onmessage = ({data}) => {
     if (data.image) {
         const resolve = deliver;
         deliver = null;
-        resolve(data.image);
+        resolve(data);
     } else {
         run(data).catch(error => self.postMessage({error: String(error?.message ?? error)}));
     }

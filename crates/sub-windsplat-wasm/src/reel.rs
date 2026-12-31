@@ -4,8 +4,8 @@ use super::to_js_error;
 use sub_windsplat_core::{reel, wire::validate_options, Drawing, Error, Options, Timing};
 use wasm_bindgen::prelude::*;
 
-/// Fit a single RGBA8 frame with optional x, y, sigma triples and a
-/// registered reference. Pass empty arrays to omit either guide.
+/// Fit RGBA8 with optional x, y, sigma triples, a registered reference
+/// and a grayscale detail mask. Pass empty arrays for absent guides.
 #[wasm_bindgen]
 pub fn fit_human(
     width: u32,
@@ -13,8 +13,38 @@ pub fn fit_human(
     rgba: &[u8],
     landmarks: &[f32],
     reference: &[u8],
+    focus: &[u8],
 ) -> Result<Vec<u8>, JsValue> {
-    reel::fit_rgba(width, height, rgba, landmarks, reference).map_err(to_js_error)
+    let guides = reel::FitGuides {
+        landmarks,
+        reference,
+        focus,
+    };
+    reel::fit_rgba(width, height, rgba, guides).map_err(to_js_error)
+}
+
+/// Back-project fitted cells at optical-axis depth in millimetres.
+#[wasm_bindgen]
+#[allow(clippy::too_many_arguments)]
+pub fn fit_scene(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    depth: &[u16],
+    lens: &[f32],
+    landmarks: &[f32],
+    reference: &[u8],
+    focus: &[u8],
+) -> Result<Vec<u8>, JsValue> {
+    let lens = lens
+        .try_into()
+        .map_err(|_| to_js_error(Error::Invalid("SplatReel lens length")))?;
+    let guides = reel::FitGuides {
+        landmarks,
+        reference,
+        focus,
+    };
+    reel::fit_scene(width, height, rgba, depth, lens, guides).map_err(to_js_error)
 }
 
 /// Project current-frame colors onto the sparse, tracked facial surface.

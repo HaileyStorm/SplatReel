@@ -2,6 +2,8 @@
 
 **SplatReel turns images and video into Gaussian splats, then compresses the fitted splats losslessly for seekable playback.** Supply a reference drawing or keyframes to guide the fit, start from the pixels alone, or pack your own splats directly.
 
+On **400 frames fitted from video** with depth and a tracked subject, SplatReel packed **1.04 GB of 3D splats into 88.31 MB** (11.75×). On the bridge shot, tracking the person on the right raised [subject detail from 35.3 to 47.6 dB](bench/guides.md) in the screen-space fit. The file grew from 10.24 to 11.41 MB.
+
 On **21 game and film animations**, SplatReel stored **114.52 MB in 15.62 MB** with `--best`. Every one of the 887 drawings decoded byte-for-byte, in painter order, with its original timing and camera values.
 
 | Same 6,879,089 splats | Stored bytes | Compression | Encode MB/s | Decode MB/s |
@@ -13,7 +15,7 @@ On **21 game and film animations**, SplatReel stored **114.52 MB in 15.62 MB** w
 
 Speeds are in-memory codec throughput on a Ryzen 9 7900X with 12 CPU threads. The sizes include all headers, indexes, shared data and checksums. Fitting approximates the source image. The ratios compare the fitted records with complete `.sreel` files.
 
-**[Play and inspect the splats in your browser](https://haileystorm.github.io/splatreel/)** · [Rendered videos and downloads](demo/README.md)
+**[Play and inspect](https://haileystorm.github.io/splatreel/)** · **[Fit a video or image](https://haileystorm.github.io/splatreel/fit/)** · [Try the 3D sample](https://haileystorm.github.io/splatreel/fit/#scene) · [Rendered videos and downloads](demo/README.md)
 
 | [Moon tide](https://haileystorm.github.io/splatreel/#moon) | [Koi pond](https://haileystorm.github.io/splatreel/#koi) | [Portrait](https://haileystorm.github.io/splatreel/#portrait) |
 |:--:|:--:|:--:|
@@ -26,7 +28,8 @@ Scrub to a drawing, switch to **Centers** or **Depth**, then choose **Inspect** 
 
 ## What you can make
 
-- **Full frames.** Fit an image or every frame of a video to screen-space splats. No model is required. Optional face tracking protects fine detail around a face while keeping the rest of the frame.
+- **Full frames.** Fit an image or every frame of a video to screen-space splats. No model is required. Protect fine detail with a box, a mask, EdgeTAM subject tracking or face landmarks.
+- **3D scenes.** Supply depth maps or estimate relative depth with Depth Anything V2 Small. Move the camera a little to see parallax across the whole frame. The fit records the surfaces visible in each image. A new viewpoint can expose gaps.
 - **3D portraits.** Fit a textured view of a visible head or track 729 camera-space landmarks. An optional reference can keep the head shape consistent as expressions change. The fit estimates one face and the visible surface. It cannot reconstruct the back of the head or an entire 3D scene.
 - **Existing splats.** Pack 16-byte registered drawings, 32-byte splats or a WindSplat animation. A seek reads at most one key and one target packet after opening the index. A held pose needs only one drawing.
 
@@ -47,6 +50,8 @@ target/release/splatreel extract output/raster.sreel 0 first.raw
 ```
 
 Substitute a PNG or a directory of images for the movie. Use a fresh output directory. The local adapter writes uncompressed intermediate frames, so allow space for them.
+
+For **subject detail and depth**, use `--mask masks/` for grayscale masks and `--depth depth/` for 16-bit camera depth in millimetres. See [guide options and local models](docs/guides.md). To try it without a model, open the [3D sample](https://haileystorm.github.io/splatreel/fit/#scene), choose **Fit and encode**, then move **Camera shift**.
 
 For **optional references**, pass `--raster-guide first.raw` for an aligned drawing, or a timed `.sreel` guide for several drawings. In portrait mode, `--shot` estimates head shape from the whole track in two passes. Use `--keyframe 0` to hold the first estimated shape. Use `--reference 0=first.splat --reference 48=next.splat` for calibrated 729-point head references. See [video and portrait fitting](docs/gnm-native.md) for the local model files and camera requirements.
 
@@ -72,7 +77,7 @@ The default encoder selects a predictor from the input. `--best` spends more tim
 
 Build with `--features cuda` for [NVIDIA acceleration](docs/cuda.md). Use `--cuda` before a command for the ordered GPU path. The CPU handles entropy coding and can decode other packet kinds. The [duplex command](docs/cuda.md#two-clips-at-once) can encode one clip on the CPU while decoding another on CUDA, or reverse the roles.
 
-[Build the WebAssembly workers](docs/web.md#build) and run `python3 web/serve.py` to open the local video fitter. Select files on your device for [optional face guidance](docs/gnm-web.md). [WebGPU](docs/webgpu.md) is optional. The worker pool also runs on CPU-only browsers and Node.js.
+[Build the WebAssembly workers](docs/web.md#build) and run `python3 web/serve.py` to open the local video fitter. Select files on your device for [face guidance](docs/gnm-web.md), [subject tracking or depth](docs/guides.md). [WebGPU](docs/webgpu.md) is optional. The worker pool also runs on CPU-only browsers and Node.js.
 
 Twelve browser workers reached **550 MB/s encoding** and **2,086 MB/s decoding** on the same 21 animations with adaptive compression. For the three demos, decoding and rendering directly on an RTX 5090 through WebGPU was [5.4–7.1× faster](bench/desktop.md#rendering-the-demos) than using a single CPU worker and painter. Returning all records to the host favors CPU workers on this machine.
 

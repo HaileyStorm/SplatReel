@@ -7,27 +7,48 @@ use crate::{
 };
 use alloc::{vec, vec::Vec};
 
+/// Optional detail guides. Empty slices disable individual inputs. Where
+/// guides overlap, use the strongest request. Colors and alpha still come
+/// entirely from the current image.
+#[derive(Clone, Copy, Default)]
+pub struct FitGuides<'a> {
+    /// Triples of pixel x, pixel y and uncertainty in crop widths.
+    pub landmarks: &'a [f32],
+    /// Fine footprints in a registered 16-byte drawing on the same grid.
+    pub reference: &'a [u8],
+    /// One byte per pixel. Values 64–191 request finer cells and
+    /// 192–255 request the same detail as a confident landmark.
+    pub focus: &'a [u8],
+}
+
 /// Fit a complete RGBA8 image to registered, screen-aligned splats. Coordinates
 /// are Q12.4. All splats share a single depth. Invisible images still produce
 /// one transparent record, so missing detections never remove timeline rows.
-///
-/// `landmarks` is empty or a list of (pixel x, pixel y, uncertainty) triples.
-/// Strong detections (sigma at most 0.018 crop widths) protect local detail.
-/// `reference` is empty or one aligned 16-byte registered drawing. Its fine
-/// footprints lower the subdivision threshold. Colors always come from this
-/// frame. No reference, model or mesh is required by the decoder.
-pub fn fit_rgba(
+pub fn fit_rgba(width: u32, height: u32, rgba: &[u8], guides: FitGuides<'_>) -> Result<Vec<u8>> {
+    fit_cells(width, height, rgba, guides, &[])
+}
+
+fn fit_cells(
     width: u32,
     height: u32,
     rgba: &[u8],
-    landmarks: &[f32],
-    reference: &[u8],
+    guides: FitGuides<'_>,
+    depth: &[u16],
 ) -> Result<Vec<u8>> {
+    let FitGuides {
+        landmarks,
+        reference,
+        focus,
+    } = guides;
     check(
         (1..=4096).contains(&width) && (1..=4096).contains(&height),
         "Invalid fitting grid",
     )?;
     let (w, h) = (width as usize, height as usize);
+    check(
+        focus.is_empty() || focus.len() == w * h,
+        "Expected a full-size focus map",
+    )?;
     check(rgba.len() == w * h * 4, "Expected a packed RGBA8 image")?;
     check(
         landmarks.len().is_multiple_of(3) && landmarks.len() <= 3 * 4096,
@@ -50,6 +71,13 @@ pub fn fit_rgba(
             detail[y / 2 * pitch + x / 2] = 1;
         }
     }
+    for (y, row) in focus.chunks_exact(w).enumerate() {
+        let dst = &mut detail[y / 2 * pitch..][..pitch];
+        for (cell, pixels) in dst.iter_mut().zip(row.chunks(2)) {
+            let weight = pixels[0].max(*pixels.get(1).unwrap_or(&0));
+            *cell = (*cell).max(((u16::from(weight) + 64) >> 7) as u8);
+        }
+    }
     let radius = (w.min(h) / 96).clamp(2, 10);
     for p in landmarks.chunks_exact(3) {
         check(
@@ -68,6 +96,7 @@ pub fn fit_rgba(
     }
     let mut fitter = Fitter {
         rgba,
+        depth,
         detail,
         w,
         h,
@@ -101,6 +130,7 @@ pub fn fit_rgba(
 
 struct Fitter<'a> {
     rgba: &'a [u8],
+    depth: &'a [u16],
     detail: Vec<u8>,
     w: usize,
     h: usize,
@@ -110,6 +140,24 @@ struct Fitter<'a> {
 }
 
 impl Fitter<'_> {
+    // Even a uniform-color tile can straddle two objects. Keep the two
+    // depths separate while the drawing has enough room for finer cells.
+    fn depth_edge(&self, x: usize, y: usize, side: usize) -> bool {
+        let mut low = u16::MAX;
+        let mut high = 0;
+        for j in y..y + side {
+            let start = j * self.w + x;
+            for &value in &self.depth[start..start + side] {
+                low = low.min(value);
+                high = high.max(value);
+            }
+            if high - low > (low / 64).max(1) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn cell(&mut self, x: usize, y: usize, side: usize) -> bool {
         if x >= self.w || y >= self.h {
             return true;
@@ -157,9 +205,10 @@ impl Fitter<'_> {
                 || bottom - y != side
                 || hi[3] - lo[3] > 15
                 || (0..3).any(|i| hi[i] - lo[i] > limit)
+                || (!self.depth.is_empty() && self.depth_edge(x, y, side))
             {
                 let q = side / 2;
-                // Morton order inside raster-ordered tiles, all at equal z.
+                // Morton order inside raster-ordered tiles.
                 return self.cell(x, y, q)
                     && self.cell(x + q, y, q)
                     && self.cell(x, y + q, q)
@@ -375,7 +424,15 @@ pub fn fit_portrait(
         }
         core::mem::swap(&mut grid, &mut scratch);
     }
-    let color = fit_rgba(width, height, rgba, &markers, &[])?;
+    let color = fit_rgba(
+        width,
+        height,
+        rgba,
+        FitGuides {
+            landmarks: &markers,
+            ..FitGuides::default()
+        },
+    )?;
     let mut records = Vec::new();
     for bytes in color.chunks_exact(16) {
         let p = Point::from_le_bytes(bytes.try_into().unwrap());
@@ -398,36 +455,96 @@ pub fn fit_portrait(
             continue;
         }
         let z = sum[2] / sum[1];
-        let radius = (f32::from(p.major) / 20.) * 0.55 * z / fx;
-        let xyz = [(x - cx) * z / fx, (y - cy) * z / fy, z];
-        let scale = [radius, radius * (fx / fy), radius * 0.4];
-        check(
-            xyz.iter().all(|v| v.is_finite())
-                && z > 0.
-                && scale.iter().all(|v| v.is_finite() && *v > 0.),
-            "Invalid projected splat",
-        )?;
-        // The fit is approximate. Snap new positions to a binary grid
-        // no coarser than 1/8 pixel at this depth, scales 32 times finer.
-        // This avoids spending bytes on numerical noise. Existing input
-        // records never pass through this fitter.
-        let step = f32::from_bits((0.125 * z / fx.max(fy).max(1.)).to_bits() & 0x7f80_0000);
-        let snap = |v: f32, quantum: f32| {
-            let x = (v / quantum).round() * quantum;
-            if x.is_finite() {
-                x
-            } else {
-                v
-            }
-        };
-        let pos = xyz.map(|x| snap(x, step));
-        let radii = scale.map(|s| snap(s, step / 32.).max(step / 32.));
-        for value in pos.into_iter().chain(radii) {
-            records.extend_from_slice(&value.to_le_bytes());
-        }
         let alpha = (f32::from(p.a) * (4. * sum[0]).min(1.) + 0.5) as u8;
-        records.extend_from_slice(&[p.r, p.g, p.b, alpha, 255, 128, 128, 128]);
+        project_cell(&mut records, p, z, lens, alpha)?;
     }
     check(!records.is_empty(), "Portrait is outside the image")?;
     Ok(records)
+}
+
+/// Fit one visible surface from aligned RGBA and optical-axis depth in
+/// millimetres. A disparity or distance-along-ray map must be converted
+/// before calling. Camera-space output has the same 32-byte records as a
+/// textured portrait. No model, depth or mask is required for playback.
+pub fn fit_scene(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    depth: &[u16],
+    lens: [f32; 4],
+    guides: FitGuides<'_>,
+) -> Result<Vec<u8>> {
+    check(
+        (1..=4096).contains(&width) && (1..=4096).contains(&height),
+        "Invalid scene grid",
+    )?;
+    check(
+        lens.iter().all(|x| x.is_finite()) && lens[0] > 0. && lens[1] > 0.,
+        "Expected fx, fy, cx, cy",
+    )?;
+    let (w, h) = (width as usize, height as usize);
+    check(
+        depth.len() == w * h && !depth.contains(&0),
+        "Expected a full-size positive depth map",
+    )?;
+    let cells = fit_cells(width, height, rgba, guides, depth)?;
+    let mut out = Vec::with_capacity(cells.len() * 2);
+    for bytes in cells.chunks_exact(16) {
+        let p = Point::from_le_bytes(bytes.try_into().unwrap());
+        let side = usize::from(p.major) / 20;
+        let x = usize::from(p.x) / 16 - side / 2;
+        let y = usize::from(p.y) / 16 - side / 2;
+        let right = (x + side).min(w);
+        let bottom = (y + side).min(h);
+        let mut sum = 0;
+        for j in y..bottom {
+            for &d in &depth[j * w + x..j * w + right] {
+                sum += u32::from(d);
+            }
+        }
+        let n = ((right - x) * (bottom - y)) as u32;
+        let z = ((sum + n / 2) / n) as f32 / 1000.;
+        project_cell(&mut out, p, z, lens, p.a)?;
+    }
+    Ok(out)
+}
+
+fn project_cell(
+    out: &mut Vec<u8>,
+    p: Point,
+    z: f32,
+    [fx, fy, cx, cy]: [f32; 4],
+    alpha: u8,
+) -> Result<()> {
+    let x = f32::from(p.x) / 16.;
+    let y = f32::from(p.y) / 16.;
+    let radius = (f32::from(p.major) / 20.) * 0.55 * z / fx;
+    let xyz = [(x - cx) * z / fx, (y - cy) * z / fy, z];
+    let scale = [radius, radius * (fx / fy), radius * 0.4];
+    check(
+        xyz.iter().all(|v| v.is_finite())
+            && z > 0.
+            && scale.iter().all(|v| v.is_finite() && *v > 0.),
+        "Invalid projected splat",
+    )?;
+    // The fit is approximate. Snap new positions to a binary grid
+    // no coarser than 1/8 pixel at this depth, scales 32 times finer.
+    // This avoids spending bytes on numerical noise. Existing input
+    // records never pass through this fitter.
+    let step = f32::from_bits((0.125 * z / fx.max(fy).max(1.)).to_bits() & 0x7f80_0000);
+    let snap = |v: f32, quantum: f32| {
+        let x = (v / quantum).round() * quantum;
+        if x.is_finite() {
+            x
+        } else {
+            v
+        }
+    };
+    let pos = xyz.map(|x| snap(x, step));
+    let radii = scale.map(|s| snap(s, step / 32.).max(step / 32.));
+    for value in pos.into_iter().chain(radii) {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out.extend_from_slice(&[p.r, p.g, p.b, alpha, 255, 128, 128, 128]);
+    Ok(())
 }

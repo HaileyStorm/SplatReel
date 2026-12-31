@@ -1,4 +1,4 @@
-"""Fit mesh-free SplatReel input from a local portrait video or image sequence."""
+"""Fit mesh-free SplatReel drawings from a local video or still images."""
 
 import argparse
 from contextlib import ExitStack
@@ -15,13 +15,13 @@ from zlib import crc32
 import cv2
 import numpy as np
 
-IMAGES = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+IMAGES = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".ppm"}
 COUNT = 729
 SPLAT = np.dtype([("xyz", "<f4", 3), ("scale", "<f4", 3),
                   ("rgba", "u1", 4), ("wxyz", "u1", 4)])
 
 
-def network(path, threads, device="cpu"):
+def network(model, threads, device="cpu", *, spin=True):
     import onnxruntime as ort
     providers = ["CPUExecutionProvider"]
     if device == "cuda":
@@ -37,7 +37,10 @@ def network(path, threads, device="cpu"):
                               "use_tf32": 0}))
     settings = ort.SessionOptions()
     settings.intra_op_num_threads = threads
-    session = ort.InferenceSession(path.read_bytes(), settings, providers=providers)
+    if not spin:
+        settings.add_session_config_entry("session.intra_op.allow_spinning", "0")
+    data = model if isinstance(model, bytes) else model.read_bytes()
+    session = ort.InferenceSession(data, settings, providers=providers)
     if device == "cuda":
         if "CUDAExecutionProvider" not in session.get_providers():
             raise ValueError("CUDA provider failed to initialize, check your CUDA and cuDNN libraries")
@@ -389,6 +392,47 @@ def metadata(path):
     return rows
 
 
+class GuideMap:
+    """One aligned image for the whole input, or exactly one per drawing."""
+
+    def __init__(self, source, depth=False):
+        self.suffix = ".depth" if depth else ".mask"
+        self.dtype = np.dtype("<u2" if depth else "u1")
+        self.reuse = source.is_file()
+        self.cached = None
+        formats = {self.suffix, ".png", ".pgm"}
+        if self.reuse:
+            self.files = [source] if source.suffix.lower() in formats else []
+        else:
+            self.files = sorted(p for p in source.iterdir() if p.suffix.lower() in formats)
+        if not self.files:
+            raise ValueError(f"expected grayscale PNG, PGM or {self.suffix} maps at {source}")
+
+    def frame(self, i, shape):
+        if self.cached is not None:
+            return self.cached
+        if i >= len(self.files):
+            raise ValueError(f"missing {self.suffix} map at frame {i}")
+        path = self.files[i]
+        if path.suffix.lower() == self.suffix:
+            if path.stat().st_size != shape[0] * shape[1] * self.dtype.itemsize:
+                raise ValueError(f"wrong file length at {path}")
+            values = np.fromfile(path, self.dtype).reshape(shape)
+        else:
+            values = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_UNCHANGED)
+        if values is None or values.shape != shape or values.dtype != self.dtype:
+            raise ValueError(f"expected a {shape[1]}×{shape[0]} grayscale {self.dtype} map at {path}")
+        if self.suffix == ".depth" and not values.all():
+            raise ValueError(f"depth must be positive millimetres at {path}")
+        if self.reuse:
+            self.cached = values
+        return values
+
+    def finish(self, count):
+        if not self.reuse and len(self.files) != count:
+            raise ValueError(f"expected {count} {self.suffix} maps, found {len(self.files)}")
+
+
 def readings(frames, authored):
     """Use identical frame validation, timing and intrinsics on both passes."""
     size = None
@@ -512,6 +556,11 @@ def run(args):
     tracker = Tracker(args.model_dir, args.threads, args.device, args.fp16) if args.model_dir else None
     modes = ["landmarks", "raster"] if args.mode == "both" else [args.mode]
     generator = Landmarks(args.model_dir) if "landmarks" in modes or "portrait" in modes else None
+    guides = []
+    if args.mask:
+        guides.append(GuideMap(args.mask))
+    if args.depth:
+        guides.append(GuideMap(args.depth, depth=True))
     authored = metadata(args.timing) if args.timing else None
     anchors = {frame: None for frame in args.keyframe}
     for ref in args.reference:
@@ -580,9 +629,11 @@ def run(args):
             for mode, table in tables.items():
                 base = args.output / mode / f"{i:07d}"
                 reset = cut or fresh or i == 0
-                if mode == "raster":
+                if mode in ("raster", "scene"):
                     path = base.with_suffix(".rgba")
                     rgba.tofile(path)
+                    for guide in guides:
+                        guide.frame(i, rgba.shape[:2]).tofile(base.with_suffix(guide.suffix))
                     if glr is not None:
                         glr.tofile(base.with_suffix(".glr"))
                 else:
@@ -599,6 +650,8 @@ def run(args):
             raise ValueError("input changed between shot passes")
         if anchors and max(anchors) > i:
             raise ValueError("anchor beyond end of input")
+        for guide in guides:
+            guide.finish(i + 1)
     fitted_at = perf_counter()
     stats = dict(frames=i + 1, width=width, height=height,
                  fps=f"{rate.numerator}/{rate.denominator}", group=args.group,
@@ -610,6 +663,8 @@ def run(args):
                  setup_seconds=ready - start, fit_and_write_seconds=fitted_at - ready)
     if plan:
         stats["shot_shapes"] = plan.tracks
+    if guides:
+        stats["maps"] = [guide.suffix for guide in guides]
     if args.splatreel:
         stats["pack"] = {}
         for mode in modes:
@@ -617,6 +672,7 @@ def run(args):
             action = {
                 "landmarks": ["pack", target, "32"],
                 "raster": ["human-fit", target],
+                "scene": ["scene-fit", target],
                 "portrait": ["portrait-fit", target],
             }[mode]
             profile = args.codec or ("adaptive" if mode == "raster" else "human")
@@ -624,7 +680,7 @@ def run(args):
                 action.insert(0, "--" + profile)
             command = [args.splatreel, "--threads", str(args.threads), *action, str(width),
                        str(height), stats["fps"], str(args.group), args.output / mode / "timeline.tsv"]
-            if mode == "raster" and args.raster_guide:
+            if mode in ("raster", "scene") and args.raster_guide:
                 command.append(args.raster_guide)
             before = perf_counter()
             subprocess.run(command, check=True)
@@ -644,8 +700,10 @@ def main():
     parser.add_argument("--fp16", action="store_true",
                         help="use the smaller mixed-precision landmark model instead of full precision")
     parser.add_argument("--raster-guide", type=Path, help="registered .raw or timed .sreel guide for --splatreel")
-    parser.add_argument("--mode", choices=["landmarks", "raster", "portrait", "both"],
-                        help="defaults to landmarks with models and full-frame raster otherwise")
+    parser.add_argument("--mask", type=Path, help="full-size grayscale 8-bit detail map or directory, white protects detail")
+    parser.add_argument("--depth", type=Path, help="full-size grayscale 16-bit Z in positive mm, one image or a directory")
+    parser.add_argument("--mode", choices=["landmarks", "raster", "portrait", "both", "scene"],
+                        help="scene with depth, raster with a mask, otherwise landmarks with models or raster without")
     parser.add_argument("--fps", type=Fraction, help="tick rate, e.g. 30000/1001")
     parser.add_argument("--timing", type=Path, help="one row per input: tick hold cut fx fy cx cy")
     parser.add_argument("--shot", action="store_true",
@@ -662,12 +720,21 @@ def main():
                         help="compression choice independent of the landmark device")
     args = parser.parse_args()
     if not args.mode:
-        args.mode = "landmarks" if args.model_dir else "raster"
-    if not args.model_dir and (args.mode != "raster" or args.strict or args.device == "cuda" or args.fp16):
+        if args.depth:
+            args.mode = "scene"
+        elif args.mask or args.raster_guide or not args.model_dir:
+            args.mode = "raster"
+        else:
+            args.mode = "landmarks"
+    if bool(args.depth) != (args.mode == "scene"):
+        parser.error("scene mode and --depth must be used together")
+    if not args.model_dir and (args.mode not in ("raster", "scene") or args.strict or args.device == "cuda" or args.fp16):
         parser.error("face tracking requires --model-dir")
-    if args.raster_guide and (args.mode not in ("raster", "both") or not args.splatreel):
-        parser.error("--raster-guide requires --splatreel and raster or both mode")
-    if args.shot and args.mode == "raster":
+    if (args.raster_guide or args.mask) and args.mode not in ("raster", "both", "scene"):
+        parser.error("--mask and --raster-guide apply to raster, scene or both mode")
+    if args.raster_guide and not args.splatreel:
+        parser.error("--raster-guide requires --splatreel")
+    if args.shot and args.mode in ("raster", "scene"):
         parser.error("--shot requires landmarks, portrait or both mode")
     if args.codec and not args.splatreel:
         parser.error("--codec requires --splatreel")

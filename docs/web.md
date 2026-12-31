@@ -30,6 +30,12 @@ using those directly, call `.free()` on each Wasm object when finished.
 
 ## Fit a video or image
 
+The [hosted fitter](https://haileystorm.github.io/splatreel/fit/) runs
+locally in the browser. In the [3D sample](https://haileystorm.github.io/splatreel/fit/#scene)
+choose **Fit and encode** to use the built-in depth buffer. Move the
+camera, uncheck the gap fill or scrub the comparison. For external
+images and video see [masks, tracking and depth](guides.md).
+
 After building, run `python3 web/serve.py` and open the printed local URL.
 Choose a video or still, a sample rate for video and a size, then select
 **Fit and encode**. Compare the fitted preview with the source, scrub
@@ -45,6 +51,28 @@ A multi-drawing guide must match dimensions, stride and tick rate.
 A new landmark reference takes effect at the start of each hold.
 For a head that turns away, try **Whole shot · two passes**. A later
 clear view can guide earlier frames. The default fit is single-pass.
+
+## Stage a static site
+
+To host just the gallery, use the [demo instructions](../demo/README.md).
+To include the fitter, [stage the pinned local runtime](gnm-web.md)
+and add its license and third-party notices. The following commands
+retrieve those two documents and build a fresh site folder.
+
+```sh
+upstream=https://raw.githubusercontent.com/microsoft/onnxruntime/v1.31.1
+curl -fL "$upstream/LICENSE" -o web/ort/LICENSE
+curl -fL "$upstream/ThirdPartyNotices.txt" -o web/ort/ThirdPartyNotices.txt
+python3 demo/source/site.py target/gallery-with-fitter --fitter
+python3 -m http.server 8000 --bind 127.0.0.1 --directory target/gallery-with-fitter
+```
+
+The [stager](../demo/source/site.py) verifies the runtime files against
+[the distribution hashes](../demo/source/ort.sha256). It includes no
+model weights. Open the gallery at `/` or the fitter at `/fit/`. The
+extra ONNX Runtime files load only on model-assisted runs. Where the
+browser lacks cross-origin isolation the model runtime uses a single
+Wasm thread. The codec worker pool is independent.
 
 ## Read, seek and prefetch
 

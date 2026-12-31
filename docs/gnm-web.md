@@ -24,7 +24,7 @@ web/install-ort.sh target/face-runtime/node_modules/onnxruntime-web
 python3 web/serve.py
 ```
 
-Choose **Model folder** or **Files** in the fitter. **Remember file locations**
+Under **Local models** choose **Model folder** or **Files** in the fitter. **Remember file locations**
 is opt-in on browsers with file handles. To use a textured head, include
 `geometry.npz` and choose the portrait mode. The model and compression
 selectors are independent, so CPU tracking can feed a WebGPU encoder or
@@ -44,21 +44,25 @@ and `ort-wasm-simd-threaded.wasm`.
 ```js
 import * as ort from "./web/ort/ort.wasm.min.mjs";
 import { openGnm } from "./web/gnm.mjs";
-import { pickGnm, restoreGnm, forgetGnm } from "./web/gnm-files.mjs";
+import { pickModels, restoreModels, forgetModels } from "./web/model-files.mjs";
 
 ort.env.wasm.numThreads = crossOriginIsolated ? Math.min(8, navigator.hardwareConcurrency || 1) : 1;
 
 // On a later visit, check permissions without displaying a picker.
-const saved = await restoreGnm();
+const saved = await restoreModels();
 // Call from a button. Pass false for directory to select individual files.
 async function chooseTracker(directory, remember) {
-    const files = saved.status === "ready" ? saved.files : await pickGnm({ directory, remember });
+    const files = saved.status === "ready" ? saved.files : await pickModels({ directory, remember });
     return { files, tracker: await openGnm(ort, files) };
 }
-// On the user's Forget action, await forgetGnm().
+// On the user's Forget action, await forgetModels().
 ```
 
-[Selection](../web/gnm-files.mjs) checks only the five filenames above.
+[Selection](../web/model-files.mjs) recognizes the five filenames above
+and the [pinned subject and depth models](guides.md#local-model-files).
+The fitter uses the tracking and depth models only when you choose those
+options. Use **Protect facial detail** to switch off the face model in a
+full-frame fit.
 It reads a folder's top level or accepts up to 64 entries from a file
 selection. With permission it remembers only the chosen file handles in
 IndexedDB. Restore checks read access, file presence and size without a

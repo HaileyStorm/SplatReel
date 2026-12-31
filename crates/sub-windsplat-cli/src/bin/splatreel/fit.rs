@@ -22,11 +22,25 @@ fn landmarks(path: &Path) -> wsp::Result<Vec<f32>> {
         .collect())
 }
 
+fn focus(path: &Path, pixels: u64) -> wsp::Result<Vec<u8>> {
+    let file = path.with_extension("mask");
+    match fs::metadata(&file) {
+        Ok(m) if m.len() == pixels => Ok(fs::read(file)?),
+        Ok(_) => Err(wsp::Error::Message(format!(
+            "Wrong mask length for {}",
+            file.display()
+        ))),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub(super) fn read(
     path: &Path,
     options: &Options,
     parallel: bool,
     reference: Option<&Path>,
+    portrait: bool,
 ) -> Result<Vec<Drawing>> {
     let rows = super::timeline(path, options)?;
     let mut guide = None;
@@ -83,23 +97,43 @@ pub(super) fn read(
             }
             let rgba = fs::read(&r.path)?;
             let (w, h) = (options.width, options.height);
-            let records = if options.stride == 32 {
+            let mut lens = r.timing.lens;
+            if lens[0] <= 0. || lens[1] <= 0. {
+                // Match track.py's default 60-degree diagonal camera
+                // without replacing any authored lens bits in the stream.
+                let f = ((f64::from(w * w + h * h) * 0.75).sqrt()) as f32;
+                lens = [f, f, w as f32 / 2., h as f32 / 2.];
+            }
+            let records = if portrait {
                 let head = r.path.with_extension("splat");
                 if fs::metadata(&head)?.len() != 729 * 32 {
                     return Err(wsp::Error::Invalid(
                         "Expected a 729-point head beside each image",
                     ));
                 }
-                let mut lens = r.timing.lens;
-                if lens[0] <= 0. || lens[1] <= 0. {
-                    // Match track.py's default 60-degree diagonal camera
-                    // without replacing any authored lens bits in the stream.
-                    let f = ((f64::from(w * w + h * h) * 0.75).sqrt()) as f32;
-                    lens = [f, f, w as f32 / 2., h as f32 / 2.];
-                }
                 reel::fit_portrait(w, h, &rgba, &fs::read(head)?, lens)?
             } else {
-                reel::fit_rgba(w, h, &rgba, &landmarks(&r.path)?, detail)?
+                let guides = reel::FitGuides {
+                    landmarks: &landmarks(&r.path)?,
+                    reference: detail,
+                    focus: &focus(&r.path, expected / 4)?,
+                };
+                if options.stride == 32 {
+                    let file = r.path.with_extension("depth");
+                    if fs::metadata(&file)?.len() != expected / 2 {
+                        return Err(wsp::Error::Message(format!(
+                            "Wrong depth length for {}",
+                            file.display()
+                        )));
+                    }
+                    let depth: Vec<_> = fs::read(file)?
+                        .chunks_exact(2)
+                        .map(|v| u16::from_le_bytes([v[0], v[1]]))
+                        .collect();
+                    reel::fit_scene(w, h, &rgba, &depth, lens, guides)?
+                } else {
+                    reel::fit_rgba(w, h, &rgba, guides)?
+                }
             };
             Ok(Drawing {
                 timing: r.timing,

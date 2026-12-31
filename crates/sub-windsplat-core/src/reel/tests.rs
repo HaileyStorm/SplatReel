@@ -62,7 +62,7 @@ fn smallest_stream_preserves_registered_drawings_and_seeks() -> Result<()> {
                 lens: [i as f32, -0., 40., 32.],
             },
             cut: i == 3,
-            records: fit_rgba(o.width, o.height, &image, &[], &[])?,
+            records: fit_rgba(o.width, o.height, &image, FitGuides::default())?,
         });
     }
     assert!(!learn_field(&o, &drawings)?.is_empty());
@@ -81,6 +81,62 @@ fn smallest_stream_preserves_registered_drawings_and_seeks() -> Result<()> {
         assert_eq!(reader.find(drawing.timing.frame + 1)?, i);
         assert_eq!(reader.decode(i)?, drawing.records);
     }
+    Ok(())
+}
+
+#[test]
+fn focus_protects_detail_and_depth_separates_same_color_surfaces() -> Result<()> {
+    // A low-contrast feature on one side of the frame. Focusing it must
+    // preserve the surrounding pixels, including their non-opaque alpha.
+    let mut rgba = [80, 100, 120, 174].repeat(16 * 8);
+    rgba[4 * (2 * 16 + 3)] = 91;
+    let mut mask = [0; 16 * 8];
+    mask[2 * 16 + 3] = 255;
+    let guides = FitGuides {
+        focus: &mask,
+        ..FitGuides::default()
+    };
+    let plain = fit_rgba(16, 8, &rgba, FitGuides::default())?;
+    let focused = fit_rgba(16, 8, &rgba, guides)?;
+    assert!(focused
+        .chunks_exact(16)
+        .any(|p| p[12..] == [91, 100, 120, 174]));
+    assert_eq!(focused.last_chunk::<16>(), plain.last_chunk::<16>());
+    assert_eq!(
+        fit_rgba(
+            16,
+            8,
+            &rgba,
+            FitGuides {
+                focus: &[0; 128],
+                ..guides
+            }
+        )?,
+        plain
+    );
+
+    // The depth edge cuts through an otherwise uniform tile. Project the
+    // fitted centers back into the source camera and check each Z layer.
+    let lens = [500., 430., 7., 5.];
+    let mut z = [1200; 16 * 8];
+    for row in z.chunks_exact_mut(16) {
+        row[11..].fill(2400);
+    }
+    let scene = fit_scene(16, 8, &rgba, &z, lens, guides)?;
+    let mut area = [0; 2];
+    for p in scene.chunks_exact(32) {
+        let value = |i| f32::from_le_bytes(p[i..i + 4].try_into().unwrap());
+        let depth = value(8);
+        let u = lens[2] + lens[0] * value(0) / depth;
+        let size = (lens[0] * value(12) / (0.55 * depth)).round() as usize;
+        let layer = usize::from(u >= 11.);
+        assert!((depth - [1.2, 2.4][layer]).abs() < 0.001);
+        assert_eq!(p[27], 174);
+        area[layer] += size * size;
+    }
+    assert_eq!(area, [88, 40]);
+    z[0] = 0;
+    assert!(fit_scene(16, 8, &rgba, &z, lens, guides).is_err());
     Ok(())
 }
 
