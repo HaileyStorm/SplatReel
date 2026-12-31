@@ -3,7 +3,7 @@
 SplatReel is derived from [SubWindSplat](https://github.com/sub-net/SubWindSplat)
 at commit `117bc252fb487ea84fb2f31fd652204d93f771b4`. The original copyright
 notice, exclusions and terms are in [MITNC-1.1](LICENSE)
-(`SPDX-License-Identifier: LicenseRef-MITNC-1.1`). The native FLX1/FLX2
+(`SPDX-License-Identifier: LicenseRef-MITNC-1.1`). The native SplatReel
 codec, CLI and documentation are distributed under the same license.
 
 SubWindSplat is a bit-exact Rust re-implementation of the **WindSplat** (`WSP2`–`WSP6`, `v0.6.0`) lossless animated splat container format and codec (<https://github.com/waltwildwest/wind-splat>), originally developed by the WindSplat contributors under the MIT license:

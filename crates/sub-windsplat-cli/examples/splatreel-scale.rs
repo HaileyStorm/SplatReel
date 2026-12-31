@@ -19,7 +19,7 @@ fn input(source: &[u8]) -> Result<(Options, Vec<Drawing>)> {
             Ok((reader.options().clone(), draws))
         }};
     }
-    if source.starts_with(b"FLX") {
+    if source.starts_with(reel::MAGIC) {
         read!(reel::Decoder::new(source))
     } else {
         read!(Decoder::from_slice_zstd(source))

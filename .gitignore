@@ -5,7 +5,6 @@
 *.wsp
 .working
 .working.*
-*.flux
 *.sreel
 !/demo/assets/*.sreel
 

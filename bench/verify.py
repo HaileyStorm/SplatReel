@@ -1,4 +1,4 @@
-"""Cross-check threaded FLX encoding and playback against single-thread files."""
+"""Cross-check threaded SplatReel encoding and playback against single-thread files."""
 import argparse
 import csv
 import hashlib
@@ -42,7 +42,7 @@ if __name__ == "__main__":
     args = ap.parse_args()
     with args.csv.open("x", newline="") as f:
         writer = csv.writer(f, lineterminator="\n")
-        writer.writerow(["id", "drawings", "records_sha256", "flux_sha256"])
+        writer.writerow(["id", "drawings", "records_sha256", "reel_sha256"])
         for item, source in selected(args.inputs, args.only):
             name = item["id"]
             with TemporaryDirectory(dir=args.csv.parent) as temp:

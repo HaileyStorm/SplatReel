@@ -1,4 +1,4 @@
-// FLX2 Ordered transforms. Each workgroup handles 512 records in a four-byte
+// SplatReel Ordered transforms. Each workgroup handles 512 records in a four-byte
 // column. The host enumerates occupied tiles, so a single long drawing does
 // not force every other drawing to dispatch work for its empty tail.
 struct Job {

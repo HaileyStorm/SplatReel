@@ -1,4 +1,4 @@
-//! FLX2: experimental, lossless, slice-backed animation codec.
+//! SplatReel lossless, slice-backed animation codec.
 //! The directory has the WSP row layout but a distinct magic and packet grammar.
 //! All coordinates, attributes and IEEE-754 payload bits survive unchanged.
 use crate::error::{check, Error, Result};
@@ -23,6 +23,8 @@ pub use join::join;
 mod motion;
 mod patch;
 mod planes;
+mod projected;
+mod regions;
 mod relief;
 mod reuse;
 mod scan;
@@ -30,6 +32,9 @@ mod scan;
 mod tests;
 mod vertex;
 mod wide;
+
+/// File signature for the indexed SplatReel stream.
+pub const MAGIC: &[u8; 4] = b"SRL1";
 
 const RAW: u32 = 0;
 const ORDERED: u32 = 1;
@@ -42,6 +47,8 @@ const RUNS: u32 = 6;
 const MOTION: u32 = 7;
 const PATCH: u32 = 8;
 const VERTEX: u32 = 9;
+const REGIONS: u32 = 10;
+const PROJECTED: u32 = 11;
 
 /// Pack fitted drawings without changing the bytes or order. Every source cut
 /// begins an independent group; individual packets may also be independent.
@@ -84,8 +91,8 @@ pub fn encode_ordered_parallel(o: &Options, drawings: &[Drawing]) -> Result<Vec<
 }
 
 /// Optional extra compression trials for portrait/video fits and coherent
-/// point tracks. Uses the ordinary FLX2 grammar and retains the adaptive
-/// packet whenever the extra work fails to save bytes.
+/// point tracks. Retains the adaptive packet whenever the extra work
+/// fails to save bytes.
 pub fn encode_human(o: &Options, drawings: &[Drawing]) -> Result<Vec<u8>> {
     encode_impl(o, drawings, false, Profile::Human(None))
 }
@@ -102,8 +109,9 @@ pub fn encode_human_parallel(o: &Options, drawings: &[Drawing]) -> Result<Vec<u8
 }
 
 /// Try both adaptive and ordered predictions for every drawing, including
-/// the optional human trials. Compare complete files when a shared field or
-/// device batch boundaries affect the choice. Favors size over encoding time.
+/// the optional human trials and splits at changes in record structure.
+/// Compare complete files when a shared field or device batch boundaries
+/// affect the choice. Favors size over encoding time.
 pub fn encode_best(o: &Options, drawings: &[Drawing]) -> Result<Vec<u8>> {
     best(o, drawings, false)
 }
@@ -245,8 +253,11 @@ fn encode_impl(
             ordered_packet(src, base, width, z)?
         } else {
             let pick = compress(src, base, o, z, &prior)?;
-            if matches!(profile, Profile::Human(_)) || best {
-                trials::improve(src, base, width, z, pick, best)?
+            if best {
+                let whole = trials::improve(src, base, width, z, pick, true, e.timing.lens)?;
+                regions::improve(src, base, o, z, &prior, whole, e.timing.lens)?
+            } else if matches!(profile, Profile::Human(_)) {
+                trials::improve(src, base, width, z, pick, false, e.timing.lens)?
             } else {
                 pick
             }
@@ -281,7 +292,7 @@ fn encode_impl(
 fn finish(o: &Options, toc: &[Entry], extra: usize, data: &mut [u8]) {
     let mut header = build_directory(o, toc, false, false, false);
     let size = header.len();
-    header[..4].copy_from_slice(b"FLX2");
+    header[..4].copy_from_slice(MAGIC);
     set_u32(&mut header, 36, 0);
     set_u32(&mut header, 32, extra as u32);
     let mut c = crc32fast::Hasher::new();
@@ -413,7 +424,7 @@ impl<'a> Decoder<'a> {
     fn open(source: Cow<'a, [u8]>, shared: Option<&Decoder<'_>>) -> Result<Self> {
         let data = source.as_ref();
         check(
-            data.len() >= HEADER_SIZE && matches!(&data[..4], b"FLX1" | b"FLX2"),
+            data.len() >= HEADER_SIZE && data.starts_with(MAGIC),
             "SplatReel header",
         )?;
         let n = read_u32(data, 4);
@@ -486,17 +497,18 @@ impl<'a> Decoder<'a> {
                     && e.raw == e.count * options.stride
                     && (1..=e.raw).contains(&e.bytes)
                     && read_u32(row, 40) == 0
-                    && match e.coding {
-                        RAW => e.bytes == e.raw,
-                        ORDERED => true,
-                        RELIEF => options.stride == 16,
-                        WIDE | PATCH | VERTEX => options.stride == 32,
-                        MOTION => options.stride == 32 && e.key < i,
-                        SCAN => options.stride == 32 && i == e.key,
-                        REPEAT => e.key < i && e.bytes == 1 && toc[e.key as usize].count == e.count,
-                        RUNS => e.key < i,
-                        _ => false,
-                    },
+                    && (e.coding == REGIONS
+                        || valid_kind(
+                            e.coding,
+                            options.stride,
+                            e.bytes,
+                            e.raw,
+                            if e.key < i {
+                                toc[e.key as usize].raw
+                            } else {
+                                0
+                            },
+                        )),
                 "SplatReel packet bounds",
             )?;
             end = end
@@ -565,42 +577,101 @@ impl<'a> Decoder<'a> {
         let n = e.count as usize;
         let p = checked_packet(&self.data, &e)?;
         let base = if delta { self.anchor.as_slice() } else { &[] };
-        let z = &mut self.z;
         let out = &mut self.out;
-        match e.coding {
-            RUNS => reuse::decode(p, base, self.options.stride as usize, n, z, out)?,
+        if e.coding == RAW {
+            // The raw bytes are the exact packet we just checked.
+            check(e.crc == e.packet_crc, "SplatReel reconstruction checksum")?;
+            out.clear();
+            out.extend_from_slice(p);
+            return Ok(());
+        }
+        let mut decoder = Inverse {
+            lens: e.timing.lens,
+            options: &self.options,
+            z: &mut self.z,
+            surface: &mut self.surface,
+            prior: &self.prior,
+        };
+        if e.coding == REGIONS {
+            regions::decode(&mut decoder, p, base, n, out)?;
+        } else {
+            decoder.expand(e.coding, p, base, n, out)?;
+        }
+        check(
+            out.len() == e.raw as usize && checksum(out) == e.crc,
+            "SplatReel reconstruction checksum",
+        )
+    }
+}
+
+// Shared by directory validation and the non-recursive region parser.
+fn valid_kind(code: u32, stride: u32, len: u32, raw: u32, base: u32) -> bool {
+    match code {
+        RAW => len == raw,
+        ORDERED => true,
+        RELIEF => stride == 16,
+        WIDE | PATCH | VERTEX => stride == 32,
+        MOTION => stride == 32 && base != 0,
+        SCAN | PROJECTED => stride == 32 && base == 0,
+        REPEAT => base == raw && len == 1,
+        RUNS => base != 0,
+        _ => false,
+    }
+}
+
+struct Inverse<'a> {
+    lens: [f32; 4],
+    options: &'a Options,
+    z: &'a mut ZstdCodec,
+    surface: &'a mut relief::Scratch,
+    prior: &'a [[u8; 4]],
+}
+
+impl Inverse<'_> {
+    fn expand(
+        &mut self,
+        code: u32,
+        p: &[u8],
+        base: &[u8],
+        n: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let stride = self.options.stride as usize;
+        let z = &mut *self.z;
+        match code {
             RAW => {
-                // The raw bytes are the exact packet we just checked.
-                check(e.crc == e.packet_crc, "SplatReel reconstruction checksum")?;
                 out.clear();
                 out.extend_from_slice(p);
-                return Ok(());
             }
+            REPEAT => {
+                check(p == [0], "SplatReel repeat")?;
+                out.clear();
+                out.extend_from_slice(base);
+            }
+            RUNS => reuse::decode(p, base, stride, n, z, out)?,
             ORDERED => {
                 let size = z.frame_content_size(p)?;
-                check(size == u64::from(e.raw) + 8, "SplatReel ordered size")?;
+                check(size == (n * stride) as u64 + 8, "SplatReel ordered size")?;
                 let planes = z.inflate(p, size as usize)?;
                 let reference = if read_u32(planes, 4) == 0 {
                     &[][..]
                 } else {
                     base
                 };
-                crate::ordered::undo_ordered(planes, reference, out, self.options.stride as usize)?;
+                crate::ordered::undo_ordered(planes, reference, out, stride)?;
             }
             WIDE => wide::decode(p, base, n, z, out)?,
             SCAN => scan::decode(p, n, z, out)?,
             RELIEF => self
                 .surface
-                .decode(p, n, &self.options, z, out, &self.prior)?,
+                .decode(p, n, self.options, z, out, self.prior)?,
             MOTION => motion::decode(p, base, n, z, out)?,
             VERTEX => vertex::decode(p, base, n, z, out)?,
+            PROJECTED => projected::decode(p, n, self.lens, z, out)?,
             PATCH => patch::decode(p, base, n, z, out)?,
             _ => return Err(Error::Invalid("SplatReel coding")),
         }
-        check(
-            out.len() == e.raw as usize && checksum(out) == e.crc,
-            "SplatReel reconstruction checksum",
-        )
+        Ok(())
     }
 }
 

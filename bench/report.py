@@ -3,7 +3,7 @@ import argparse
 import csv
 from pathlib import Path
 
-NAMES = {"flux": "SplatReel", "subwind": "SubWindSplat", "wind": "WindSplat",
+NAMES = {"reel": "SplatReel", "subwind": "SubWindSplat", "wind": "WindSplat",
          "zstd3": "Zstd -3", "zstd9": "Zstd -9"}
 
 

@@ -1,4 +1,4 @@
-//! CUDA ordered transforms for lossless FLX2 streams. Construct one
+//! CUDA ordered transforms for lossless SplatReel streams. Construct one
 //! [CudaCodec] per stream of requests to amortize NVRTC and buffer setup.
 //! Calls are synchronous. Zstd and framing remain on the host. Device
 //! playback verifies reconstructed records using one CRC per tile.

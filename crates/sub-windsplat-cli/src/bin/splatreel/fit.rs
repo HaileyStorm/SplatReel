@@ -93,7 +93,7 @@ pub(super) fn read(
                 let mut lens = r.timing.lens;
                 if lens[0] <= 0. || lens[1] <= 0. {
                     // Match track.py's default 60-degree diagonal camera
-                    // without replacing any authored lens bits in the FLX.
+                    // without replacing any authored lens bits in the stream.
                     let f = ((f64::from(w * w + h * h) * 0.75).sqrt()) as f32;
                     lens = [f, f, w as f32 / 2., h as f32 / 2.];
                 }

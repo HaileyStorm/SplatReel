@@ -296,7 +296,7 @@ class ReelPool {
 
     // Consume a (possibly asynchronous) source with backpressure. Keep one
     // window of fitted records plus encoded parts. Every following window
-    // reuses the first window's field, so one FLX2 header can cover them all.
+    // reuses the first window's field, so one SplatReel header can cover them all.
     async encodeStream(options, source, { batchBytes = 64 * MiB, profile = "adaptive" } = {}) {
         if (!uint(batchBytes, "batch size", 64 * MiB)) throw new RangeError("Empty SplatReel batch");
         let parts = [];

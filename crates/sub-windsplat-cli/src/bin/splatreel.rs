@@ -1,4 +1,4 @@
-//! In-memory FLX2 packer, FLX1/2 reader and benchmarks.
+//! In-memory SplatReel packer, reader and benchmarks.
 #[cfg(feature = "cuda")]
 #[path = "splatreel/cuda.rs"]
 mod cuda;
@@ -19,6 +19,7 @@ use sub_windsplat_core::{
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const USAGE: &str = "splatreel [--parallel] encode INPUT.wsp OUTPUT.sreel
+splatreel still OUT.sreel STRIDE WIDTH HEIGHT DRAWING [FX FY CX CY]
 splatreel [--parallel] pack OUT.sreel STRIDE WIDTH HEIGHT FPS_NUM/FPS_DEN GROUP timeline.tsv
 splatreel [--threads N] human-fit OUT.sreel WIDTH HEIGHT FPS_NUM/FPS_DEN GROUP timeline.tsv [GUIDE.raw|GUIDE.sreel]
 splatreel [--threads N] portrait-fit OUT.sreel WIDTH HEIGHT FPS_NUM/FPS_DEN GROUP timeline.tsv
@@ -42,7 +43,7 @@ or --best to try both predictors and spend extra time reducing file size.
 human-fit reads RGBA8 and optional sibling .glr triples. A guide is a 16-byte
 registered drawing or a SplatReel clip of registered reference frames and holds.
 portrait-fit reads RGBA8 and a matching 729-point .splat beside each image.
-With the cuda build, insert --cuda before encode, pack, human-fit, portrait-fit, unpack, extract,
+With the cuda build, insert --cuda before encode, still, pack, human-fit, portrait-fit, unpack, extract,
 verify or bench. CUDA uses the faster-to-plan ordered profile, which can cost space.
 The decoder handles other packet kinds on the CPU. Duplex requires the cuda build.
 It encodes one source while the other device decodes a separate clip. Give CUDA
@@ -150,21 +151,24 @@ fn timeline(path: &Path, options: &Options) -> Result<Vec<Row>> {
     Ok(drawings)
 }
 
-fn records(path: &Path, options: &Options) -> Result<Vec<Drawing>> {
-    let mut drawings = Vec::new();
-    for row in timeline(path, options)? {
-        let len = fs::metadata(&row.path)?.len();
-        let stride = u64::from(options.stride);
-        if len == 0 || len > u64::from(MAX_RECORDS) * stride || !len.is_multiple_of(stride) {
-            return Err(format!("Invalid drawing: {}", row.path.display()).into());
-        }
-        drawings.push(Drawing {
-            timing: row.timing,
-            records: fs::read(row.path)?,
-            cut: row.cut,
-        });
+fn load_drawing(row: Row, options: &Options) -> Result<Drawing> {
+    let len = fs::metadata(&row.path)?.len();
+    let stride = u64::from(options.stride);
+    if len == 0 || len > u64::from(MAX_RECORDS) * stride || !len.is_multiple_of(stride) {
+        return Err(format!("Invalid drawing: {}", row.path.display()).into());
     }
-    Ok(drawings)
+    Ok(Drawing {
+        timing: row.timing,
+        records: fs::read(row.path)?,
+        cut: row.cut,
+    })
+}
+
+fn records(path: &Path, options: &Options) -> Result<Vec<Drawing>> {
+    timeline(path, options)?
+        .into_iter()
+        .map(|row| load_drawing(row, options))
+        .collect()
 }
 
 enum Engine {
@@ -547,7 +551,7 @@ fn run() -> Result<()> {
     if profile != Profile::Adaptive
         && !matches!(
             cmd.as_str(),
-            "encode" | "pack" | "human-fit" | "portrait-fit" | "bench"
+            "encode" | "still" | "pack" | "human-fit" | "portrait-fit" | "bench"
         )
     {
         return Err(USAGE.into());
@@ -571,6 +575,7 @@ fn run() -> Result<()> {
             cmd.as_str(),
             "encode"
                 | "pack"
+                | "still"
                 | "human-fit"
                 | "portrait-fit"
                 | "unpack"
@@ -586,6 +591,7 @@ fn run() -> Result<()> {
             cmd.as_str(),
             "encode"
                 | "pack"
+                | "still"
                 | "human-fit"
                 | "portrait-fit"
                 | "unpack"
@@ -608,6 +614,29 @@ fn run() -> Result<()> {
         ("encode", [src, out]) => {
             let (o, draws) = from_wsp(&fs::read(src)?)?;
             save(Path::new(out), &engine.pack(&o, &draws)?)?;
+        }
+        ("still", [out, stride, width, height, path, camera @ ..])
+            if camera.is_empty() || camera.len() == 4 =>
+        {
+            let o = Options {
+                stride: stride.parse()?,
+                width: width.parse()?,
+                height: height.parse()?,
+                group: 1,
+                ..Options::default()
+            };
+            wsp::wire::validate_options(&o)?;
+            let mut timing = Timing::default();
+            for (dst, value) in timing.lens.iter_mut().zip(camera) {
+                *dst = value.parse()?;
+            }
+            let row = Row {
+                timing,
+                path: path.into(),
+                cut: true,
+            };
+            let drawing = load_drawing(row, &o)?;
+            save(Path::new(out), &engine.pack(&o, &[drawing])?)?;
         }
         ("pack", [out, _, width, height, fps, group, path])
         | ("portrait-fit", [out, width, height, fps, group, path])

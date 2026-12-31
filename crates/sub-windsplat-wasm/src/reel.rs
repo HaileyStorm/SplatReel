@@ -39,7 +39,7 @@ pub struct ReelDecoder {
 
 #[wasm_bindgen]
 impl ReelDecoder {
-    /// Open and validate the directory of a FLX1 or FLX2 clip.
+    /// Open and validate the directory of a SplatReel clip.
     #[wasm_bindgen(constructor)]
     pub fn new(bytes: Vec<u8>) -> Result<ReelDecoder, JsValue> {
         Ok(Self {

@@ -63,3 +63,59 @@ fn portrait_preserves_invisible_drawings_with_an_opaque_reference() -> Result<()
     assert_eq!(blank[27], 0);
     Ok(())
 }
+
+#[test]
+fn mixed_static_and_projected_regions_survive_seek_and_reject_nesting() -> Result<()> {
+    let o = Options {
+        width: 64,
+        height: 64,
+        ..Options::default()
+    };
+    let lens = [128., 128., 32., 32.];
+    let mut point = [0; 32];
+    for offset in [8, 12, 16, 20] {
+        point[offset..offset + 4].copy_from_slice(&1f32.to_le_bytes());
+    }
+    point[27] = 255;
+    let mut rgba = vec![255; 64 * 64 * 4];
+    let mut noise = 29171u32;
+    let mut random = || {
+        noise ^= noise << 13;
+        noise ^= noise >> 17;
+        noise ^= noise << 5;
+        noise as u8
+    };
+    for p in rgba.chunks_exact_mut(4) {
+        p[0] = random();
+        p[1] = random();
+    }
+    let cells = fit_portrait(64, 64, &rgba, &point.repeat(729), lens)?;
+    let mut anchor = Drawing {
+        timing: Timing {
+            lens,
+            ..Timing::default()
+        },
+        records: (0..1024 * 32).map(|_| random()).collect(),
+        cut: true,
+    };
+    let mut moved = anchor.clone();
+    anchor.records.extend((0..cells.len()).map(|_| random()));
+    moved.records.extend_from_slice(&cells);
+    moved.cut = false;
+    moved.timing.frame = 1;
+    let frames = [anchor, moved];
+    let mut data = encode_best(&o, &frames)?;
+    let mut reader = Decoder::new(&data)?;
+    assert_eq!(reader.decode(1)?, frames[1].records);
+    assert_eq!(reader.decode(0)?, frames[0].records);
+    let mut toc = reader.index().to_vec();
+    let entry = &mut toc[1];
+    assert_eq!(entry.coding, REGIONS);
+    let start = entry.offset as usize;
+    // A nested region is invalid even with matching outer checksums.
+    data[start + 8] = REGIONS as u8;
+    entry.packet_crc = checksum(&data[start..]);
+    finish(&o, &toc, 0, &mut data);
+    assert!(Decoder::new(&data)?.decode(1).is_err());
+    Ok(())
+}

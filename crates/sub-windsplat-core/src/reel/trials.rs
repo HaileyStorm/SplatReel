@@ -1,6 +1,8 @@
 //! Optional extra trials on encoder-generated packets. These are all
-//! standard FLX2 predictions. The model and references stop at the fitter.
-use super::{motion, ordered_packet, MOTION, ORDERED, RAW, RELIEF, REPEAT, VERTEX};
+//! standard SplatReel predictions. The model and references stop at the fitter.
+use super::{
+    motion, ordered_packet, projected, MOTION, ORDERED, PROJECTED, RAW, RELIEF, REPEAT, VERTEX,
+};
 use crate::{wire::read_u32, FrameDecoder, FrameEncoder, Result, ZstdCodec};
 use alloc::{vec, vec::Vec};
 
@@ -13,6 +15,7 @@ pub(super) fn improve(
     z: &mut ZstdCodec,
     mut best: Packet,
     thorough: bool,
+    lens: [f32; 4],
 ) -> Result<Packet> {
     if best.0 == REPEAT {
         return Ok(best);
@@ -22,6 +25,12 @@ pub(super) fn improve(
         let pose = motion::encode::<true>(src, base, z)?;
         if !pose.is_empty() && pose.len() < best.1.len() {
             best = (MOTION, pose, true);
+        }
+    }
+    if stride == 32 {
+        let cells = projected::encode(src, lens, z)?;
+        if !cells.is_empty() && cells.len() < best.1.len() {
+            best = (PROJECTED, cells, false);
         }
     }
     // Keep the human profile as a candidate before comparing the

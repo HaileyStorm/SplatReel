@@ -9,7 +9,7 @@ use crate::{
 };
 use alloc::{borrow::Cow, vec::Vec};
 
-/// Assemble FLX2 clips in timeline order, for example after parallel calls to
+/// Assemble SplatReel clips in timeline order, for example after parallel calls to
 /// [`super::encode_with_field`]. All clips must use the same options and field.
 /// Validates directories and packet checksums. Reconstruction CRCs are still
 /// checked at playback, exactly as for an ordinary clip.
@@ -21,7 +21,7 @@ pub fn join(parts: &[Vec<u8>]) -> Result<Vec<u8>> {
     let mut payloads = Vec::with_capacity(parts.len());
     let mut bytes = 0usize;
     for part in parts {
-        check(part.starts_with(b"FLX2"), "SplatReel part version")?;
+        check(part.starts_with(super::MAGIC), "SplatReel part version")?;
         let decoder = Decoder::open(Cow::Borrowed(part), shared.as_ref())?;
         let index = decoder.index();
         let first = index[0].offset as usize;

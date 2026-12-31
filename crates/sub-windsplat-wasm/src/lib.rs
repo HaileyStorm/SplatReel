@@ -1,7 +1,7 @@
 //! WebAssembly (`wasm-bindgen`) bindings for WindSplat, Atlas and SplatReel.
 //!
 //! The default WSP and Atlas decoders use pure Rust. Enable `reel` for
-//! FLX1/FLX2 playback and FLX2 encoding with libzstd compiled to WebAssembly.
+//! SplatReel playback and encoding with libzstd compiled to WebAssembly.
 
 #![forbid(unsafe_code)]
 

@@ -8,9 +8,9 @@ Inherit the global Codex operating policy and applicable skills. Read the README
   measured results. The existing `sub-windsplat-wgpu` paths address WSP and
   Atlas; they do not currently decode or encode SplatReel streams.
 - Preserve exact fitted-record bytes, painter order, timing, holds, and camera
-  metadata. Keep existing FLX1/FLX2 reads compatible unless an explicitly
-  documented format change is authorized. Validate actual round trips and seek
-  behavior against the CPU implementation; a different valid encoding need
+  metadata. Document the SRL1 grammar and any changes in `docs/format.md`.
+  Validate actual round trips and seek behavior against the CPU implementation.
+  A different valid encoding need
   not produce identical compressed bytes.
 - Measure compression size and encode/decode performance on representative and
   held-out inputs. Distinguish device execution from transfers, setup, and
