@@ -1,8 +1,10 @@
-# CPU benchmarks
+# CPU benchmarks on the Core i7-1270P
+
+[Ryzen desktop, GPU and still images](desktop.md) · [Additional inputs](extra.md)
 
 **21 animations · 887 drawings · 6,879,089 splats · 114,515,728 raw bytes**
 
-Flux encoded at 5.02 million records/s and decoded sequentially at
+SplatReel encoded at 5.02 million records/s and decoded sequentially at
 13.35 million records/s. All 21 animations and the separate performance
 capture round-tripped exactly.
 
@@ -17,7 +19,7 @@ megabytes. Shuffled playback visits every drawing once in a fixed permutation.
 
 | Codec | Packed B | Ratio | Encode ms | Seq ms | Shuffled ms | Encode MB/s | Seq MB/s | Shuffled MB/s |
 |:--|--:|--:|--:|--:|--:|--:|--:|--:|
-| FluxSplat | 16,009,924 | 7.15:1 | 1371.42 | 515.42 | 592.69 | 83.5 | 222.2 | 193.2 |
+| SplatReel | 16,009,924 | 7.15:1 | 1371.42 | 515.42 | 592.69 | 83.5 | 222.2 | 193.2 |
 | SubWindSplat (Rust) | 17,179,837 | 6.67:1 | 28614.78 | 629.21 | 970.23 | 4.0 | 182.0 | 118.0 |
 | WindSplat (C++17) | 17,179,837 | 6.67:1 | 26456.65 | 1065.02 | 1609.75 | 4.3 | 107.5 | 71.1 |
 | Zstandard level 3¹ | 47,934,781 | 2.39:1 | 622.86 | 181.51 | 181.47 | 183.9 | 630.9 | 631.0 |
@@ -27,7 +29,7 @@ megabytes. Shuffled playback visits every drawing once in a fixed permutation.
 figures exclude any external index, timeline, lens data and application
 checksums. They are a lower bound on storage for a complete animation.
 
-Flux packed 19 of the 21 animations into fewer bytes than WSP and took
+SplatReel packed 19 of the 21 animations into fewer bytes than WSP and took
 less time on 16 of 21 clips in sequential playback when compared with Rust SubWindSplat.
 For the rigs as a group, sequential playback took 0.8% more time than Rust
 SubWindSplat, while files took 21.4% less space.
@@ -40,34 +42,34 @@ Use this subset to assess transfer; the other 18 are development inputs.
 
 | Codec | Packed B | Ratio | Encode ms | Seq ms | Shuffled ms | Encode MB/s | Seq MB/s | Shuffled MB/s |
 |:--|--:|--:|--:|--:|--:|--:|--:|--:|
-| FluxSplat | 3,384,159 | 4.94:1 | 239.39 | 71.35 | 84.54 | 69.9 | 234.5 | 197.9 |
+| SplatReel | 3,384,159 | 4.94:1 | 239.39 | 71.35 | 84.54 | 69.9 | 234.5 | 197.9 |
 | SubWindSplat (Rust) | 3,068,957 | 5.45:1 | 4808.14 | 76.64 | 144.68 | 3.5 | 218.3 | 115.6 |
 | WindSplat (C++17) | 3,068,957 | 5.45:1 | 4832.29 | 286.61 | 379.73 | 3.5 | 58.4 | 44.1 |
 | Zstandard level 3¹ | 7,811,741 | 2.14:1 | 149.88 | 41.61 | 36.91 | 111.6 | 402.1 | 453.3 |
 | Zstandard level 9¹ | 7,592,940 | 2.20:1 | 555.84 | 34.24 | 34.58 | 30.1 | 488.7 | 483.8 |
 
-**Flux used 10.3% more space here**, even though both game clips shrank.
+**SplatReel used 10.3% more space here**, even though both game clips shrank.
 The 380,948 extra bytes on *WING IT!* outweighed the 65,746 bytes saved on
-Ninja and Wolf. The WSP stream used 23 delta drawings; Flux selected 32
+Ninja and Wolf. The WSP stream used 23 delta drawings; SplatReel selected 32
 independent surface packets with per-drawing geometry fields. This
 difference in packet choices is observable in the files. It does not
 isolate how much of the difference any one predictor caused.
 
-On this subset Flux encoded 20.1× faster, spent 6.9% less time on
+On this subset SplatReel encoded 20.1× faster, spent 6.9% less time on
 sequential playback and 41.6% less time on shuffled playback than Rust
 SubWindSplat. Transfer here means a new film title, sprite creator and
 rig/action, not a new studio or toolchain. Wolf and Deer share an exporter.
-The codec and source selections were [fixed before the blind Flux runs](https://github.com/HaileyStorm/FluxSplat/commit/ada32be9d0957893fd6b1e7b135927c10c829aed).
+The codec and source selections were [fixed before the blind SplatReel runs](https://github.com/HaileyStorm/SplatReel/commit/ada32be9d0957893fd6b1e7b135927c10c829aed).
 
 ## Individual animations
 
 † Held out. WSP bytes are identical for both WSP encoders. The percentage is
 the change in bytes relative to WSP. The ratio is raw fitted bytes divided
-by the Flux file size. The three **sequential** columns include opening
+by the SplatReel file size. The three **sequential** columns include opening
 the stream and decoding the whole clip. **p95** is per drawing, in ms, for
-Flux after opening. Timings include checksum validation.
+SplatReel after opening. Timings include checksum validation.
 
-| Clip | Drawings | WSP B | Flux B | Δ size | Ratio | Wind ms | SubWind ms | Flux ms | p95 ms |
+| Clip | Drawings | WSP B | SplatReel B | Δ size | Ratio | Wind ms | SubWind ms | SplatReel ms | p95 ms |
 |:--|--:|--:|--:|--:|--:|--:|--:|--:|--:|
 | Sintel | 32 | 965,363 | 891,082 | −7.7% | 8.68× | 48.46 | 60.52 | 82.92 | 3.178 |
 | Big Buck Bunny | 32 | 1,009,220 | 946,195 | −6.2% | 11.29× | 83.95 | 94.52 | 42.72 | 4.615 |
@@ -95,7 +97,7 @@ Flux after opening. Timings include checksum validation.
 
 [DyNativeGaussian: Kungfu Fan](https://huggingface.co/datasets/LeeXiangNO1/DyNativeGaussian_sequence)
 is a performance capture, outside the game and film totals. From 14,792,000
-bytes in eight drawings, Flux stored 12,036,471 bytes (1.23:1), **2.3% more**
+bytes in eight drawings, SplatReel stored 12,036,471 bytes (1.23:1), **2.3% more**
 than either WSP encoder. It decoded sequentially at 580.3 MB/s versus
 646.8 MB/s for Rust and 124.9 MB/s for C++. Capture results are in
 [results.csv](results.csv) under `kungfu`.
@@ -115,15 +117,15 @@ Percentages and speedups use sums of clip medians, never means of ratios.
   intermediate output streams. The same driver times plain Zstd.
 * **SubWindSplat** is the Rust port, based on
   [sub-net/SubWindSplat 0.9.1](https://github.com/sub-net/SubWindSplat/tree/117bc252fb487ea84fb2f31fd652204d93f771b4).
-  The [Flux CLI](../crates/sub-windsplat-cli/src/bin/flux.rs) runs the
-  fork's Rust WSP implementation and Flux in one process, alternating their
+  The [SplatReel CLI](../crates/sub-windsplat-cli/src/bin/splatreel.rs) runs the
+  fork's Rust WSP implementation and SplatReel in one process, alternating their
   order each pass. The fork includes equivalent loop and validation rewrites.
 * WSP6 uses level 9, group 4 and motion with pack → track → tree →
   accelerate. WSP2 uses level 16 and group 12. Both WSP re-encodes had to
-  reproduce the input bytes. Flux uses levels 1–5 and different predictors.
+  reproduce the input bytes. SplatReel uses levels 1–5 and different predictors.
   **The encoder effort is not matched.** These rates compare concrete
   presets, not the fastest possible settings of each implementation.
-* All encoders receive the same fitted data. Both WSP encoders and Flux
+* All encoders receive the same fitted data. Both WSP encoders and SplatReel
   take every input key as a required cut. Input decoding and cloning,
   fitting, file I/O and rendering are outside the timers. Planning,
   predictor selection, compression and framing are included. The full
@@ -165,10 +167,10 @@ sees movie names or source meshes. No media is bundled.
   [source terms](https://huggingface.co/datasets/LeeXiangNO1/DyNativeGaussian_sequence/blob/e89c1641e51d728cc3e8f38a8ae8f3c468c831d3/LICENSE.md).
 
 The native readers verified records and metadata, including shuffled reads.
-For all 895 drawings, serial and six-worker Flux output files matched byte
+For all 895 drawings, serial and six-worker SplatReel output files matched byte
 for byte. Parallel unpack matched the original fitted record digests in
 timeline order. [checksums.csv](checksums.csv) contains those concatenated
-record hashes and the complete Flux file hashes. Source conversion can vary
+record hashes and the complete SplatReel file hashes. Source conversion can vary
 with floating-point libraries or video decoders; compare input hashes before
 comparing file sizes.
 
@@ -185,7 +187,7 @@ and OpenCV 4.13.0. Install NumPy, Pillow and opencv-python in your Python
 environment for asset preparation.
 
 ```sh
-cargo build --release --locked -p sub-windsplat-cli --bin flux --bin wsp
+cargo build --release --locked -p sub-windsplat-cli --bin splatreel --bin wsp
 git clone https://github.com/waltwildwest/wind-splat.git ../wind-splat
 git -C ../wind-splat checkout 210b182779325397716ea521abb6f076a5ea2064
 g++ -std=c++17 -O3 ../wind-splat/examples/matte.cpp -o matte
@@ -204,8 +206,8 @@ python bench/prepare.py ./matte target/release/wsp ../assets ../fixtures
 # Optional noncommercial capture:
 python bench/prepare.py ./matte target/release/wsp ../assets ../fixtures kungfu
 python bench/measure.py cpp ./wind ../fixtures ../cpp.csv --passes 5 --cpu 2
-python bench/measure.py rust target/release/flux ../fixtures ../rust.csv --passes 5 --cpu 2
-python bench/verify.py target/release/flux ../fixtures ../checksums.csv
+python bench/measure.py rust target/release/splatreel ../fixtures ../rust.csv --passes 5 --cpu 2
+python bench/verify.py target/release/splatreel ../fixtures ../checksums.csv
 python bench/report.py ../cpp.csv ../rust.csv
 ```
 

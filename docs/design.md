@@ -1,13 +1,41 @@
-# How Flux predicts a drawing
+# How SplatReel predicts a drawing
 
 A fitted splat often records a construction rule. A rectangular footprint
 suggests a subdivision level; slopes help predict depth; a skinning rig can
-move several positions in a group. Flux stores a compact description of
+move several positions in a group. SplatReel stores a compact description of
 the rule and the exact residuals. No original mesh, training data, out-of-band
 dictionary or artist-specific preset is needed at playback.
 
 [Wire format](format.md) · [Measured performance](../bench/README.md) ·
 [WSP architecture](architecture.md)
+
+## From frames to records
+
+The model-free fitter covers the frame with cells from 1 to 8 pixels wide.
+It subdivides where colors or opacity change and near guided details. A
+reference can guide cell sizes, and a timed set of references can change
+with the shot. The optional portrait fitter estimates one visible head
+surface. Both use the current frame's colors. Tracking follows the last
+good fit and can lock neutral shape at a reference frame. Neither fitter
+jointly reconstructs all objects from every view of a scene.
+
+For a textured portrait, projecting a splat center into the camera often
+recovers a half-pixel cell. The cell predicts the center and scale from
+depth. The encoder computes the small corrections, reconstructs the
+candidate and compares all the float bits before using it. Other inputs
+retain their own geometry and order.
+
+## Picking a predictor
+
+In the default profile the encoder checks layout and estimates costs on
+small samples. The ordered profile only compares byte predictors. The
+human profile adds a coherent pose fit and tests projected cells. With
+`--best`, the encoder measures the candidate payloads. Unchanged ends of
+a drawing and changes in which bytes vary between records or across time
+suggest up to four contiguous regions. The encoder can use a different
+prediction in each region. It keeps the original record order and charges
+all region headers, the shared field and any extra keys before choosing
+the smaller file. The [stream format](format.md) describes the inverse.
 
 ## Registered drawings
 
@@ -81,7 +109,7 @@ tries another representation. Low mantissa bytes bypass compression;
 a zero-padded set of high-byte and material columns lets the existing
 vectorized WSP inverse transpose and add the key in one operation.
 
-For less regular patches Flux uses a device from reduced-order PDE
+For less regular patches SplatReel uses a device from reduced-order PDE
 solvers: [empirical interpolation at magic points](https://www.mit.edu/~cuongng/publication/pub4/pub4.pdf).
 Discover a period and phase from material boundaries. Treat coordinate
 vectors as rows of a matrix. Start with a constant basis, pivot at the
@@ -143,7 +171,7 @@ judge rendering quality solve a different problem.
 | [Joint coding of triangle-mesh refinement, 6 Dec 2026](https://arxiv.org/abs/2612.09555) | Treat siblings as one symbol. We use a 17-symbol local grammar without a Transformer. Their exactness is relative to a quantized mesh. |
 | [XnYGZip, 8 Dec 2026](https://arxiv.org/abs/2612.12789) and [VAMANA4D, Dec 2026](https://arxiv.org/abs/2612.45341) | Spatial coding and moving coordinate frames can shrink the conditional problem. A tolerance on original points is not our contract. |
 | [SPEM, 12 Nov 2026](https://arxiv.org/abs/2611.16212) | Use acquisition structure in the probability model. The rendering analogue is the fitter's lattice and known chroma phase. |
-| [ULPack, revised 27 Nov 2026](https://arxiv.org/abs/2610.14184) and [VIREL, revised 26 Oct 2026](https://arxiv.org/abs/2607.22433) | Float bit displacement and exact replay before accepting a lattice. Flux differences raw words modulo 2³²; these are not monotone ULP distances across the sign boundary. |
+| [ULPack, revised 27 Nov 2026](https://arxiv.org/abs/2610.14184) and [VIREL, revised 26 Oct 2026](https://arxiv.org/abs/2607.22433) | Float bit displacement and exact replay before accepting a lattice. SplatReel differences raw words modulo 2³²; these are not monotone ULP distances across the sign boundary. |
 | [NeuralZip, 7 Oct 2026](https://arxiv.org/abs/2610.09916) | Charge model setup to the result. Short drawings skip rANS table building entirely; repeated surfaces can share a field in the directory. |
 | [Parquet ALP, 22 Sep 2026](https://parquet.apache.org/blog/2026/09/22/alp-adaptive-lossless-floating-point-encoding-in-apache-parquet/) and [Pco](https://github.com/pcodec/pcodec) | Identify a latent regularity and preserve the remainder. A decimal lattice alone is a poor bet for deformed synthetic geometry. |
 | [GSICO](https://github.com/pedrogcmartin/GSICO), [4DGS-compression](https://github.com/X13-A/4DGS-compression), [splats4D](https://github.com/adamraudonis/splats4D/blob/main/docs/FORMAT.md) | Structured maps, separately coded textures and seek indices. A lossless intermediate image codec does not recover a quantized source. |
@@ -151,4 +179,4 @@ judge rendering quality solve a different problem.
 | [Jiffy](https://arxiv.org/abs/2209.08196), [meshoptimizer format](https://github.com/KhronosGroup/glTF/blob/main/extensions/2.0/Khronos/KHR_meshopt_compression/README.md) and [CRAM codecs](https://samtools.github.io/hts-specs/CRAMcodecs.pdf) | Omit invalid samples, use small alphabets, escapes, interleaving and literal bypass. A serial bit decision per possible pixel is an expensive default for sparse art. |
 | [LOCO-I](https://pubmed.ncbi.nlm.nih.gov/18262969/), [JPEG XL modular coding](https://cloudinary.com/blog/jpeg-xls-modular-mode-explained) and [Lorenzo prediction](https://digital.library.unt.edu/ark:/67531/metadc1404787/) | A small causal neighborhood often beats a sophisticated search. A mixed difference cancels a locally affine quantity exactly. |
 | [3DGSComp tutorial, 5 Dec 2026](https://arxiv.org/abs/2612.09004) and [implementation](https://github.com/hrtavakoli/3DGSComp) | A small example of per-channel static rANS and typed units. Its attribute quantization would not preserve fitted bytes. |
-| [GS-NFS, 4 Jun 2026](https://arxiv.org/abs/2606.05650) | Parallel position and attribute coding for dynamic GPU streaming. Flux measures native CPU reconstruction. |
+| [GS-NFS, 4 Jun 2026](https://arxiv.org/abs/2606.05650) | Parallel position and attribute coding for dynamic GPU streaming. SplatReel measures native CPU reconstruction. |

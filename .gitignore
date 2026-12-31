@@ -16,6 +16,8 @@
 /.gpu-coord/
 
 # Local, optional video fitting tools and weights
+/.venv/
+/bench/__pycache__/
 /human/__pycache__/
 /demo/source/__pycache__/
 /human/*.onnx

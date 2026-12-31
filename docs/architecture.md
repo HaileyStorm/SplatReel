@@ -1,6 +1,6 @@
 # WSP compatibility and implementation map
 
-The WSP implementation comes from [SubWindSplat 0.9.1](https://github.com/sub-net/SubWindSplat/tree/117bc252fb487ea84fb2f31fd652204d93f771b4). For Flux files, see [the FLX2 specification](format.md). Start with the
+The WSP implementation comes from [SubWindSplat 0.9.1](https://github.com/sub-net/SubWindSplat/tree/117bc252fb487ea84fb2f31fd652204d93f771b4). For SplatReel files, see [the SRL1 specification](format.md). Start with the
 [CLI dispatcher](../crates/sub-windsplat-cli/src/main.rs), then follow
 [the core exports](../crates/sub-windsplat-core/src/lib.rs). There are two
 different contracts: **WSP** recovers fitted animated records in their original
