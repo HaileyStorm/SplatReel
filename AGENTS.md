@@ -30,6 +30,8 @@ Inherit the global Codex operating policy and applicable skills. Read the README
 - The full local tracker backup is at
   `/home/hailey/.local/share/beads-backups/fluxsplat`. Maintain it with
   `bd -C /home/hailey/AI/FluxSplat backup sync`; it is not cross-host sync.
+  The compatible `bv` viewer reads an explicitly created private JSONL
+  snapshot, not the live embedded database; that snapshot is not a full backup.
 - Use focused, meaningful acceptance evidence. Keep local datasets and generated
   outputs out of Git, preserve unrelated work, and follow the global sentinel
   and tracker rules.
